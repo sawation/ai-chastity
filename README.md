@@ -10,6 +10,14 @@
 
 Grok 在这一版里不能决定锁定时长，也不能开锁。
 
+## 安卓安装包
+
+`luna-control-arm64.apk` 是 Luna Control `4.0.0-dev.1`（versionCode 2002）的 arm64 正式包，对应提交 `cc7f26ae`，包含离线 N1 整卷。包名 `app.lunacontrol.luna_control`，只含 `arm64-v8a`，给小米 11 用。SHA256：
+
+`9de69813ecf4e0f33585667f8d256faf33bae0bf6ba9ab29864166c38da58330`
+
+工程里的正式包使用调试证书签名，这份也是。手机上如果已经装着以前的 Luna Control，直接覆盖会因签名不同被系统拒绝。先在应用里导出备份，再卸载旧包，然后安装这个文件。卸载会清掉手机上的本地记录。
+
 ## 本地运行
 
 需要 Node.js 22。
