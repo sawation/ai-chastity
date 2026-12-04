@@ -42,3 +42,9 @@ next-env.d.ts
 
 # local session tokens and lock state
 /data
+
+# Android build output for the bundled ProjectBeta client
+/project-beta/.gradle/
+/project-beta/build/
+/project-beta/app/build/
+/project-beta/local.properties

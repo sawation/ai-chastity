@@ -1,0 +1,41 @@
+# Android build outputs
+build/
+app/build/
+.gradle/
+local.properties
+secrets.properties
+
+# Drafts & Private Documentation
+draft-readme/
+docs/*
+!docs/images/
+drafts/
+*.draft.md
+*.draft
+*.tmp
+case-prize.txt
+prize-labels-and-some-others.md
+PLAN.md
+
+# API Keys & Secrets
+*.key
+*.pem
+*.env
+*.p12
+
+# Kotlin incremental
+.kotlin/
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# Codex / agent attachments
+.codex-remote-attachments/
+.agents/
+
+# OS
+.DS_Store
+Thumbs.db

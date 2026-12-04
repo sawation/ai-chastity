@@ -150,6 +150,23 @@ export function TrialPanel() {
       </Card>
       <Card>
         <CardHeader>
+          <CardTitle>下载 betalocker</CardTitle>
+          <CardDescription>
+            这一版可以不绑定锁盒直接进入。设置里可以选择 Grok 订阅，证明照片可以在「佩戴照片」和「锁盒照片」之间切换。包名是 com.roulete.chastity.debug，会装在你现在的正式包旁边，不会盖掉旧数据。签名是这份工程自己的调试证书。
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <a
+            className={buttonVariants({ size: "lg" })}
+            href="/project-beta.apk"
+            download="betalocker.apk"
+          >
+            下载 betalocker
+          </a>
+        </CardContent>
+      </Card>
+      <Card>
+        <CardHeader>
           <CardTitle>用 Premium 订阅试一次</CardTitle>
           <CardDescription>
             只发送一句固定的测试，不发送锁定状态，也不能开锁。重置券不在这一页：grok.com 的 Settings → Usage 显示用量百分比和每周重置时间；Grok Bot 的重置券在设置里的 Usage & billing → Resets，没有券时那里是空的。
