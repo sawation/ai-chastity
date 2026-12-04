@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useState } from "react"
+import { useEffect, useState } from "react"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 
@@ -21,24 +21,29 @@ type GrokView = {
   expiresAt: number | null
   intervalMs: number
   lastTest: Trial | null
+  deviceCode?: string
 }
+
+const idle = "还没开始。点下面的按钮会先给出登录码。你在 Grok 里批准之后，这一页会自动发一条测试，并写明有没有连上、会不会计入额度。"
 
 export function TrialPanel() {
   const [view, setView] = useState<GrokView | null>(null)
-  const [notice, setNotice] = useState("")
+  const [deviceCode, setDeviceCode] = useState<string | null>(null)
+  const [status, setStatus] = useState("正在读取页面。")
   const [busy, setBusy] = useState(false)
-
-  const apply = useCallback((next: GrokView, message = "") => {
-    setView(next)
-    if (message) setNotice(message)
-  }, [])
 
   useEffect(() => {
     let cancelled = false
     void (async () => {
-      const response = await fetch("/api/grok/test", { cache: "no-store" })
-      const body = (await response.json()) as GrokView
-      if (!cancelled) setView(body)
+      try {
+        const response = await fetch("/api/grok/test", { cache: "no-store" })
+        const body = (await response.json()) as GrokView
+        if (cancelled) return
+        setView(body)
+        setStatus(idle)
+      } catch {
+        if (!cancelled) setStatus("页面状态没有读到。可以直接开始试验。")
+      }
     })()
     return () => {
       cancelled = true
@@ -46,18 +51,37 @@ export function TrialPanel() {
   }, [])
 
   useEffect(() => {
-    if (view?.phase !== "pending") return
+    if (view?.phase !== "pending" || !deviceCode) return
     let cancelled = false
     let timer = 0
     const wait = view.intervalMs || 5000
     const loop = async () => {
-      const response = await fetch("/api/grok/poll", { method: "POST" })
-      const body = (await response.json()) as { view?: GrokView; notice?: string | null; error?: string }
-      if (cancelled) return
-      if (body.view) setView(body.view)
-      if (body.notice || body.error) setNotice(body.notice || body.error || "")
-      if (!body.view || body.view.phase === "pending") {
-        timer = window.setTimeout(() => void loop(), body.view?.intervalMs || wait)
+      try {
+        const response = await fetch("/api/grok/poll", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ deviceCode }),
+        })
+        const body = (await response.json()) as { view?: GrokView | null; notice?: string | null; error?: string }
+        if (cancelled) return
+        if (body.notice || body.error) setStatus(body.notice || body.error || "")
+        if (body.view?.phase === "signed_in") {
+          setView(body.view)
+          setDeviceCode(null)
+          setStatus(body.view.lastTest ? "测试已经返回，结果在下面。" : "登录完成了，但测试没有返回结果。")
+          return
+        }
+        if (body.view?.phase === "signed_out") {
+          setView(body.view)
+          setDeviceCode(null)
+          return
+        }
+        timer = window.setTimeout(() => void loop(), wait)
+      } catch {
+        if (!cancelled) {
+          setStatus("检查登录确认时没有连上这个网站。几秒后会再试。")
+          timer = window.setTimeout(() => void loop(), wait)
+        }
       }
     }
     timer = window.setTimeout(() => void loop(), wait)
@@ -65,53 +89,44 @@ export function TrialPanel() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [view?.phase, view?.userCode, view?.intervalMs])
+  }, [view?.phase, view?.userCode, view?.intervalMs, deviceCode])
 
   async function start() {
     setBusy(true)
-    setNotice("")
+    setStatus("正在向 Grok 申请登录码。")
     try {
       const response = await fetch("/api/grok/start", { method: "POST" })
       const body = (await response.json()) as GrokView & { error?: string }
       if (!response.ok) {
-        setNotice(body.error || "登录没有开始。")
+        setStatus(body.error || "登录没有开始。")
         return
       }
+      setDeviceCode(body.deviceCode ?? null)
       setView(body)
+      setStatus("登录码已经出来。打开确认页，用你的 Grok 账号批准。批准后留在这一页，测试会自己开始。")
+    } catch {
+      setStatus("申请登录码失败。这个网站没有连上 Grok 的登录服务。")
     } finally {
       setBusy(false)
     }
-  }
-
-  async function sendTrial() {
-    setBusy(true)
-    setNotice("")
-    try {
-      const response = await fetch("/api/grok/test", { method: "POST" })
-      const body = (await response.json()) as { view?: GrokView; error?: string }
-      if (body.view) apply(body.view, body.error || "")
-      else setNotice(body.error || "试验没有完成。")
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function logout() {
-    setBusy(true)
-    const response = await fetch("/api/grok/logout", { method: "POST" })
-    setView((await response.json()) as GrokView)
-    setNotice("登录已从这台机器上清除。")
-    setBusy(false)
   }
 
   const trial = view?.lastTest
-  const verdict =
+  const connection =
     trial?.verdict === "accepted"
-      ? "请求被接受了。打开 grok.com/dashboard 的 Usage，看每周额度有没有减少。这个页面读不到那本账的官方结余。"
+      ? "已连上。Grok 接受了这条测试。"
       : trial?.verdict === "rejected"
-        ? "订阅通道拒绝了这次请求。被拒绝的调用不会从每周额度里扣。"
+        ? "登录之后，订阅通道拒绝了这条测试。"
         : trial?.verdict === "transport_error"
-          ? "请求没有送到 Grok。"
+          ? "没有送到 Grok。"
+          : ""
+  const quota =
+    trial?.verdict === "accepted"
+      ? "被接受的这一次会计入每周额度。这一页读不到扣了多少，也读不到你还有没有重置券。"
+      : trial?.verdict === "rejected"
+        ? "被拒绝的调用不会从每周额度里扣。这一页也读不到重置券。"
+        : trial?.verdict === "transport_error"
+          ? "请求没有发生，不会扣额度。"
           : ""
 
   return (
@@ -137,18 +152,15 @@ export function TrialPanel() {
         <CardHeader>
           <CardTitle>用 Premium 订阅试一次</CardTitle>
           <CardDescription>
-            这一步用你自己的 Grok 账号走官方客户端同一条登录。软件没有单独登记过，所以同意页上不会写着这个应用的名字。只发送一句固定的测试，不发送锁定状态，也不能开锁。
+            只发送一句固定的测试，不发送锁定状态，也不能开锁。重置券不在这一页：grok.com 的 Settings → Usage 显示用量百分比和每周重置时间；Grok Bot 的重置券在设置里的 Usage & billing → Resets，没有券时那里是空的。
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
-          {view === null ? <p className="text-sm text-muted-foreground">正在读取本机登录状态。</p> : null}
-          {view?.phase === "signed_out" ? (
-            <Button type="button" size="lg" disabled={busy} onClick={() => void start()}>
-              开始登录
-            </Button>
-          ) : null}
+          <p className="rounded-lg bg-muted p-4 text-sm" role="status">
+            {status}
+          </p>
           {view?.phase === "pending" && view.userCode ? (
-            <div className="flex flex-col gap-3 rounded-lg bg-muted p-4">
+            <div className="flex flex-col gap-3 rounded-lg border p-4">
               <p className="text-sm">在浏览器里打开下面的地址，用你的 Grok 账号确认这组码。</p>
               <p className="font-mono text-2xl tracking-widest">{view.userCode}</p>
               <a
@@ -159,31 +171,22 @@ export function TrialPanel() {
               >
                 打开确认页
               </a>
-              <p className="text-sm text-muted-foreground">等待确认。这一页会自己检查。</p>
             </div>
-          ) : null}
-          {view?.phase === "signed_in" ? (
-            <div className="flex flex-col gap-3 sm:flex-row">
-              {trial?.verdict === "accepted" ? null : (
-                <Button type="button" size="lg" disabled={busy} onClick={() => void sendTrial()}>
-                  发送一次测试
-                </Button>
-              )}
-              <Button type="button" size="lg" variant="outline" disabled={busy} onClick={() => void logout()}>
-                清除登录
-              </Button>
-            </div>
-          ) : null}
-          {notice ? <p className="text-sm">{notice}</p> : null}
+          ) : (
+            <Button type="button" size="lg" disabled={busy} onClick={() => void start()}>
+              {busy ? "正在申请登录码" : trial ? "再试一次" : "开始试验"}
+            </Button>
+          )}
         </CardContent>
       </Card>
       {trial ? (
         <Card>
           <CardHeader>
             <CardTitle>试验结果</CardTitle>
-            <CardDescription>{verdict}</CardDescription>
+            <CardDescription>{connection}</CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-2 text-sm">
+            <p>{quota}</p>
             <p>HTTP {trial.httpStatus || "无响应"}</p>
             {trial.reply ? <p>回复：{trial.reply}</p> : null}
             {trial.error ? <p className="whitespace-pre-wrap">{trial.error}</p> : null}

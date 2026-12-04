@@ -80,7 +80,7 @@ export async function ensureSessionId(): Promise<string> {
   return id
 }
 
-function allowedVerificationUrl(value: string | undefined): string | null {
+export function allowedVerificationUrl(value: string | undefined): string | null {
   if (!value) return null
   try {
     const url = new URL(value)

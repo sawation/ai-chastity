@@ -1,11 +1,11 @@
-import { ensureSessionId, publicGrok, withSession } from "@/lib/store"
-
 export async function POST() {
-  const id = await ensureSessionId()
-  const view = await withSession(id, (session) => {
-    session.grok.tokens = null
-    session.grok.device = null
-    return publicGrok(session)
+  return Response.json({
+    phase: "signed_out",
+    userCode: null,
+    verificationUri: null,
+    verificationUriComplete: null,
+    expiresAt: null,
+    intervalMs: 5000,
+    lastTest: null,
   })
-  return Response.json(view)
 }
