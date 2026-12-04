@@ -1,7 +1,7 @@
 "use client"
 
 import { useCallback, useEffect, useState } from "react"
-import { Button } from "@/components/ui/button"
+import { Button, buttonVariants } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 
 type Trial = {
@@ -116,6 +116,23 @@ export function TrialPanel() {
 
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 py-6">
+      <Card>
+        <CardHeader>
+          <CardTitle>下载 Luna Control</CardTitle>
+          <CardDescription>
+            小米 11 用的 arm64 正式包，版本 4.0.0-dev.1。手机上如果已经装着旧包，先在应用里备份，卸载后再装。签名不同，不能直接覆盖。
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <a
+            className={buttonVariants({ size: "lg" })}
+            href="/luna-control-arm64.apk"
+            download="luna-control-arm64.apk"
+          >
+            下载 APK
+          </a>
+        </CardContent>
+      </Card>
       <Card>
         <CardHeader>
           <CardTitle>用 Premium 订阅试一次</CardTitle>
