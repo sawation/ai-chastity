@@ -601,6 +601,32 @@ private fun RouleteApp() {
     var chatStatus by remember { mutableStateOf<String?>(null) }
     var missionValidationBusy by remember { mutableStateOf(false) }
     var missionValidationStatus by remember { mutableStateOf<String?>(null) }
+    var pendingLockHours by remember { mutableStateOf<Int?>(null) }
+    var pendingLockFromWelcome by remember { mutableStateOf(false) }
+    var lockShot by remember { mutableStateOf<DatedShot?>(null) }
+    var lockNote by remember { mutableStateOf<String?>(null) }
+    var lockBusy by remember { mutableStateOf(false) }
+    val lockCamera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
+        if (bitmap != null) {
+            lockShot = DatedShot(bitmap, System.currentTimeMillis(), camera = true)
+            lockNote = null
+        }
+    }
+    val lockCameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) lockCamera.launch(null) else lockNote = "没有相机权限。"
+    }
+    val lockGallery = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val shot = withContext(Dispatchers.IO) { loadDatedShot(context, uri) }
+            if (shot == null) {
+                lockNote = "这张图没有读出来。"
+            } else {
+                lockShot = shot
+                lockNote = freshnessError(shot)
+            }
+        }
+    }
     var pendingGambleResult by remember { mutableStateOf<GamblingResult?>(null) }
     var doubleAttempt by remember { mutableStateOf(0) }
     var tutorialStep by remember { mutableStateOf(0) }
@@ -801,11 +827,17 @@ private fun RouleteApp() {
                     )
                 },
                 onStart = { lockHours ->
-                    state = state.beginLock(lockHours).copy(
+                    state = state.copy(
+                        onboardingComplete = true,
+                        lockedUntilMillis = System.currentTimeMillis(),
+                        lockedSinceMillis = System.currentTimeMillis(),
                         tasks = state.tasks.map { it.copy(completed = false) },
                         betaTokens = max(state.betaTokens, CaseCostTokens),
-                        onboardingComplete = true,
                     )
+                    lockShot = null
+                    lockNote = null
+                    pendingLockFromWelcome = true
+                    pendingLockHours = lockHours
                 },
             )
             return@RouleteTheme
@@ -925,7 +957,12 @@ private fun RouleteApp() {
                                     proofStatus = "紧急解锁已经生效。"
                                 }
                             },
-                            onBeginLock = { hours -> state = state.beginLock(hours) },
+                            onBeginLock = { hours ->
+                                lockShot = null
+                                lockNote = null
+                                pendingLockFromWelcome = false
+                                pendingLockHours = hours
+                            },
                             onVerifyProof = { bitmap ->
                                 val proof = state.proofCheck ?: return@DashboardScreen
                                 if (!state.canAskAi()) {
@@ -984,9 +1021,14 @@ private fun RouleteApp() {
                                 }
                             },
                             onTaskChecked = { task, checked -> state = state.toggleTask(task, checked) },
-                            onAskProof = { task, bitmaps ->
+                            onAskProof = { task, shots ->
                                 if (!state.canAskAi()) {
                                     missionValidationStatus = state.aiMissingMessage()
+                                    return@TasksScreen
+                                }
+                                val stale = shots.firstNotNullOfOrNull { freshnessError(it) }
+                                if (stale != null) {
+                                    missionValidationStatus = stale
                                     return@TasksScreen
                                 }
                                 missionValidationBusy = true
@@ -994,7 +1036,7 @@ private fun RouleteApp() {
                                 scope.launch {
                                     val verdict = runCatching {
                                         withContext(Dispatchers.IO) {
-                                            AiChannel.verifyTask(context, state, task, bitmaps)
+                                            AiChannel.verifyTask(context, state, task, shots)
                                         }
                                     }.getOrElse { ProofVerdict(false, 0.0, it.message ?: "没有送到。") }
                                     missionValidationBusy = false
@@ -1151,6 +1193,59 @@ private fun RouleteApp() {
                 }
             }
         }
+        pendingLockHours?.let { hours ->
+            val subject = ProofSubject.fromStorage(state.proofSubject)
+            LockStartDialog(
+                hours = hours,
+                subject = subject,
+                shot = lockShot,
+                note = lockNote,
+                busy = lockBusy,
+                onDismiss = {
+                    if (!lockBusy) pendingLockHours = null
+                },
+                onCamera = {
+                    if (context.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        lockCamera.launch(null)
+                    } else {
+                        lockCameraPermission.launch(android.Manifest.permission.CAMERA)
+                    }
+                },
+                onGallery = { lockGallery.launch("image/*") },
+                onSubmit = {
+                    val shot = lockShot ?: return@LockStartDialog
+                    val stale = freshnessError(shot)
+                    if (stale != null) {
+                        lockNote = stale
+                        return@LockStartDialog
+                    }
+                    if (!state.canAskAi()) {
+                        lockNote = state.aiMissingMessage()
+                        return@LockStartDialog
+                    }
+                    lockBusy = true
+                    lockNote = "正在看这张照片。"
+                    val fromWelcome = pendingLockFromWelcome
+                    scope.launch {
+                        val verdict = runCatching {
+                            withContext(Dispatchers.IO) { AiChannel.verifyLockStart(context, state, shot.bitmap) }
+                        }.getOrElse { ProofVerdict(false, 0.0, it.message ?: "没有送到。") }
+                        lockBusy = false
+                        if (verdict.passed) {
+                            state = state.beginLock(hours).copy(
+                                tasks = if (fromWelcome) state.tasks.map { it.copy(completed = false) } else state.tasks,
+                                betaTokens = if (fromWelcome) max(state.betaTokens, CaseCostTokens) else state.betaTokens,
+                            )
+                            pendingLockHours = null
+                            pendingLockFromWelcome = false
+                            proofStatus = "锁已经确认，倒计时开始。"
+                        } else {
+                            lockNote = "没有通过：${verdict.reason}"
+                        }
+                    }
+                },
+            )
+        }
         if (!state.tutorialComplete) {
             TutorialOverlay(
                 page = tutorialPages[tutorialStep],
@@ -1175,6 +1270,47 @@ private fun RouleteApp() {
         }
     }
 }
+}
+
+@Composable
+private fun LockStartDialog(
+    hours: Int,
+    subject: ProofSubject,
+    shot: DatedShot?,
+    note: String?,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onCamera: () -> Unit,
+    onGallery: () -> Unit,
+    onSubmit: () -> Unit,
+) {
+    val need = if (subject == ProofSubject.CAGE) "佩戴中的装置，并且已经锁上" else "关好的锁盒，钥匙要在盒子里"
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("先确认锁") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("要开始 $hours 小时。先拍一张现在的照片，要看见$need。从相册选的话，拍摄时间必须是今天。没通过不会计时。")
+                shot?.let {
+                    Image(
+                        bitmap = it.bitmap.asImageBitmap(),
+                        contentDescription = "准备开始锁定的照片",
+                        modifier = Modifier.fillMaxWidth().height(160.dp),
+                        contentScale = ContentScale.Crop,
+                    )
+                }
+                note?.let { Text(it, color = Muted, fontSize = 13.sp) }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onGallery, enabled = !busy) { Text("相册") }
+                TextButton(onClick = onCamera, enabled = !busy) { Text("拍照") }
+                TextButton(onClick = onSubmit, enabled = !busy && shot != null) { Text(if (busy) "正在看…" else "确认并开始") }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("取消") } },
+    )
 }
 
 @Composable
@@ -1449,7 +1585,7 @@ private fun OnboardingScreen(onStart: (Int) -> Unit, onEnter: () -> Unit) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("欢迎来到 betalocker", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
                         Text(
-                            "先选一段起始锁定。进去之后会有一次引导，带着你看真实的按钮。",
+                            "先选一段起始锁定。进去之后要先拍一张现在的锁盒或佩戴照片，通过才开始倒计时。",
                             color = Muted,
                             fontSize = 15.sp,
                         )
@@ -1656,7 +1792,7 @@ private fun LockControlCard(
                     Text(if (emergencyReady) "紧急解锁" else "紧急解锁冷却中")
                 }
             } else {
-                Text("现在没有锁定。", color = Color.White, fontWeight = FontWeight.Bold)
+                Text("现在没有锁定。开始前要先拍一张现在的照片，按设置里选的是锁盒还是佩戴。没通过不会计时。", color = Color.White, fontWeight = FontWeight.Bold)
                 if (extraMinutes > 0) {
                     Text("下一次会额外加上 ${extraMinutes / 60} 小时。", color = Coral, fontSize = 13.sp)
                 }
@@ -1671,7 +1807,7 @@ private fun LockControlCard(
                     onClick = { onBeginLock((hours.toIntOrNull() ?: 1).coerceAtLeast(1)) },
                     enabled = hours.isNotBlank(),
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text("开始锁定") }
+                ) { Text("拍摄并开始锁定") }
             }
         }
     }
@@ -1688,25 +1824,25 @@ private fun TasksScreen(
     onEdit: (DailyTask, String) -> Unit,
     onDelete: (DailyTask) -> Unit,
     onTaskChecked: (DailyTask, Boolean) -> Unit,
-    onAskProof: (DailyTask, List<Bitmap>) -> Unit,
+    onAskProof: (DailyTask, List<DatedShot>) -> Unit,
     onTourTargetBounds: (TutorialTarget, Rect) -> Unit,
 ) {
     var editorTask by remember { mutableStateOf<DailyTask?>(null) }
     var proofTask by remember { mutableStateOf<DailyTask?>(null) }
     var showAdd by remember { mutableStateOf(false) }
     var completingIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    val proofShots = remember { mutableStateListOf<Bitmap>() }
+    val proofShots = remember { mutableStateListOf<DatedShot>() }
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
     val reduceMotion = (context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == 0
-    fun addProofShots(incoming: List<Bitmap>) {
-        incoming.forEach { bitmap ->
+    fun addProofShots(incoming: List<DatedShot>) {
+        incoming.forEach { shot ->
             if (proofShots.size >= 4) return
-            proofShots.add(bitmap)
+            proofShots.add(shot)
         }
     }
     val taskCamera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
-        if (bitmap != null) addProofShots(listOf(bitmap))
+        if (bitmap != null) addProofShots(listOf(DatedShot(bitmap, System.currentTimeMillis(), camera = true)))
     }
     val taskCameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) taskCamera.launch(null)
@@ -1715,9 +1851,7 @@ private fun TasksScreen(
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
             val decoded = withContext(Dispatchers.IO) {
-                uris.mapNotNull { uri ->
-                    context.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it) }
-                }
+                uris.mapNotNull { uri -> loadDatedShot(context, uri) }
             }
             addProofShots(decoded)
         }
@@ -1938,15 +2072,15 @@ private fun TasksScreen(
             title = { Text("交给她看") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("任务：${task.title}\n拍下或选出能说明这件事已经做完的照片。笔记、练习、现场都可以，不必再写一组数字。一次最多四张。")
+                    Text("任务：${task.title}\n今天是 ${todayLabel()}。照片里要看见做完的证据，还要看见今天的日期，可以写在笔记上，或和日历、时钟拍在一起。相册照片的拍摄时间也必须是今天。一次最多四张。")
                     if (proofShots.isNotEmpty()) {
                         Row(
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            proofShots.forEachIndexed { index, bitmap ->
+                            proofShots.forEachIndexed { index, shot ->
                                 Image(
-                                    bitmap = bitmap.asImageBitmap(),
+                                    bitmap = shot.bitmap.asImageBitmap(),
                                     contentDescription = "第 ${index + 1} 张",
                                     modifier = Modifier.size(72.dp),
                                     contentScale = ContentScale.Crop,

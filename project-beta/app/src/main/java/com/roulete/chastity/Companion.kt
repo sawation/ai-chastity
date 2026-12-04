@@ -246,15 +246,72 @@ internal fun chatPrompt(context: Context, state: AppState, userText: String, ima
     """.trimIndent()
 }
 
-internal fun taskProofPrompt(task: DailyTask, count: Int): String = """
+internal data class DatedShot(
+    val bitmap: Bitmap,
+    val takenAtMillis: Long?,
+    val camera: Boolean,
+)
+
+internal fun todayLabel(now: Long = System.currentTimeMillis()): String {
+    val date = java.time.Instant.ofEpochMilli(now).atZone(java.time.ZoneId.systemDefault()).toLocalDate()
+    return "${date.year}年${date.monthValue}月${date.dayOfMonth}日"
+}
+
+internal fun loadDatedShot(context: Context, uri: android.net.Uri): DatedShot? {
+    val takenAt = context.contentResolver.openInputStream(uri)?.use { stream -> exifTakenAt(stream) }
+    val bitmap = context.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it) }
+        ?: return null
+    return DatedShot(bitmap, takenAt, camera = false)
+}
+
+internal fun freshnessError(shot: DatedShot, now: Long = System.currentTimeMillis()): String? {
+    if (shot.camera) return null
+    val taken = shot.takenAtMillis ?: return "这张相册照片没有拍摄时间。请现在拍，或换一张今天拍的。"
+    val zone = java.time.ZoneId.systemDefault()
+    val takenDay = java.time.Instant.ofEpochMilli(taken).atZone(zone).toLocalDate()
+    val today = java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+    return if (takenDay == today) null else "这张照片的拍摄时间不是今天。请拍一张现在的。"
+}
+
+private fun exifTakenAt(stream: java.io.InputStream): Long? {
+    val exif = android.media.ExifInterface(stream)
+    val raw = exif.getAttribute(android.media.ExifInterface.TAG_DATETIME_ORIGINAL)
+        ?: exif.getAttribute(android.media.ExifInterface.TAG_DATETIME)
+        ?: return null
+    val text = raw.trim().take(19)
+    val parsed = runCatching {
+        java.time.LocalDateTime.parse(text, java.time.format.DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss"))
+    }.getOrNull() ?: return null
+    return parsed.atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+}
+
+internal fun taskProofPrompt(task: DailyTask, count: Int, today: String): String = """
     你是琉璃子，正在验收这个任务的照片。一共 $count 张，合在一起看。
     任务：${task.title}
-    照片要能说明这件事已经做了：笔记、单词、练习纸、完成的现场都可以。
-    不要因为照片里没有某一组数字就拒绝。这次没有要求写数字。
-    只有照片和任务明显无关、看不清、或看不出已经做完时，verdict 才是 FAILED。
+    今天是 $today。
+    照片要同时满足两件：能看出任务已经做了（笔记、单词、练习纸、现场都可以），并且至少一张里能看见今天的日期。日期可以写在纸上，也可以出现在屏幕、日历或时钟上。
+    不要要求某一组随机数字。
+    日期不是今天、看不清日期、或看不出任务已经做完时，verdict 是 FAILED。
     reason 用简体中文写一两句，像琉璃子在聊天里说话，不要写成审查报告。
-    只返回 JSON：{"task_done":true,"confidence":0.0,"verdict":"PASSED","reason":""}
+    只返回 JSON：{"task_done":true,"date_visible":true,"confidence":0.0,"verdict":"PASSED","reason":""}
 """.trimIndent()
+
+internal fun lockStartPrompt(subject: ProofSubject, today: String): String {
+    val need = if (subject == ProofSubject.CAGE) {
+        "必须看见已经戴好并锁上的装置。"
+    } else {
+        "必须看见关好的锁盒，而且钥匙在盒子里面。"
+    }
+    return """
+        你在确认现在能不能开始锁定倒计时。今天是 $today。
+        $need
+        ${subject.instruction}
+        这是一张刚拍或今天拍的照片。看的是锁现在的状态，不要因为画面里没有额外数字就拒绝。
+        看不清，或锁没有处于要求的状态时，verdict 是 FAILED。
+        reason 用简体中文写一两句。
+        只返回 JSON：{"subject_ok":true,"confidence":0.0,"verdict":"PASSED","reason":""}
+    """.trimIndent()
+}
 
 internal object AiChannel {
     fun complete(context: Context, state: AppState, prompt: String, images: List<Bitmap> = emptyList()): String {
@@ -272,20 +329,32 @@ internal object AiChannel {
         }
     }
 
-    fun verifyTask(context: Context, state: AppState, task: DailyTask, bitmaps: List<Bitmap>): ProofVerdict {
-        val prompt = taskProofPrompt(task, bitmaps.size)
-        return parseTaskVerdict(complete(context, state, prompt, bitmaps))
+    fun verifyTask(context: Context, state: AppState, task: DailyTask, shots: List<DatedShot>): ProofVerdict {
+        val prompt = taskProofPrompt(task, shots.size, todayLabel())
+        return parseTaskVerdict(complete(context, state, prompt, shots.map { it.bitmap }), requireDate = true)
+    }
+
+    fun verifyLockStart(context: Context, state: AppState, bitmap: Bitmap): ProofVerdict {
+        val prompt = lockStartPrompt(ProofSubject.fromStorage(state.proofSubject), todayLabel())
+        return parseTaskVerdict(complete(context, state, prompt, listOf(bitmap)), requireDate = false)
     }
 }
 
-private fun parseTaskVerdict(text: String): ProofVerdict {
+private fun parseTaskVerdict(text: String, requireDate: Boolean): ProofVerdict {
     val cleaned = text.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
     val start = cleaned.indexOf('{')
     val end = cleaned.lastIndexOf('}')
     val json = if (start >= 0 && end > start) JSONObject(cleaned.substring(start, end + 1)) else JSONObject(cleaned)
     val verdict = json.optString("verdict", "FAILED").uppercase()
-    val taskDone = if (json.has("task_done")) json.optBoolean("task_done") else verdict == "PASSED" || verdict == "PASS"
-    val passed = (verdict == "PASSED" || verdict == "PASS") && taskDone
+    val passedVerdict = verdict == "PASSED" || verdict == "PASS"
+    val subjectOk = if (json.has("subject_ok")) json.optBoolean("subject_ok") else true
+    val taskDone = if (json.has("task_done")) json.optBoolean("task_done") else subjectOk
+    val dateOk = when {
+        json.has("date_visible") -> json.optBoolean("date_visible")
+        requireDate -> false
+        else -> true
+    }
+    val passed = passedVerdict && taskDone && subjectOk && dateOk
     return ProofVerdict(
         passed = passed,
         confidence = json.optDouble("confidence", 0.0).coerceIn(0.0, 1.0),

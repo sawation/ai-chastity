@@ -143,7 +143,7 @@ export function TrialPanel() {
         <CardHeader>
           <CardTitle>下载 betalocker</CardTitle>
           <CardDescription>
-            这一版界面是简体中文。任务验收可以一次交最多四张照片，拍照或相册都行，不必再把数字写进照片。聊天可以发图片，也可以说话，并让她把回复读出来。可以不绑定锁盒直接进入。包名是 com.roulete.chastity.debug。如果签名不一致，先卸掉这个调试包再装。
+            这一版界面是简体中文。任务照片要带今天的日期，相册照片还要是今天拍的。开始锁定前会先看锁盒或佩戴照片，通过才倒计时。聊天可以发图片和说话。包名是 com.roulete.chastity.debug。如果签名不一致，先卸掉这个调试包再装。
           </CardDescription>
         </CardHeader>
         <CardContent>

@@ -88,7 +88,14 @@ internal fun CompanionChatScreen(
     val speaker = remember {
         lateinit var engine: TextToSpeech
         engine = TextToSpeech(context) { ready ->
-            if (ready == TextToSpeech.SUCCESS) engine.language = Locale.SIMPLIFIED_CHINESE
+            if (ready == TextToSpeech.SUCCESS) {
+                engine.language = Locale.SIMPLIFIED_CHINESE
+                val voices = runCatching { engine.voices.orEmpty() }.getOrDefault(emptySet())
+                val voice = voices.firstOrNull { candidate ->
+                    candidate.locale.language == "zh" && candidate.name.contains("female", ignoreCase = true)
+                } ?: voices.firstOrNull { it.locale.language == "zh" }
+                if (voice != null) runCatching { engine.voice = voice }
+            }
         }
         engine
     }
@@ -140,7 +147,7 @@ internal fun CompanionChatScreen(
     }
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("琉璃子", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
-        Text("可以打字、说话，也可以发最多四张照片。聊天里的照片不会直接把任务勾掉。", color = Quiet, fontSize = 13.sp)
+        Text("可以打字、说话，也可以发最多四张照片。聊天里的照片不会直接把任务勾掉。她出声用的是这部手机的系统语音，换手机音色就会变，不是固定的人物声。", color = Quiet, fontSize = 13.sp)
         LazyColumn(state = listState, modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(state.messages, key = { "${it.at}-${it.role}-${it.text.hashCode()}" }) { line ->
                 val mine = line.role == "user"
