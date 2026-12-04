@@ -118,6 +118,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -983,17 +984,17 @@ private fun RouleteApp() {
                                 }
                             },
                             onTaskChecked = { task, checked -> state = state.toggleTask(task, checked) },
-                            onAskProof = { task, code, bitmap ->
+                            onAskProof = { task, bitmaps ->
                                 if (!state.canAskAi()) {
                                     missionValidationStatus = state.aiMissingMessage()
                                     return@TasksScreen
                                 }
                                 missionValidationBusy = true
-                                missionValidationStatus = "琉璃子正在看这张照片。"
+                                missionValidationStatus = "琉璃子正在看这些照片。"
                                 scope.launch {
                                     val verdict = runCatching {
                                         withContext(Dispatchers.IO) {
-                                            AiChannel.verifyTask(context, state, task, code, bitmap)
+                                            AiChannel.verifyTask(context, state, task, bitmaps)
                                         }
                                     }.getOrElse { ProofVerdict(false, 0.0, it.message ?: "没有送到。") }
                                     missionValidationBusy = false
@@ -1057,22 +1058,27 @@ private fun RouleteApp() {
                             state = state,
                             busy = chatBusy,
                             status = chatStatus,
-                            onSend = { text ->
+                            onSend = { text, images ->
                                 if (!state.canAskAi()) {
                                     chatStatus = state.aiMissingMessage()
                                     return@CompanionChatScreen
                                 }
+                                val spoken = when {
+                                    text.isNotBlank() && images.isNotEmpty() -> "$text\n（附了 ${images.size} 张照片）"
+                                    text.isNotBlank() -> text
+                                    else -> "（发了 ${images.size} 张照片）"
+                                }
                                 chatBusy = true
-                                chatStatus = "正在发给她。"
+                                chatStatus = if (images.isEmpty()) "正在发给她。" else "正在把照片发给她。"
                                 scope.launch {
                                     val reply = runCatching {
                                         withContext(Dispatchers.IO) {
-                                            AiChannel.complete(context, state, chatPrompt(context, state, text))
+                                            AiChannel.complete(context, state, chatPrompt(context, state, spoken, images.size), images)
                                         }
                                     }
                                     chatBusy = false
                                     reply.onSuccess { raw ->
-                                        state = state.acceptReply(text, raw)
+                                        state = state.acceptReply(spoken, raw)
                                         chatStatus = null
                                     }.onFailure {
                                         chatStatus = it.message ?: "没有送到。"
@@ -1682,32 +1688,38 @@ private fun TasksScreen(
     onEdit: (DailyTask, String) -> Unit,
     onDelete: (DailyTask) -> Unit,
     onTaskChecked: (DailyTask, Boolean) -> Unit,
-    onAskProof: (DailyTask, String, Bitmap) -> Unit,
+    onAskProof: (DailyTask, List<Bitmap>) -> Unit,
     onTourTargetBounds: (TutorialTarget, Rect) -> Unit,
 ) {
     var editorTask by remember { mutableStateOf<DailyTask?>(null) }
     var proofTask by remember { mutableStateOf<DailyTask?>(null) }
-    var proofCode by remember { mutableStateOf("") }
     var showAdd by remember { mutableStateOf(false) }
     var completingIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val proofShots = remember { mutableStateListOf<Bitmap>() }
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
     val reduceMotion = (context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == 0
+    fun addProofShots(incoming: List<Bitmap>) {
+        incoming.forEach { bitmap ->
+            if (proofShots.size >= 4) return
+            proofShots.add(bitmap)
+        }
+    }
     val taskCamera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
-        val task = proofTask
-        if (bitmap != null && task != null) onAskProof(task, proofCode, bitmap)
-        proofTask = null
+        if (bitmap != null) addProofShots(listOf(bitmap))
     }
     val taskCameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) taskCamera.launch(null)
     }
-    val taskGallery = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        val task = proofTask
-        if (uri == null || task == null) return@rememberLauncherForActivityResult
-        val bitmap = context.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it) }
-        if (bitmap != null) {
-            onAskProof(task, proofCode, bitmap)
-            proofTask = null
+    val taskGallery = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val decoded = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri ->
+                    context.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it) }
+                }
+            }
+            addProofShots(decoded)
         }
     }
     val visibleTasks = state.tasks.filter {
@@ -1897,7 +1909,7 @@ private fun TasksScreen(
                             }
                             if (!task.completed && task.validationStatus == MissionValidationStatus.Validated) {
                                 TextButton(onClick = {
-                                    proofCode = Random.nextInt(0, 100_000).toString().padStart(5, '0')
+                                    proofShots.clear()
                                     proofTask = task
                                 }) { Text("请她验收") }
                             }
@@ -1923,18 +1935,53 @@ private fun TasksScreen(
     proofTask?.let { task ->
         AlertDialog(
             onDismissRequest = { proofTask = null },
-            title = { Text("把数字写进照片") },
-            text = { Text("任务：${task.title}\n数字：$proofCode\n写在纸上，或显示在另一块屏幕上，和任务一起拍下来。") },
-            confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { taskGallery.launch("image/*") }) { Text("相册") }
-                    TextButton(onClick = {
-                        if (context.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                            taskCamera.launch(null)
-                        } else {
-                            taskCameraPermission.launch(android.Manifest.permission.CAMERA)
+            title = { Text("交给她看") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("任务：${task.title}\n拍下或选出能说明这件事已经做完的照片。笔记、练习、现场都可以，不必再写一组数字。一次最多四张。")
+                    if (proofShots.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            proofShots.forEachIndexed { index, bitmap ->
+                                Image(
+                                    bitmap = bitmap.asImageBitmap(),
+                                    contentDescription = "第 ${index + 1} 张",
+                                    modifier = Modifier.size(72.dp),
+                                    contentScale = ContentScale.Crop,
+                                )
+                            }
                         }
-                    }) { Text("拍照") }
+                        Text(
+                            if (proofShots.size >= 4) "已经四张。" else "已选 ${proofShots.size} 张。",
+                            color = Muted,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { taskGallery.launch("image/*") }, enabled = proofShots.size < 4) { Text("相册") }
+                    TextButton(
+                        onClick = {
+                            if (context.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                                taskCamera.launch(null)
+                            } else {
+                                taskCameraPermission.launch(android.Manifest.permission.CAMERA)
+                            }
+                        },
+                        enabled = proofShots.size < 4,
+                    ) { Text("拍照") }
+                    TextButton(
+                        onClick = {
+                            val shots = proofShots.toList()
+                            proofTask = null
+                            if (shots.isNotEmpty()) onAskProof(task, shots)
+                        },
+                        enabled = proofShots.isNotEmpty(),
+                    ) { Text("交给她") }
                 }
             },
             dismissButton = { TextButton(onClick = { proofTask = null }) { Text("取消") } },

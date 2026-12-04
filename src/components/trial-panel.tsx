@@ -143,7 +143,7 @@ export function TrialPanel() {
         <CardHeader>
           <CardTitle>下载 betalocker</CardTitle>
           <CardDescription>
-            这一版界面是简体中文。任务验收可以拍照，也可以从相册选照片。可以不绑定锁盒直接进入。设置里可以改 Grok 模型，也可以登录 ChatGPT 订阅并选择模型和思考强度。聊天页是琉璃子。包名是 com.roulete.chastity.debug，会装在正式包旁边。如果这部手机上已经有旧的调试包，签名不同时需要先卸载再装。
+            这一版界面是简体中文。任务验收可以一次交最多四张照片，拍照或相册都行，不必再把数字写进照片。聊天可以发图片，也可以说话，并让她把回复读出来。可以不绑定锁盒直接进入。包名是 com.roulete.chastity.debug。如果签名不一致，先卸掉这个调试包再装。
           </CardDescription>
         </CardHeader>
         <CardContent>

@@ -1,10 +1,17 @@
 package com.roulete.chastity
 
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,9 +19,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -25,8 +34,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -43,6 +55,7 @@ import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 private val Page = Color(0xFF07080B)
 private val CardInk = Color(0xFF16181D)
@@ -54,16 +67,80 @@ internal fun CompanionChatScreen(
     state: AppState,
     busy: Boolean,
     status: String?,
-    onSend: (String) -> Unit,
+    onSend: (String, List<Bitmap>) -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var draft by remember { mutableStateOf("") }
+    var speakBack by remember { mutableStateOf(false) }
+    var listening by remember { mutableStateOf(false) }
+    var voiceNote by remember { mutableStateOf<String?>(null) }
+    val photos = remember { mutableStateListOf<Bitmap>() }
     val listState = rememberLazyListState()
+    var spokenAt by remember { mutableLongStateOf(state.messages.lastOrNull { it.role == "assistant" }?.at ?: 0L) }
+    val recognizer = remember {
+        if (SpeechRecognizer.isRecognitionAvailable(context)) {
+            runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
+        } else {
+            null
+        }
+    }
+    val speaker = remember {
+        lateinit var engine: TextToSpeech
+        engine = TextToSpeech(context) { ready ->
+            if (ready == TextToSpeech.SUCCESS) engine.language = Locale.SIMPLIFIED_CHINESE
+        }
+        engine
+    }
+    DisposableEffect(recognizer, speaker) {
+        onDispose {
+            recognizer?.destroy()
+            speaker.stop()
+            speaker.shutdown()
+        }
+    }
+    val microphone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            listening = startChatSpeech(recognizer, { voiceNote = it }, {
+                listening = false
+                draft = if (draft.isBlank()) it else "${draft.trim()} $it"
+                voiceNote = null
+            }, {
+                listening = false
+                voiceNote = it
+            })
+        } else {
+            voiceNote = "没有麦克风权限。"
+        }
+    }
+    val gallery = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val decoded = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri -> context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } }
+            }
+            addChatPhotos(photos, decoded)
+            if (photos.size >= 4) voiceNote = "一次最多四张。"
+        }
+    }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
+        if (bitmap != null) addChatPhotos(photos, listOf(bitmap))
+    }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) camera.launch(null) else voiceNote = "没有相机权限。"
+    }
     LaunchedEffect(state.messages.size) {
         if (state.messages.isNotEmpty()) listState.animateScrollToItem(state.messages.lastIndex)
     }
+    LaunchedEffect(state.messages.lastOrNull()?.at, speakBack) {
+        val last = state.messages.lastOrNull() ?: return@LaunchedEffect
+        if (!speakBack || last.role != "assistant" || last.at == spokenAt) return@LaunchedEffect
+        spokenAt = last.at
+        speaker.speak(last.text, TextToSpeech.QUEUE_FLUSH, null, "ruriko")
+    }
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("琉璃子", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
-        Text("她记得锁定时间、任务和 Beta 点。加减时间和布置任务，要等软件核对后才会生效。", color = Quiet, fontSize = 13.sp)
+        Text("可以打字、说话，也可以发最多四张照片。聊天里的照片不会直接把任务勾掉。", color = Quiet, fontSize = 13.sp)
         LazyColumn(state = listState, modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(state.messages, key = { "${it.at}-${it.role}-${it.text.hashCode()}" }) { line ->
                 val mine = line.role == "user"
@@ -81,24 +158,144 @@ internal fun CompanionChatScreen(
             }
         }
         status?.let { Text(it, color = Quiet, fontSize = 12.sp) }
+        voiceNote?.let { Text(it, color = Quiet, fontSize = 12.sp) }
+        if (photos.isNotEmpty()) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                photos.forEachIndexed { index, bitmap ->
+                    Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = "待发送的第 ${index + 1} 张",
+                        modifier = Modifier.size(72.dp),
+                        contentScale = ContentScale.Crop,
+                    )
+                }
+            }
+            TextButton(onClick = { photos.clear() }) { Text("清掉照片") }
+        }
         OutlinedTextField(
             value = draft,
             onValueChange = { draft = it },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("跟她说") },
+            label = { Text(if (listening) "正在听…" else "跟她说") },
             minLines = 2,
         )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        ) {
+            TextButton(onClick = { gallery.launch("image/*") }, enabled = !busy) { Text("相册") }
+            TextButton(
+                onClick = {
+                    if (context.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        camera.launch(null)
+                    } else {
+                        cameraPermission.launch(android.Manifest.permission.CAMERA)
+                    }
+                },
+                enabled = !busy,
+            ) { Text("拍照") }
+            TextButton(
+                onClick = {
+                    if (listening) {
+                        recognizer?.stopListening()
+                        listening = false
+                        return@TextButton
+                    }
+                    if (recognizer == null) {
+                        voiceNote = "这部手机没有语音识别。"
+                        return@TextButton
+                    }
+                    if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        listening = startChatSpeech(recognizer, { voiceNote = it }, {
+                            listening = false
+                            draft = if (draft.isBlank()) it else "${draft.trim()} $it"
+                            voiceNote = null
+                        }, {
+                            listening = false
+                            voiceNote = it
+                        })
+                    } else {
+                        microphone.launch(android.Manifest.permission.RECORD_AUDIO)
+                    }
+                },
+                enabled = !busy,
+            ) { Text(if (listening) "停止" else "说话") }
+            FilterChip(selected = speakBack, onClick = {
+                speakBack = !speakBack
+                if (!speakBack) speaker.stop()
+            }, label = { Text("她出声") })
+        }
         Button(
             onClick = {
                 val text = draft.trim()
-                if (text.isNotBlank()) {
-                    draft = ""
-                    onSend(text)
-                }
+                if (text.isBlank() && photos.isEmpty()) return@Button
+                val sending = photos.toList()
+                draft = ""
+                photos.clear()
+                recognizer?.stopListening()
+                listening = false
+                onSend(text, sending)
             },
-            enabled = !busy && draft.isNotBlank() && state.canAskAi(),
+            enabled = !busy && (draft.isNotBlank() || photos.isNotEmpty()) && state.canAskAi(),
             modifier = Modifier.fillMaxWidth(),
         ) { Text(if (busy) "她在看…" else "发送") }
+    }
+}
+
+private fun addChatPhotos(target: MutableList<Bitmap>, incoming: List<Bitmap>) {
+    incoming.forEach { bitmap ->
+        if (target.size >= 4) return
+        target.add(bitmap)
+    }
+}
+
+private fun startChatSpeech(
+    recognizer: SpeechRecognizer?,
+    onPartial: (String) -> Unit,
+    onDone: (String) -> Unit,
+    onError: (String) -> Unit,
+): Boolean {
+    if (recognizer == null) {
+        onError("这部手机没有语音识别。")
+        return false
+    }
+    recognizer.setRecognitionListener(object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {}
+        override fun onError(error: Int) {
+            onError(
+                when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "没有听到。"
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "没有麦克风权限。"
+                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "语音识别连不上。"
+                    else -> "语音没有完成。"
+                },
+            )
+        }
+        override fun onResults(results: Bundle?) {
+            val heard = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+            if (heard.isBlank()) onError("没有听到。") else onDone(heard)
+        }
+        override fun onPartialResults(partialResults: Bundle?) {
+            val heard = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+            if (heard.isNotBlank()) onPartial(heard)
+        }
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+    })
+    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+    }
+    return runCatching {
+        recognizer.startListening(intent)
+        true
+    }.getOrElse {
+        onError("语音没有开始。")
+        false
     }
 }
 

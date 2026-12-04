@@ -177,10 +177,14 @@ internal object ChatGptSubscription {
     fun completeText(context: Context, prompt: String, model: String, effort: String): String =
         complete(context, model, effort, JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
 
-    fun completeImage(context: Context, prompt: String, bitmap: Bitmap, model: String, effort: String): String {
-        val content = JSONArray()
-            .put(JSONObject().put("type", "input_text").put("text", prompt))
-            .put(JSONObject().put("type", "input_image").put("image_url", "data:image/jpeg;base64,${bitmap.scaledForUpload().toJpegBase64()}"))
+    fun completeImage(context: Context, prompt: String, bitmap: Bitmap, model: String, effort: String): String =
+        completeImages(context, prompt, listOf(bitmap), model, effort)
+
+    fun completeImages(context: Context, prompt: String, bitmaps: List<Bitmap>, model: String, effort: String): String {
+        val content = JSONArray().put(JSONObject().put("type", "input_text").put("text", prompt))
+        bitmaps.forEach { bitmap ->
+            content.put(JSONObject().put("type", "input_image").put("image_url", "data:image/jpeg;base64,${bitmap.scaledForUpload().toJpegBase64()}"))
+        }
         val input = JSONArray().put(JSONObject().put("role", "user").put("content", content))
         return complete(context, model, effort, input)
     }

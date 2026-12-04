@@ -185,7 +185,7 @@ private fun splitSpeech(raw: String): Pair<String, JSONArray> {
     return speech to actions
 }
 
-internal fun chatPrompt(context: Context, state: AppState, userText: String, now: Long = System.currentTimeMillis()): String {
+internal fun chatPrompt(context: Context, state: AppState, userText: String, imageCount: Int = 0, now: Long = System.currentTimeMillis()): String {
     val persona = context.assets.open("ruriko.txt").bufferedReader().use { it.readText() }
     val remaining = max(0L, state.lockedUntilMillis - now) / 60_000L
     val openTasks = JSONArray().apply {
@@ -218,7 +218,7 @@ internal fun chatPrompt(context: Context, state: AppState, userText: String, now
         你现在在 betalocker 里和波奇聊天。下面的记录由软件提供，是事实。不要改写它们，也不要声称自己已经改了锁或任务。
         软件只执行你在回复最后给出的 JSON。没有这段 JSON，锁定时间、任务和收藏都不会变化。
         一次最多加减 $PerMessageMinutes 分钟，当天合计最多 $DailyMinutes 分钟。你不能把剩余时间减到 $MinimumRemainingMinutes 分钟以下，也不能靠聊天直接开锁。
-        你不能在聊天里把任务标成完成。波奇要在任务页拍照，软件会另一次把照片交给你。
+        你不能在聊天里把任务标成完成。波奇要在任务页把照片交给软件，那一次才算验收。聊天里的照片只用来说话。
         紧急解锁是手机上的按钮，三天一次，你不能阻止。发生之后，记录里会写出来。
         收藏里的原图不会自动给你。你可以给一次观看资格。
         先写给波奇看的话。最后另起一行，只放一个 json 代码块，格式固定为 {"actions":[]}。
@@ -242,34 +242,39 @@ internal fun chatPrompt(context: Context, state: AppState, userText: String, now
 
         波奇刚说：
         ${userText.trim()}
+        ${if (imageCount > 0) "这次消息附了 $imageCount 张照片，就在这条输入里。看着照片回复。这些照片不会把任务勾成完成。" else "这次没有附照片。"}
     """.trimIndent()
 }
 
-internal fun taskProofPrompt(task: DailyTask, code: String): String = """
-    你是琉璃子，正在验收一张任务照片。
+internal fun taskProofPrompt(task: DailyTask, count: Int): String = """
+    你是琉璃子，正在验收这个任务的照片。一共 $count 张，合在一起看。
     任务：${task.title}
-    照片里必须能看见这组数字：$code
-    数字要写在纸上或显示在另一块屏幕上。提示词本身不算。
-    只有照片清楚表明这件任务已经做完，并且数字对得上，verdict 才能是 PASSED。
+    照片要能说明这件事已经做了：笔记、单词、练习纸、完成的现场都可以。
+    不要因为照片里没有某一组数字就拒绝。这次没有要求写数字。
+    只有照片和任务明显无关、看不清、或看不出已经做完时，verdict 才是 FAILED。
     reason 用简体中文写一两句，像琉璃子在聊天里说话，不要写成审查报告。
-    只返回 JSON：{"code_matches":true,"task_done":true,"confidence":0.0,"verdict":"PASSED","reason":""}
+    只返回 JSON：{"task_done":true,"confidence":0.0,"verdict":"PASSED","reason":""}
 """.trimIndent()
 
 internal object AiChannel {
-    fun complete(context: Context, state: AppState, prompt: String): String = when (state.aiProvider) {
-        "grok" -> GrokSubscription.completeText(context, prompt, state.grokModel)
-        "chatgpt" -> ChatGptSubscription.completeText(context, prompt, state.chatGptModel, state.chatGptEffort)
-        else -> geminiText(state.geminiApiKey, prompt)
+    fun complete(context: Context, state: AppState, prompt: String, images: List<Bitmap> = emptyList()): String {
+        if (images.isEmpty()) {
+            return when (state.aiProvider) {
+                "grok" -> GrokSubscription.completeText(context, prompt, state.grokModel)
+                "chatgpt" -> ChatGptSubscription.completeText(context, prompt, state.chatGptModel, state.chatGptEffort)
+                else -> geminiText(state.geminiApiKey, prompt)
+            }
+        }
+        return when (state.aiProvider) {
+            "grok" -> GrokSubscription.completeImages(context, prompt, images, state.grokModel)
+            "chatgpt" -> ChatGptSubscription.completeImages(context, prompt, images, state.chatGptModel, state.chatGptEffort)
+            else -> geminiImages(state.geminiApiKey, prompt, images)
+        }
     }
 
-    fun verifyTask(context: Context, state: AppState, task: DailyTask, code: String, bitmap: Bitmap): ProofVerdict {
-        val prompt = taskProofPrompt(task, code)
-        val text = when (state.aiProvider) {
-            "grok" -> GrokSubscription.completeImage(context, prompt, bitmap, state.grokModel)
-            "chatgpt" -> ChatGptSubscription.completeImage(context, prompt, bitmap, state.chatGptModel, state.chatGptEffort)
-            else -> geminiImage(state.geminiApiKey, prompt, bitmap)
-        }
-        return parseTaskVerdict(text)
+    fun verifyTask(context: Context, state: AppState, task: DailyTask, bitmaps: List<Bitmap>): ProofVerdict {
+        val prompt = taskProofPrompt(task, bitmaps.size)
+        return parseTaskVerdict(complete(context, state, prompt, bitmaps))
     }
 }
 
@@ -279,9 +284,8 @@ private fun parseTaskVerdict(text: String): ProofVerdict {
     val end = cleaned.lastIndexOf('}')
     val json = if (start >= 0 && end > start) JSONObject(cleaned.substring(start, end + 1)) else JSONObject(cleaned)
     val verdict = json.optString("verdict", "FAILED").uppercase()
-    val passed = (verdict == "PASSED" || verdict == "PASS") &&
-        json.optBoolean("code_matches", false) &&
-        json.optBoolean("task_done", false)
+    val taskDone = if (json.has("task_done")) json.optBoolean("task_done") else verdict == "PASSED" || verdict == "PASS"
+    val passed = (verdict == "PASSED" || verdict == "PASS") && taskDone
     return ProofVerdict(
         passed = passed,
         confidence = json.optDouble("confidence", 0.0).coerceIn(0.0, 1.0),
@@ -295,22 +299,19 @@ private fun geminiText(apiKey: String, prompt: String): String {
     return geminiReply(geminiCall(apiKey, request))
 }
 
-private fun geminiImage(apiKey: String, prompt: String, bitmap: Bitmap): String {
+private fun geminiImages(apiKey: String, prompt: String, bitmaps: List<Bitmap>): String {
+    val parts = JSONArray().put(JSONObject().put("text", prompt))
+    bitmaps.forEach { bitmap ->
+        parts.put(
+            JSONObject().put(
+                "inline_data",
+                JSONObject().put("mime_type", "image/jpeg").put("data", bitmap.scaledForUpload().toJpegBase64()),
+            ),
+        )
+    }
     val request = JSONObject().put(
         "contents",
-        JSONArray().put(
-            JSONObject().put("role", "user").put(
-                "parts",
-                JSONArray()
-                    .put(JSONObject().put("text", prompt))
-                    .put(
-                        JSONObject().put(
-                            "inline_data",
-                            JSONObject().put("mime_type", "image/jpeg").put("data", bitmap.scaledForUpload().toJpegBase64()),
-                        ),
-                    ),
-            ),
-        ),
+        JSONArray().put(JSONObject().put("role", "user").put("parts", parts)),
     )
     return geminiReply(geminiCall(apiKey, request))
 }

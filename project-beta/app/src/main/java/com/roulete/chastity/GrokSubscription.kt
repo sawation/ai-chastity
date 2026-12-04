@@ -101,10 +101,14 @@ internal object GrokSubscription {
     fun completeText(context: Context, prompt: String, model: String): String =
         completeBody(context, JSONObject().put("model", chosen(model)).put("input", prompt).put("stream", false))
 
-    fun completeImage(context: Context, prompt: String, bitmap: Bitmap, model: String): String {
-        val content = JSONArray()
-            .put(JSONObject().put("type", "input_text").put("text", prompt))
-            .put(JSONObject().put("type", "input_image").put("image_url", "data:image/jpeg;base64,${bitmap.scaledForUpload().toJpegBase64()}"))
+    fun completeImage(context: Context, prompt: String, bitmap: Bitmap, model: String): String =
+        completeImages(context, prompt, listOf(bitmap), model)
+
+    fun completeImages(context: Context, prompt: String, bitmaps: List<Bitmap>, model: String): String {
+        val content = JSONArray().put(JSONObject().put("type", "input_text").put("text", prompt))
+        bitmaps.forEach { bitmap ->
+            content.put(JSONObject().put("type", "input_image").put("image_url", "data:image/jpeg;base64,${bitmap.scaledForUpload().toJpegBase64()}"))
+        }
         val input = JSONArray().put(JSONObject().put("role", "user").put("content", content))
         return completeBody(context, JSONObject().put("model", chosen(model)).put("input", input).put("stream", false))
     }
