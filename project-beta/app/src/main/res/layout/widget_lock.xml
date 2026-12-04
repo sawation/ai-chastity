@@ -21,7 +21,7 @@
             android:id="@+id/widget_hours_text"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="0h locked"
+            android:text="未锁定"
             android:textColor="#FFFFFF"
             android:textSize="22sp"
             android:textStyle="bold"
@@ -31,7 +31,7 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="the longer your clit get locked, the better the world is"
+            android:text="锁得越久，越老实。"
             android:textColor="#99FFFFFF"
             android:textSize="11sp"
             android:gravity="center"

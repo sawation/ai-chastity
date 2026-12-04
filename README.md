@@ -18,9 +18,9 @@ Grok 在这一版里不能决定锁定时长，也不能开锁。
 
 工程里的正式包使用调试证书签名，这份也是。手机上如果已经装着以前的 Luna Control，直接覆盖会因签名不同被系统拒绝。先在应用里导出备份，再卸载旧包，然后安装这个文件。卸载会清掉手机上的本地记录。
 
-`public/project-beta.apk` 是 ProjectBeta / betalocker `0.1.0` 的调试包，包名 `com.roulete.chastity.debug`。它和正式包可以同时安装。设置里可以选择 Grok 订阅，证明照片可以在佩戴照片和锁盒照片之间切换。第一屏有「不绑定锁盒，先进入软件」。SHA256：
+`public/project-beta.apk` 是 ProjectBeta / betalocker `0.1.0` 的调试包，包名 `com.roulete.chastity.debug`。它和正式包可以同时安装。界面是简体中文。任务验收可以拍照，也可以从相册选已经拍好的照片。设置里可以选择 Grok 订阅，证明照片可以在佩戴照片和锁盒照片之间切换。第一屏有「不绑定锁盒，先进入软件」。SHA256：
 
-`046621eb2c143b1d5f62757ee5253fce9606f63a36804f378059e8b04c5ec95b`
+`b63465fe2cfe72ebe4133c423ace69ef494b9cc7ded2112d393e79629fa86ffb`
 
 ## 本地运行
 

@@ -397,28 +397,28 @@ private enum class Rarity {
 }
 
 internal enum class CaseType(val title: String, val subtitle: String) {
-    Pity("Pity Case", "Soft odds. Still embarrassing."),
-    Denial("Denial Case", "The default little trap."),
-    Extinction("Extinction Case", "For bad decisions only."),
+    Pity("怜悯盒", "概率偏软。"),
+    Denial("拒绝盒", "默认的那一档。"),
+    Extinction("终结盒", "留给糟糕的决定。"),
 }
 
 private enum class GamblingMachine(val title: String, val subtitle: String) {
-    Case("Case", "Classic reel sentence box."),
-    Roulette("Roulette", "Pick number and color."),
-    Tower("Cage Tower", "Climb, cash out, or collapse."),
-    Drop("Lock Drop", "Ball drop into sentence slots."),
+    Case("抽盒", "经典转盘。"),
+    Roulette("轮盘", "选数字和颜色。"),
+    Tower("锁塔", "往上爬，收手，或者塌掉。"),
+    Drop("落锁", "球掉进时间格子。"),
 }
 
 private enum class DropRisk(val title: String) {
-    Low("Low"),
-    Mid("Mid"),
-    High("High"),
+    Low("低"),
+    Mid("中"),
+    High("高"),
 }
 
 private enum class RouletteBetColor(val label: String) {
-    Red("Red"),
-    Black("Black"),
-    Green("Green"),
+    Red("红"),
+    Black("黑"),
+    Green("绿"),
 }
 
 private data class GamblingResult(
@@ -474,35 +474,35 @@ private data class TutorialPage(
 
 private val tutorialPages = listOf(
     TutorialPage(
-        title = "Your sentence",
-        body = "This is the live lock countdown. Time is stored as an end date, so closing the app does not stop it.",
+        title = "锁定倒计时",
+        body = "这是正在走的锁定倒计时。时间记的是结束时刻，关掉软件也不会停。",
         screen = Screen.Dashboard,
         target = TutorialTarget.Countdown,
     ),
     TutorialPage(
-        title = "Build today's missions",
-        body = "Add missions here, then Validate sends only new or edited ones to Gemini. Approved missions pay BetaTokens when completed.",
+        title = "今天的任务",
+        body = "在这里添加任务，再点校验。只有新的或改过的任务会交给当前的 AI。通过之后，完成才发 Beta 点。",
         screen = Screen.Tasks,
         target = TutorialTarget.MissionActions,
     ),
     TutorialPage(
-        title = "Spend your BetaTokens",
-        body = "Pick a machine from this grid. Every play costs tokens and its result can add or remove lock time.",
+        title = "花掉 Beta 点",
+        body = "从这里选一个玩法。每次都花点数，结果可能增加或减少锁定时间。",
         screen = Screen.Gacha,
         target = TutorialTarget.GamblingChoices,
     ),
     TutorialPage(
-        title = "Everything else lives here",
-        body = "Open the menu for History, Shop, Settings, and the button to replay this tour.",
+        title = "其他功能在菜单里",
+        body = "打开菜单可以看记录、商店、收藏和设置，也可以重看这次引导。",
         screen = Screen.Dashboard,
         target = TutorialTarget.Menu,
     ),
     TutorialPage(
-        title = "Connect Gemini",
-        body = "Paste a Gemini API key here. It stays in this app's local storage and powers mission validation and proof checks.",
+        title = "连接 Gemini",
+        body = "把 Gemini 密钥贴在这里。它只存在这部手机上，用来校验任务和看证明照片。",
         screen = Screen.Settings,
         target = TutorialTarget.GeminiSetup,
-        actionLabel = "Open Google AI Studio",
+        actionLabel = "打开 Google AI Studio",
         actionUrl = "https://aistudio.google.com/apikey",
     ),
 )
@@ -516,60 +516,60 @@ private fun Modifier.tutorialTarget(
 
 private val prizeTables = mapOf(
     CaseType.Pity to listOf(
-        Prize("Tiny Lecture for Tiny Dick", "+30 minutes. A soft warning for a tiny problem.", 30, Rarity.MilSpec, 1350),
-        Prize("Cute Little Delay, Still Useless", "+1 hour. Even your luck is unimpressive.", 1.hoursMinutes, Rarity.MilSpec, 1250),
-        Prize("Training Wheels for a Failure", "+2 hours. You still need help staying locked.", 2.hoursMinutes, Rarity.MilSpec, 1050),
-        Prize("Pity Drip, Don’t Get Excited", "-30 minutes. Take the crumb and stop pretending it means freedom.", -30, Rarity.MilSpec, 850),
-        Prize("Mercy Crumb for a Locked Loser", "-1 hour. A consolation prize for losing properly.", -1.hoursMinutes, Rarity.MilSpec, 560),
-        Prize("Soft Denial, Stay Desperate", "+4 hours. Hope is still not getting you out.", 4.hoursMinutes, Rarity.Restricted, 520),
-        Prize("Good Boy Delay (you’re not one)", "+6 hours. Wear the label; you haven’t earned the title.", 6.hoursMinutes, Rarity.Restricted, 390),
-        Prize("Leash Loosened… Barely", "-3 hours. The leash moved; you did not.", -3.hoursMinutes, Rarity.Restricted, 220),
-        Prize("One-Day Reminder You’re Owned", "+1 day. Let the calendar reinforce the ownership.", 1.daysMinutes, Rarity.Classified, 120),
-        Prize("Annoying Mercy, Don’t Thank Me", "-6 hours. Accept the discount without getting grateful.", -6.hoursMinutes, Rarity.Classified, 85),
-        Prize("Pity Coupon for a Cuck", "-1 day. Spend your little coupon and stay embarrassed.", -1.daysMinutes, Rarity.Covert, 20),
-        Prize("Soft Reset Fantasy, Still Caged", "-2 days. Imagine release while the cage stays shut.", -2.daysMinutes, Rarity.Gold, 3),
+        Prize("小小警告", "加 30 分钟。先给一个轻的提醒。", 30, Rarity.MilSpec, 1350),
+        Prize("可爱的小拖延", "加 1 小时。这点运气也不算什么。", 1.hoursMinutes, Rarity.MilSpec, 1250),
+        Prize("还得靠辅助", "加 2 小时。锁还是得接着戴。", 2.hoursMinutes, Rarity.MilSpec, 1050),
+        Prize("别高兴太早", "减 30 分钟。拿着这点碎屑就好。", -30, Rarity.MilSpec, 850),
+        Prize("安慰奖", "减 1 小时。只是输得整齐一点。", -1.hoursMinutes, Rarity.MilSpec, 560),
+        Prize("软拒绝", "加 4 小时。盼着出去也出不去。", 4.hoursMinutes, Rarity.Restricted, 520),
+        Prize("乖孩子的拖延", "加 6 小时。这个称呼你还没挣到。", 6.hoursMinutes, Rarity.Restricted, 390),
+        Prize("绳子松了一点", "减 3 小时。绳子动了，你没有。", -3.hoursMinutes, Rarity.Restricted, 220),
+        Prize("一天的提醒", "加 1 天。让日历再记你一笔。", 1.daysMinutes, Rarity.Classified, 120),
+        Prize("别谢我", "减 6 小时。收下就行，不必感激。", -6.hoursMinutes, Rarity.Classified, 85),
+        Prize("可怜的券", "减 1 天。券花掉，人还在锁里。", -1.daysMinutes, Rarity.Covert, 20),
+        Prize("幻想里的重置", "减 2 天。可以想，锁还关着。", -2.daysMinutes, Rarity.Gold, 3),
     ),
     CaseType.Denial to listOf(
-        Prize("Still Tiny, Always Will Be", "+2 hours. A little attempt, same little result.", 2.hoursMinutes, Rarity.MilSpec, 1300),
-        Prize("Denied Again, Cry About It", "+4 hours. The lock heard you hope and added time.", 4.hoursMinutes, Rarity.MilSpec, 1300),
-        Prize("Clitty Timeout, Hands Off", "+6 hours. Hands stay away; your frustration can stay close.", 6.hoursMinutes, Rarity.MilSpec, 1200),
-        Prize("Extinction Day, No Release", "+1 day. Put the fantasy back in the drawer.", 1.daysMinutes, Rarity.MilSpec, 1050),
-        Prize("Hands Homework, Edge and Fail", "Extra 100 Edges. Work harder at failing.", 0, Rarity.MilSpec, 950),
-        Prize("Pity Drip, Then Nothing", "-30 minutes. Enjoy the drip; nothing else is coming.", -30, Rarity.MilSpec, 650),
-        Prize("Micro Mercy, Instantly Regretted", "-1 hour. One hour off, immediately regretted. Don’t smile.", -1.hoursMinutes, Rarity.MilSpec, 350),
-        Prize("Bedtime Caged, Dream of Cock", "+12 hours. Sleep locked and dream about what you cannot touch.", 12.hoursMinutes, Rarity.Restricted, 420),
-        Prize("Two-Day Toy, Not Yours", "+2 days. The toy stays out of reach; so does release.", 2.daysMinutes, Rarity.Restricted, 360),
-        Prize("Denial Debt, Keep Paying", "Double current sentence, capped at +3 days. Interest is due immediately.", Int.MIN_VALUE, Rarity.Restricted, 300),
-        Prize("Cage Vacation, No Exit", "+3 days. Check in, settle down, and forget the exit.", 3.daysMinutes, Rarity.Restricted, 260),
-        Prize("Leash Loosened… Then Tightened", "-3 hours. A brief slip, followed by a tighter pull.", -3.hoursMinutes, Rarity.Restricted, 180),
-        Prize("Calendar Tax, Another Week", "+5 days. The calendar takes another week from you.", 5.daysMinutes, Rarity.Classified, 95),
-        Prize("A Week Beneath Me", "+7 days. Spend another week exactly where you belong.", 7.daysMinutes, Rarity.Classified, 80),
-        Prize("Look, Drip, Suffer", "No touch and daily check-ins for 2 weeks. Watch, report, and suffer.", 0, Rarity.Classified, 70),
-        Prize("Mercy Leak, Wasted", "-12 hours. Even your lucky leak feels wasted.", -12.hoursMinutes, Rarity.Classified, 40),
-        Prize("Extinction Spiral, Keep Spinning", "+14 to +21 days randomized. The wheel keeps turning until hope gives up.", Int.MAX_VALUE, Rarity.Covert, 26),
-        Prize("Sentence Breeder, Stay Locked", "Current sentence is completely doubled. Your sentence reproduces; you remain locked.", Int.MIN_VALUE + 1, Rarity.Covert, 20),
-        Prize("Pity Coupon, Expired", "-1 day. The coupon is expired; the tiny mercy is still insulting.", -1.daysMinutes, Rarity.Covert, 12),
-        Prize("Total Blackout, No Hope", "+120 Days. Four months of darkness, with no hope attached.", 120.daysMinutes, Rarity.Gold, 25),
-        Prize("Thirty-Minute Accident, Then Back In", "30 Minutes of Freedom. Enjoy the accident, then get back in.", -30, Rarity.Gold, 1),
+        Prize("还是那么小", "加 2 小时。试了一次，结果还是那样。", 2.hoursMinutes, Rarity.MilSpec, 1300),
+        Prize("又被拒绝", "加 4 小时。一盼，时间就加上了。", 4.hoursMinutes, Rarity.MilSpec, 1300),
+        Prize("手放开", "加 6 小时。手离开，烦躁可以留下。", 6.hoursMinutes, Rarity.MilSpec, 1200),
+        Prize("没有释放的一天", "加 1 天。把幻想收回去。", 1.daysMinutes, Rarity.MilSpec, 1050),
+        Prize("手上的作业", "额外 100 次边缘。继续失败。", 0, Rarity.MilSpec, 950),
+        Prize("滴一点，然后没有", "减 30 分钟。就这一点，别的没有。", -30, Rarity.MilSpec, 650),
+        Prize("马上后悔的仁慈", "减 1 小时。刚减下来就该后悔。", -1.hoursMinutes, Rarity.MilSpec, 350),
+        Prize("锁着睡", "加 12 小时。锁着睡，梦里也别碰。", 12.hoursMinutes, Rarity.Restricted, 420),
+        Prize("两天的玩具", "加 2 天。玩具够不着，释放也够不着。", 2.daysMinutes, Rarity.Restricted, 360),
+        Prize("拒绝的债", "当前剩余时间翻倍，最多加 3 天。利息马上收。", Int.MIN_VALUE, Rarity.Restricted, 300),
+        Prize("没有出口的假期", "加 3 天。住下来，别找出口。", 3.daysMinutes, Rarity.Restricted, 260),
+        Prize("松一下，再收紧", "减 3 小时。松完立刻又拉紧。", -3.hoursMinutes, Rarity.Restricted, 180),
+        Prize("日历税", "加 5 天。日历再拿走一周。", 5.daysMinutes, Rarity.Classified, 95),
+        Prize("在我下面的一周", "加 7 天。按原定计划再待一周。", 7.daysMinutes, Rarity.Classified, 80),
+        Prize("看、滴、忍", "两周不许碰，并且每天报备。", 0, Rarity.Classified, 70),
+        Prize("漏掉的仁慈", "减 12 小时。这点运气也浪费了。", -12.hoursMinutes, Rarity.Classified, 40),
+        Prize("继续转的螺旋", "随机加 14 到 21 天。轮子不停。", Int.MAX_VALUE, Rarity.Covert, 26),
+        Prize("刑期自己长", "当前剩余时间直接翻倍。人继续锁着。", Int.MIN_VALUE + 1, Rarity.Covert, 20),
+        Prize("过期的券", "减 1 天。券是过期的，这点减免仍然寒酸。", -1.daysMinutes, Rarity.Covert, 12),
+        Prize("完全黑掉", "加 120 天。四个月，不附带希望。", 120.daysMinutes, Rarity.Gold, 25),
+        Prize("三十分钟的事故", "减 30 分钟。事故结束就回去。", -30, Rarity.Gold, 1),
     ),
     CaseType.Extinction to listOf(
-        Prize("No Mercy Warmup", "+6 hours. This is the gentle warmup. It gets worse.", 6.hoursMinutes, Rarity.MilSpec, 1200),
-        Prize("Twelve-Hour Reminder You’re Nothing", "+12 hours. Twelve hours to remember how little your hope matters.", 12.hoursMinutes, Rarity.MilSpec, 1150),
-        Prize("One-Day Ownership, Permanent Mindset", "+1 day. One day of ownership to make the mindset permanent.", 1.daysMinutes, Rarity.MilSpec, 1000),
-        Prize("Two-Day Correction", "+2 days. Two days should correct that optimism.", 2.daysMinutes, Rarity.MilSpec, 850),
-        Prize("Tiny Mercy Error, Fixed", "-30 minutes. A tiny error in mercy, corrected by your continued existence.", -30, Rarity.MilSpec, 420),
-        Prize("Weekend Removed", "+3 days. Your weekend has been removed from the schedule.", 3.daysMinutes, Rarity.Restricted, 520),
-        Prize("Five-Day Lesson in Failure", "+5 days. Five days to study the same lesson: you fail.", 5.daysMinutes, Rarity.Restricted, 390),
-        Prize("Sentence Debt, Compound Interest", "Double current sentence, capped at +3 days. The debt compounds because you do.", Int.MIN_VALUE, Rarity.Restricted, 300),
-        Prize("Mercy Leak, Clean It Up", "-1 hour. Clean up the mercy leak and stop calling it luck.", -1.hoursMinutes, Rarity.Restricted, 130),
-        Prize("A Week Beneath Me", "+7 days. A full week beneath me, exactly as scheduled.", 7.daysMinutes, Rarity.Classified, 160),
-        Prize("Two-Week Drain", "+14 days. Two weeks drained from your life and poured into the lock.", 14.daysMinutes, Rarity.Classified, 90),
-        Prize("Barely Spared, Still Owned", "-3 hours. Barely spared, never released, still owned.", -3.hoursMinutes, Rarity.Classified, 35),
-        Prize("Extinction Spiral", "+14 to +21 days randomized. The spiral has no concern for your plans.", Int.MAX_VALUE, Rarity.Covert, 45),
-        Prize("Sentence Breeder", "Current sentence is completely doubled. The sentence grows; your freedom does not.", Int.MIN_VALUE + 1, Rarity.Covert, 36),
-        Prize("Pity Coupon (worthless)", "-1 day. Worthless luck, briefly less sentence, no dignity returned.", -1.daysMinutes, Rarity.Covert, 10),
-        Prize("Total Blackout", "+120 Days. Four months erased from anything resembling freedom.", 120.daysMinutes, Rarity.Gold, 35),
-        Prize("Thirty-Minute Accident", "30 Minutes of Freedom. A brief administrative error before the cage closes again.", -30, Rarity.Gold, 1),
+        Prize("没有仁慈的热身", "加 6 小时。这还只是热身。", 6.hoursMinutes, Rarity.MilSpec, 1200),
+        Prize("十二小时的提醒", "加 12 小时。用来记住盼头有多小。", 12.hoursMinutes, Rarity.MilSpec, 1150),
+        Prize("一天的所有权", "加 1 天。让这个念头待久一点。", 1.daysMinutes, Rarity.MilSpec, 1000),
+        Prize("两天的纠正", "加 2 天。用来纠正那点乐观。", 2.daysMinutes, Rarity.MilSpec, 850),
+        Prize("微小的差错", "减 30 分钟。仁慈出了一点错。", -30, Rarity.MilSpec, 420),
+        Prize("周末被拿掉", "加 3 天。周末从日程里拿掉。", 3.daysMinutes, Rarity.Restricted, 520),
+        Prize("五天的课", "加 5 天。同一课再上五天。", 5.daysMinutes, Rarity.Restricted, 390),
+        Prize("复利的债", "当前剩余时间翻倍，最多加 3 天。", Int.MIN_VALUE, Rarity.Restricted, 300),
+        Prize("把漏掉的清掉", "减 1 小时。别把这叫运气。", -1.hoursMinutes, Rarity.Restricted, 130),
+        Prize("在我下面的一周", "加 7 天。按原定计划再待一周。", 7.daysMinutes, Rarity.Classified, 160),
+        Prize("抽走两周", "加 14 天。两周倒进锁里。", 14.daysMinutes, Rarity.Classified, 90),
+        Prize("勉强饶过", "减 3 小时。没放出来。", -3.hoursMinutes, Rarity.Classified, 35),
+        Prize("终结螺旋", "随机加 14 到 21 天。不管你的计划。", Int.MAX_VALUE, Rarity.Covert, 45),
+        Prize("刑期繁殖", "当前剩余时间直接翻倍。自由不跟着长。", Int.MIN_VALUE + 1, Rarity.Covert, 36),
+        Prize("没用的券", "减 1 天。短暂少一点，尊严不退回。", -1.daysMinutes, Rarity.Covert, 10),
+        Prize("完全黑掉", "加 120 天。四个月从自由里划掉。", 120.daysMinutes, Rarity.Gold, 35),
+        Prize("三十分钟事故", "减 30 分钟。行政差错，然后锁回去。", -30, Rarity.Gold, 1),
     ),
 )
 
@@ -618,8 +618,8 @@ private fun RouleteApp() {
             ),
             history = listOf(
                 HistoryEntry(
-                    title = "Proof check started",
-                    detail = "Timer frozen until verification passes.",
+                    title = "开始证明检查",
+                    detail = "通过之前，倒计时先冻住。",
                     minutesDelta = 0,
                     kind = "proof",
                 )
@@ -639,8 +639,8 @@ private fun RouleteApp() {
             penaltyMinutes = penaltyMinutes,
         )
         val entry = HistoryEntry(
-            title = if (verdict.passed) "Proof check passed" else "Proof check failed",
-            detail = "Code ${proof.code}. ${(verdict.confidence * 100).roundToInt()}% confidence. ${verdict.reason}",
+            title = if (verdict.passed) "证明通过" else "证明没过",
+            detail = "数字 ${proof.code}。把握 ${(verdict.confidence * 100).roundToInt()}%。${verdict.reason}",
             minutesDelta = penaltyMinutes,
             kind = "proof",
         )
@@ -664,9 +664,9 @@ private fun RouleteApp() {
             )
         }
         proofStatus = if (verdict.passed) {
-            "Proof passed. Timer resumed."
+            "通过。倒计时继续。"
         } else {
-            "Proof failed: ${verdict.reason}"
+            "没通过：${verdict.reason}"
         }
     }
 
@@ -708,7 +708,7 @@ private fun RouleteApp() {
         val draftTasks = state.tasks.filter { it.validationStatus == MissionValidationStatus.Draft }
         if (draftTasks.isEmpty()) {
             val validated = state.tasks.count { it.validationStatus == MissionValidationStatus.Validated }
-            missionValidationStatus = "$validated/${state.tasks.size} missions already judged. Edit rejected ones before trying again."
+            missionValidationStatus = "$validated/${state.tasks.size} 个任务已经校验过。被拒绝的先改掉再试。"
             return
         }
         if (!state.canAskAi()) {
@@ -716,7 +716,7 @@ private fun RouleteApp() {
             return
         }
         missionValidationBusy = true
-        missionValidationStatus = "Judging your mission${if (draftTasks.size == 1) "" else "s"}. You're not allowed to touch while you wait."
+        missionValidationStatus = "正在看这${if (draftTasks.size == 1) "条" else "些"}任务。先等结果。"
         scope.launch {
             val result = runCatching {
                 if (state.aiProvider == "gemini") {
@@ -736,10 +736,10 @@ private fun RouleteApp() {
                     val updatedState = state.applyMissionValidation(validations)
                     state = updatedState
                     val approved = updatedState.tasks.count { it.validationStatus == MissionValidationStatus.Validated }
-                    missionValidationStatus = "$approved/${updatedState.tasks.size} missions judged. Now behave."
+                    missionValidationStatus = "$approved/${updatedState.tasks.size} 个任务已校验。"
                 }
                 .onFailure {
-                    missionValidationStatus = "Judgment failed. Check your API key. ${it.message ?: ""}"
+                    missionValidationStatus = "校验失败。${it.message ?: ""}"
                 }
         }
     }
@@ -791,7 +791,7 @@ private fun RouleteApp() {
                         lockedSinceMillis = System.currentTimeMillis(),
                         history = listOf(
                             HistoryEntry(
-                                title = "Entered without a lock",
+                                title = "未绑定锁盒进入",
                                 detail = "没有绑定锁盒，计时还没有开始。",
                                 minutesDelta = 0,
                                 kind = "onboarding",
@@ -831,7 +831,7 @@ private fun RouleteApp() {
                     TopAppBar(
                         title = {
                             Column {
-                                Text(if (state.discreetMode) "Private Timer" else "betalocker", fontWeight = FontWeight.Black)
+                                Text(if (state.discreetMode) "私人计时" else "betalocker", fontWeight = FontWeight.Black)
                             }
                         },
                         navigationIcon = {
@@ -841,7 +841,7 @@ private fun RouleteApp() {
                                     tutorialBounds[target] = bounds
                                 },
                             ) {
-                                Icon(Icons.Filled.Menu, contentDescription = "Menu")
+                                Icon(Icons.Filled.Menu, contentDescription = "菜单")
                             }
                         },
                         actions = {
@@ -932,7 +932,7 @@ private fun RouleteApp() {
                                     return@DashboardScreen
                                 }
                                 proofBusy = true
-                                proofStatus = "Checking proof..."
+                                proofStatus = "正在看照片..."
                                 scope.launch {
                                     val verdict = runCatching {
                                         val subject = ProofSubject.fromStorage(state.proofSubject)
@@ -956,7 +956,7 @@ private fun RouleteApp() {
                                             )
                                         }
                                     }.getOrElse {
-                                        ProofVerdict(false, 0.0, "请求失败：${it.message ?: "unknown error"}")
+                                        ProofVerdict(false, 0.0, "请求失败：${it.message ?: "未知错误"}")
                                     }
                                     proofBusy = false
                                     applyProofVerdict(verdict)
@@ -1312,7 +1312,7 @@ private fun TutorialOverlay(
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Text("${step + 1}/$pageCount", color = Cyan, fontWeight = FontWeight.Black)
                     Spacer(Modifier.weight(1f))
-                    TextButton(onClick = onSkip) { Text("Skip") }
+                    TextButton(onClick = onSkip) { Text("跳过") }
                 }
                 Text(page.title, color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Black)
                 Text(page.body, color = Muted, fontSize = 15.sp)
@@ -1330,14 +1330,14 @@ private fun TutorialOverlay(
                         enabled = step > 0,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Back")
+                        Text("上一步")
                     }
                     Button(
                         onClick = onNext,
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Ink),
                     ) {
-                        Text(if (step == pageCount - 1) "Finish" else "Next")
+                        Text(if (step == pageCount - 1) "完成" else "下一步")
                     }
                 }
             }
@@ -1353,13 +1353,13 @@ private fun ShopScreen(state: AppState, onBuyShopMercy: (Int, Int) -> Unit) {
             .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item { Header("Shop", "Spend BetaTokens on tiny mercy.") }
-        item { StatPill("Balance", "${state.betaTokens} BetaTokens", Modifier.fillMaxWidth()) }
+        item { Header("商店", "用 Beta 点换一点时间。") }
+        item { StatPill("余额", "${state.betaTokens} Beta 点", Modifier.fillMaxWidth()) }
         items(
             listOf(
-                Triple("-2h mercy", 2.hoursMinutes, 40),
-                Triple("-4h mercy", 4.hoursMinutes, 80),
-                Triple("-6h mercy", 6.hoursMinutes, 115),
+                Triple("减少 2 小时", 2.hoursMinutes, 40),
+                Triple("减少 4 小时", 4.hoursMinutes, 80),
+                Triple("减少 6 小时", 6.hoursMinutes, 115),
             )
         ) { (label, minutes, cost) ->
             Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(8.dp)) {
@@ -1372,14 +1372,14 @@ private fun ShopScreen(state: AppState, onBuyShopMercy: (Int, Int) -> Unit) {
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                        Text("$cost BetaTokens", color = Muted, fontSize = 13.sp)
+                        Text("$cost Beta 点", color = Muted, fontSize = 13.sp)
                     }
                     Button(
                         onClick = { onBuyShopMercy(minutes, cost) },
                         enabled = state.betaTokens >= cost,
                         colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Ink),
                     ) {
-                        Text("Buy")
+                        Text("购买")
                     }
                 }
             }
@@ -1441,9 +1441,9 @@ private fun OnboardingScreen(onStart: (Int) -> Unit, onEnter: () -> Unit) {
                         Icon(Icons.Filled.HourglassTop, contentDescription = null, tint = Cyan, modifier = Modifier.size(32.dp))
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Welcome to betalocker", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
+                        Text("欢迎来到 betalocker", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
                         Text(
-                            "Choose your starting sentence. Once you enter, a guided tour will move through the real controls with you.",
+                            "先选一段起始锁定。进去之后会有一次引导，带着你看真实的按钮。",
                             color = Muted,
                             fontSize = 15.sp,
                         )
@@ -1451,21 +1451,21 @@ private fun OnboardingScreen(onStart: (Int) -> Unit, onEnter: () -> Unit) {
                     OutlinedTextField(
                         value = amountText,
                         onValueChange = { value -> amountText = value.filter { it.isDigit() }.take(3) },
-                        label = { Text("Starting lock") },
+                        label = { Text("起始锁定") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("hours", "days").forEach { option ->
+                        listOf("hours" to "小时", "days" to "天").forEach { (option, label) ->
                             FilterChip(
                                 selected = unit == option,
                                 onClick = { unit = option },
-                                label = { Text(option) },
+                                label = { Text(label) },
                             )
                         }
                     }
-                    Text("Starting sentence: ${formatHoursLabel(lockHours)}", color = Cyan, fontWeight = FontWeight.Bold)
+                    Text("起始时长：${formatHoursLabel(lockHours)}", color = Cyan, fontWeight = FontWeight.Bold)
                     Button(
                         enabled = amountText.isNotBlank(),
                         onClick = { onStart(lockHours.coerceAtLeast(1)) },
@@ -1474,7 +1474,7 @@ private fun OnboardingScreen(onStart: (Int) -> Unit, onEnter: () -> Unit) {
                     ) {
                         Icon(Icons.Filled.Lock, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Start ${formatHoursLabel(lockHours)} lock")
+                        Text("开始 ${formatHoursLabel(lockHours)}")
                     }
                     TextButton(onClick = onEnter, modifier = Modifier.fillMaxWidth()) {
                         Text("不绑定锁盒，先进入软件")
@@ -1504,6 +1504,11 @@ private fun DashboardScreen(
     val glowAlpha = remember { Animatable(0.3f) }
     val tickAlpha = remember { Animatable(1f) }
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
+        if (bitmap != null) onVerifyProof(bitmap)
+    }
+    val galleryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val bitmap = context.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it) }
         if (bitmap != null) onVerifyProof(bitmap)
     }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -1546,8 +1551,8 @@ private fun DashboardScreen(
     ) {
         item {
             Header(
-                title = if (state.discreetMode) "Private Timer" else "betalocker",
-                subtitle = "Daily discipline, rigged rewards.",
+                title = if (state.discreetMode) "私人计时" else "betalocker",
+                subtitle = "每天的规矩，和不太老实的奖励。",
             )
         }
 
@@ -1585,6 +1590,7 @@ private fun DashboardScreen(
                         permissionLauncher.launch(Manifest.permission.CAMERA)
                     }
                 },
+                onPickGallery = { galleryLauncher.launch("image/*") },
             )
         }
 
@@ -1592,13 +1598,13 @@ private fun DashboardScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 GlassCard(modifier = Modifier.weight(1f), tier = 1) {
                     Column(modifier = Modifier.padding(14.dp)) {
-                        Text("BetaTokens", color = Muted, fontSize = 13.sp)
+                        Text("Beta 点", color = Muted, fontSize = 13.sp)
                         Text(state.betaTokens.toString(), color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                     }
                 }
                 GlassCard(modifier = Modifier.weight(1f), tier = 1) {
                     Column(modifier = Modifier.padding(14.dp)) {
-                        Text("Done", color = Muted, fontSize = 13.sp)
+                        Text("已完成", color = Muted, fontSize = 13.sp)
                         Text("${state.tasks.count { it.completed }}/${state.tasks.size}", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                     }
                 }
@@ -1607,7 +1613,7 @@ private fun DashboardScreen(
 
         item {
             Text(
-                "Today's Missions",
+                "今天的任务",
                 style = MaterialTheme.typography.headlineSmall,
                 color = Color.White,
             )
@@ -1616,7 +1622,7 @@ private fun DashboardScreen(
         val dashboardTasks = state.tasks.filter { !it.completed }.take(4)
         if (dashboardTasks.isEmpty()) {
             item {
-                EmptyPanel("No tasks yet. Add a few rituals on the Tasks tab.")
+                EmptyPanel("还没有任务。到任务页加几条。")
             }
         } else {
             items(dashboardTasks, key = { it.id }) { task ->
@@ -1695,6 +1701,15 @@ private fun TasksScreen(
     val taskCameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) taskCamera.launch(null)
     }
+    val taskGallery = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val task = proofTask
+        if (uri == null || task == null) return@rememberLauncherForActivityResult
+        val bitmap = context.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it) }
+        if (bitmap != null) {
+            onAskProof(task, proofCode, bitmap)
+            proofTask = null
+        }
+    }
     val visibleTasks = state.tasks.filter {
         !it.completed || it.id in completingIds ||
             it.validationStatus == MissionValidationStatus.Rejected ||
@@ -1711,12 +1726,12 @@ private fun TasksScreen(
         item {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    "Tasks",
+                    "任务",
                     style = MaterialTheme.typography.headlineLarge,
                     color = Color.White,
                 )
                 Text(
-                    "Validate missions, earn BetaTokens, gamble badly.",
+                    "校验任务，拿到 Beta 点，再拿去抽。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = Muted,
                 )
@@ -1734,7 +1749,7 @@ private fun TasksScreen(
                 ) {
                     Icon(Icons.Filled.Add, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text("Add")
+                    Text("添加")
                 }
                 Button(
                     onClick = onValidateMissions,
@@ -1742,7 +1757,7 @@ private fun TasksScreen(
                     modifier = Modifier.weight(1f),
                     colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Ink),
                 ) {
-                    Text(if (validationBusy) "Checking..." else "Validate")
+                    Text(if (validationBusy) "校验中..." else "校验")
                 }
             }
             validationStatus?.let {
@@ -1750,7 +1765,7 @@ private fun TasksScreen(
             }
             if (rejectedCount > 0) {
                 Text(
-                    "$rejectedCount rejected mission${if (rejectedCount == 1) "" else "s"} blocking navigation. Edit or delete the trash first.",
+                    "有 $rejectedCount 条任务被拒绝，先改掉才能去别的页面。",
                     color = Coral,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
@@ -1759,7 +1774,7 @@ private fun TasksScreen(
         }
 
         if (visibleTasks.isEmpty()) {
-            item { EmptyPanel("Your daily board is empty.") }
+            item { EmptyPanel("今天的任务板是空的。") }
         } else {
             items(visibleTasks, key = { it.id }) { task ->
                 val completing = task.id in completingIds
@@ -1847,7 +1862,7 @@ private fun TasksScreen(
                                 }
                                 if (failed) {
                                     Text(
-                                        "✕ Failed yesterday",
+                                        "昨天没完成",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = Coral,
                                     )
@@ -1865,7 +1880,7 @@ private fun TasksScreen(
                                     ) {
                                         Image(
                                             painter = painterResource(id = R.drawable.betacoin),
-                                            contentDescription = "BetaCoin",
+                                            contentDescription = "Beta 点",
                                             modifier = Modifier.size(16.dp),
                                         )
                                         Text("${task.rewardTokens}", color = Gold, fontSize = 13.sp)
@@ -1895,7 +1910,7 @@ private fun TasksScreen(
 
     if (showAdd) {
         TaskDialog(
-            title = "Add task",
+            title = "添加任务",
             initialTask = null,
             onDismiss = { showAdd = false },
             onSave = { text ->
@@ -1911,13 +1926,16 @@ private fun TasksScreen(
             title = { Text("把数字写进照片") },
             text = { Text("任务：${task.title}\n数字：$proofCode\n写在纸上，或显示在另一块屏幕上，和任务一起拍下来。") },
             confirmButton = {
-                TextButton(onClick = {
-                    if (context.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                        taskCamera.launch(null)
-                    } else {
-                        taskCameraPermission.launch(android.Manifest.permission.CAMERA)
-                    }
-                }) { Text("拍照") }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { taskGallery.launch("image/*") }) { Text("相册") }
+                    TextButton(onClick = {
+                        if (context.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                            taskCamera.launch(null)
+                        } else {
+                            taskCameraPermission.launch(android.Manifest.permission.CAMERA)
+                        }
+                    }) { Text("拍照") }
+                }
             },
             dismissButton = { TextButton(onClick = { proofTask = null }) { Text("取消") } },
         )
@@ -1925,7 +1943,7 @@ private fun TasksScreen(
 
     editorTask?.let { task ->
         TaskDialog(
-            title = "Edit task",
+            title = "修改任务",
             initialTask = task,
             onDismiss = { editorTask = null },
             onSave = { text ->
@@ -1960,7 +1978,7 @@ private fun GamblingScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
-            Text("Gambling", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Black)
+            Text("抽盒", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Black)
         }
 
         item {
@@ -2013,12 +2031,12 @@ private fun GamblingScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                "Odds",
+                                "概率",
                                 style = MaterialTheme.typography.headlineSmall,
                                 color = Color.White,
                                 modifier = Modifier.weight(1f),
                             )
-                            Text(if (oddsExpanded) "Odds ▴" else "Odds ▾", color = Muted)
+                            Text(if (oddsExpanded) "收起 ▴" else "展开 ▾", color = Muted)
                         }
                         AnimatedVisibility(visible = oddsExpanded) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2076,7 +2094,7 @@ private fun ChestView(caseType: CaseType, isOpening: Boolean, modifier: Modifier
     ) {
         Image(
             painter = painterResource(id = caseChestDrawable(caseType)),
-            contentDescription = "${caseType.title} chest",
+            contentDescription = caseType.title,
             contentScale = ContentScale.Fit,
             modifier = Modifier.fillMaxSize(),
         )
@@ -2235,16 +2253,16 @@ private fun CaseMachineCard(
                     ) {
                         Text(
                             when {
-                                opening -> "Opening..."
-                                phase == CasePhase.Result -> "Open Again — $CaseCostTokens"
-                                insufficientTokens -> "Need $CaseCostTokens BetaTokens"
-                                else -> "Open Case — $CaseCostTokens"
+                                opening -> "打开中..."
+                                phase == CasePhase.Result -> "再开一次 · $CaseCostTokens"
+                                insufficientTokens -> "还差 $CaseCostTokens 点"
+                                else -> "开盒 · $CaseCostTokens"
                             }
                         )
                         if (!opening) {
                             Image(
                                 painter = painterResource(id = R.drawable.betacoin),
-                                contentDescription = "BetaCoin",
+                                contentDescription = "Beta 点",
                                 modifier = Modifier.size(16.dp),
                             )
                         }
@@ -2252,7 +2270,7 @@ private fun CaseMachineCard(
                 }
                 AnimatedVisibility(opening) {
                     OutlinedButton(onClick = onSkip) {
-                        Text("Skip")
+                        Text("跳过")
                     }
                 }
             }
@@ -2320,8 +2338,8 @@ private fun RouletteMachineCard(betaTokens: Int, onResult: (GamblingResult) -> U
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Column(Modifier.fillMaxWidth()) {
-                Text("Roulette", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
-                Text("Pick color and/or number. Matching bets stack. Cost $RouletteCostTokens BetaTokens.", color = Muted, fontSize = 13.sp)
+                Text("轮盘", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
+                Text("选颜色和数字，猜中会叠加。每次 $RouletteCostTokens Beta 点。", color = Muted, fontSize = 13.sp)
             }
             BoxWithConstraints(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxWidth()) {
                 val wheelSize = maxWidth - 16.dp
@@ -2369,7 +2387,7 @@ private fun RouletteMachineCard(betaTokens: Int, onResult: (GamblingResult) -> U
                 }
             }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                Text("Bet on color", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text("押颜色", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     RouletteBetColor.entries.forEach { color ->
                         FilterChip(
@@ -2383,7 +2401,7 @@ private fun RouletteMachineCard(betaTokens: Int, onResult: (GamblingResult) -> U
                         )
                     }
                 }
-                Text("Bet on number", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text("押数字", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 RouletteNumberTable(
                     selectedNumbers = numberBets,
                     enabled = !spinning,
@@ -2392,7 +2410,7 @@ private fun RouletteMachineCard(betaTokens: Int, onResult: (GamblingResult) -> U
                     },
                 )
                 Text(
-                    "Active bets: ${rouletteBetSummary(colorBets, numberBets)}",
+                    "当前下注：${rouletteBetSummary(colorBets, numberBets)}",
                     color = Color.White,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
@@ -2407,12 +2425,12 @@ private fun RouletteMachineCard(betaTokens: Int, onResult: (GamblingResult) -> U
                     enabled = !spinning && (colorBets.isNotEmpty() || numberBets.isNotEmpty()),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("Clear all bets", color = Coral)
+                    Text("清空下注", color = Coral)
                 }
             }
             lastNumber?.let { number ->
                 Text(
-                    "Last result: $number ${rouletteColorLabel(number)}",
+                    "上次结果：$number ${rouletteColorLabel(number)}",
                     color = if (rouletteBetWon(number, colorBets, numberBets)) Cyan else Coral,
                     fontWeight = FontWeight.Bold,
                     fontSize = 13.sp,
@@ -2460,9 +2478,9 @@ private fun RouletteMachineCard(betaTokens: Int, onResult: (GamblingResult) -> U
             ) {
                 Text(
                     when {
-                        betaTokens < RouletteCostTokens -> "Need $RouletteCostTokens BetaTokens"
-                        spinning -> "Spinning..."
-                        else -> "Spin the wheel"
+                        betaTokens < RouletteCostTokens -> "还差 $RouletteCostTokens 点"
+                        spinning -> "转动中..."
+                        else -> "转动轮盘"
                     }
                 )
             }
@@ -2668,8 +2686,8 @@ private fun TowerMachineCard(betaTokens: Int, onResult: (GamblingResult) -> Unit
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Cage Tower", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
-                    Text("Climb, cash out, or collapse. Cost $TowerCostTokens BetaTokens.", color = Muted, fontSize = 13.sp)
+                    Text("锁塔", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
+                    Text("往上爬，收手，或者塌掉。每次 $TowerCostTokens Beta 点。", color = Muted, fontSize = 13.sp)
                 }
                 Text(
                     if (floor > 0) towerRewardLabel(floor, multipliers[floor - 1]) else "--",
@@ -2726,8 +2744,8 @@ private fun TowerMachineCard(betaTokens: Int, onResult: (GamblingResult) -> Unit
                             ) {
                                 Text(
                                     when {
-                                        collapsed && isPicked && row == floor -> "X"
-                                        isPicked -> "OK"
+                                        collapsed && isPicked && row == floor -> "塌"
+                                        isPicked -> "过"
                                         else -> ""
                                     },
                                     color = Color.White,
@@ -2746,7 +2764,7 @@ private fun TowerMachineCard(betaTokens: Int, onResult: (GamblingResult) -> Unit
                     enabled = !active && betaTokens >= TowerCostTokens,
                     modifier = Modifier.weight(1f),
                     colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Ink),
-                ) { Text(if (betaTokens >= TowerCostTokens) "Start climb" else "Need $TowerCostTokens") }
+                ) { Text(if (betaTokens >= TowerCostTokens) "开始爬" else "还差 $TowerCostTokens 点") }
                 Button(
                     onClick = {
                         if (floor > 0) {
@@ -2757,7 +2775,7 @@ private fun TowerMachineCard(betaTokens: Int, onResult: (GamblingResult) -> Unit
                     enabled = active && floor > 0,
                     modifier = Modifier.weight(1f),
                     colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Ink),
-                ) { Text("Cash out") }
+                ) { Text("收手") }
             }
         }
     }
@@ -2775,8 +2793,8 @@ private fun LockDropMachineCard(betaTokens: Int, onResult: (GamblingResult) -> U
     GlassCard(tier = 2, shape = RoundedCornerShape(20.dp)) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Column(Modifier.fillMaxWidth()) {
-                Text("Lock Drop", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
-                Text("Watch the sentence fall. Cost $DropCostTokens BetaTokens.", color = Muted, fontSize = 13.sp)
+                Text("落锁", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
+                Text("看时间落在哪一格。每次 $DropCostTokens Beta 点。", color = Muted, fontSize = 13.sp)
             }
             Box(modifier = Modifier.fillMaxWidth().height(300.dp), contentAlignment = Alignment.Center) {
                 LockDropBoard(slots = slots, progress = progress.value, targetSlot = targetSlot)
@@ -2809,9 +2827,9 @@ private fun LockDropMachineCard(betaTokens: Int, onResult: (GamblingResult) -> U
             ) {
                 Text(
                     when {
-                        betaTokens < DropCostTokens -> "Need $DropCostTokens BetaTokens"
-                        dropping -> "Dropping..."
-                        else -> "Send ball"
+                        betaTokens < DropCostTokens -> "还差 $DropCostTokens 点"
+                        dropping -> "落下中..."
+                        else -> "抛球"
                     }
                 )
             }
@@ -2928,7 +2946,7 @@ private fun ResultModal(title: String, body: String, color: Color, dismissible: 
                 Text(body, color = Color.White, fontSize = 15.sp)
                 if (dismissible) {
                     TextButton(onClick = onDismiss) {
-                        Text("Close")
+                        Text("关闭")
                     }
                 }
             }
@@ -2968,21 +2986,21 @@ private fun GamblingResultModal(
                 Text(gamblingDeltaLabel(result.minutesDelta), color = deltaColor, fontSize = 34.sp, fontWeight = FontWeight.Black)
                 if (result.minutesDelta < 0) {
                     Text(
-                        if (attempt >= 4) "Last press. The house is done pretending."
-                        else "Take the mercy, or press the button and let the house roll again.",
+                        if (attempt >= 4) "最后一次。再按就没有退路了。"
+                        else "收下这次减少，或者再赌一把。",
                         color = Muted,
                         fontSize = 12.sp,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                         OutlinedButton(onClick = onAccept, modifier = Modifier.weight(1f)) {
-                            Text("Take it")
+                            Text("收下")
                         }
                         Button(
                             onClick = onDouble,
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White),
                         ) {
-                            Text("Double")
+                            Text("再赌")
                         }
                     }
                 } else {
@@ -2991,7 +3009,7 @@ private fun GamblingResultModal(
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White),
                     ) {
-                        Text("Apply")
+                        Text("生效")
                     }
                 }
             }
@@ -3007,9 +3025,9 @@ private fun HistoryScreen(history: List<HistoryEntry>) {
             .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item { Header("History", "Every little decision leaves a receipt.") }
+        item { Header("记录", "每次决定都会留下一条。") }
         if (history.isEmpty()) {
-            item { EmptyPanel("No records yet.") }
+            item { EmptyPanel("还没有记录。") }
         } else {
             items(history, key = { it.id }) { entry ->
                 HistoryRow(entry)
@@ -3022,7 +3040,7 @@ private fun HistoryScreen(history: List<HistoryEntry>) {
 private fun ProofHistoryPanel(logs: List<ProofLog>) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (logs.isEmpty()) {
-            EmptyPanel("No AI proof verdicts yet.")
+            EmptyPanel("还没有证明记录。")
         } else {
             logs.take(6).forEach { log ->
                 ProofLogRow(log)
@@ -3051,25 +3069,25 @@ private fun ProofLogRow(log: ProofLog) {
                     .background(if (log.passed) Cyan.copy(alpha = 0.18f) else Coral.copy(alpha = 0.18f)),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(if (log.passed) "OK" else "NO", color = if (log.passed) Cyan else Coral, fontWeight = FontWeight.Black, fontSize = 11.sp)
+                Text(if (log.passed) "过" else "没过", color = if (log.passed) Cyan else Coral, fontWeight = FontWeight.Black, fontSize = 11.sp)
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    "${if (log.passed) "Passed" else "Failed"} - code ${log.code}",
+                    "${if (log.passed) "通过" else "没通过"} · 数字 ${log.code}",
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    "${(log.confidence * 100).roundToInt()}% confidence. ${log.reason}",
+                    "把握 ${(log.confidence * 100).roundToInt()}%。${log.reason}",
                     color = Muted,
                     fontSize = 12.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (log.penaltyMinutes > 0) {
-                    Text("+${formatPenaltyLabel(log.penaltyMinutes)} penalty applied", color = Coral, fontSize = 12.sp)
+                    Text("已加时 ${formatPenaltyLabel(log.penaltyMinutes)}", color = Coral, fontSize = 12.sp)
                 }
             }
             Text(formatShortDate(log.timestampMillis), color = Muted, fontSize = 12.sp)
@@ -3199,11 +3217,11 @@ private fun SettingsScreen(
             .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        item { Header("Settings", "Local-only, sharp-edged, and simple.") }
+        item { Header("设置", "都存在这部手机上。") }
         item {
             SettingsRow(
-                title = "Discreet mode",
-                subtitle = "Use a calmer dashboard title.",
+                title = "低调模式",
+                subtitle = "首页标题改成更普通的字。",
                 trailing = {
                     Switch(checked = state.discreetMode, onCheckedChange = onDiscreetMode)
                 },
@@ -3211,11 +3229,11 @@ private fun SettingsScreen(
         }
         item {
             SettingsRow(
-                title = "Strict mode",
+                title = "严格模式",
                 subtitle = if (strictActive) {
-                    "Active: task edits, resets, and history clearing are frozen."
+                    "已开启：不能改任务、不能重置、不能清记录。"
                 } else {
-                    "When enabled, freeze rule changes and destructive settings."
+                    "开启后，规则和会清掉数据的操作都会冻住。"
                 },
                 trailing = {
                     Switch(checked = state.strictMode, onCheckedChange = onStrictMode)
@@ -3288,7 +3306,7 @@ private fun SettingsScreen(
             }
         }
         item {
-            SectionTitle("Gemini proof")
+            SectionTitle("证明检查")
             Card(
                 modifier = Modifier.tutorialTarget(TutorialTarget.GeminiSetup, onTourTargetBounds),
                 colors = CardDefaults.cardColors(containerColor = Panel),
@@ -3309,19 +3327,19 @@ private fun SettingsScreen(
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text(if (hasKey) "Gemini API Key — configured ✓" else "Configure Gemini API Key")
+                        Text(if (hasKey) "Gemini 密钥已填写" else "填写 Gemini 密钥")
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("Random proof checks", color = Color.White, fontWeight = FontWeight.Bold)
-                            Text("Chance: ${state.proofChancePercentPerHour}% per hour. Quiet: ${hourLabel(state.proofQuietStartHour)}-${hourLabel(state.proofQuietEndHour)}.", color = Muted, fontSize = 13.sp)
+                            Text("随机证明检查", color = Color.White, fontWeight = FontWeight.Bold)
+                            Text("每小时 ${state.proofChancePercentPerHour}% 的概率。安静时段 ${hourLabel(state.proofQuietStartHour)}-${hourLabel(state.proofQuietEndHour)}。", color = Muted, fontSize = 13.sp)
                         }
                         Switch(checked = state.proofChecksEnabled, onCheckedChange = onProofChecksEnabled)
                     }
                     OutlinedTextField(
                         value = state.proofChancePercentPerHour.toString(),
                         onValueChange = { value -> onProofChance(value.filter { it.isDigit() }.take(3).toIntOrNull()?.coerceIn(0, 100) ?: 0) },
-                        label = { Text("Random chance per hour") },
+                        label = { Text("每小时概率") },
                         suffix = { Text("%") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -3331,7 +3349,7 @@ private fun SettingsScreen(
                         OutlinedTextField(
                             value = state.proofQuietStartHour.toString(),
                             onValueChange = { value -> onProofQuietStart(value.filter { it.isDigit() }.take(2).toIntOrNull()?.coerceIn(0, 23) ?: 0) },
-                            label = { Text("Quiet start") },
+                            label = { Text("安静开始") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier.weight(1f),
@@ -3339,20 +3357,20 @@ private fun SettingsScreen(
                         OutlinedTextField(
                             value = state.proofQuietEndHour.toString(),
                             onValueChange = { value -> onProofQuietEnd(value.filter { it.isDigit() }.take(2).toIntOrNull()?.coerceIn(0, 23) ?: 0) },
-                            label = { Text("Quiet end") },
+                            label = { Text("安静结束") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier.weight(1f),
                         )
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Failed proof penalty", color = Color.White, fontWeight = FontWeight.Bold)
+                        Text("证明失败加时", color = Color.White, fontWeight = FontWeight.Bold)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             listOf(0, 30, 60, 1.daysMinutes).forEach { minutes ->
                                 FilterChip(
                                     selected = state.proofFailurePenaltyMinutes == minutes,
                                     onClick = { onProofFailurePenalty(minutes) },
-                                    label = { Text(if (minutes == 0) "None" else "+${formatPenaltyLabel(minutes)}") },
+                                    label = { Text(if (minutes == 0) "不加" else "+${formatPenaltyLabel(minutes)}") },
                                 )
                             }
                         }
@@ -3362,22 +3380,22 @@ private fun SettingsScreen(
                         enabled = state.lockedUntilMillis > System.currentTimeMillis() && state.proofCheck == null,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Trigger proof now")
+                        Text("现在开始一次检查")
                     }
                 }
             }
         }
         item {
-            SectionTitle("AI proof history")
+            SectionTitle("证明记录")
             ProofHistoryPanel(state.proofHistory)
         }
         item {
             SettingsRow(
-                title = "Tutorial",
-                subtitle = "Replay the guided spotlight tour.",
+                title = "引导",
+                subtitle = "再看一次引导。",
                 trailing = {
                     OutlinedButton(onClick = onReplayTutorial) {
-                        Text("Replay tour")
+                        Text("重看")
                     }
                 }
             )
@@ -3385,8 +3403,8 @@ private fun SettingsScreen(
         item {
             val cageResetEnabled = !strictActive
             SettingsRow(
-                title = "Cage timer",
-                subtitle = "Reset the chastity lock countdown to unlocked.",
+                title = "锁定倒计时",
+                subtitle = "把锁定倒计时清成未锁定。",
                 trailing = {
                     OutlinedButton(
                         onClick = { if (cageResetEnabled) showResetLockDialog = true },
@@ -3397,7 +3415,7 @@ private fun SettingsScreen(
                             Coral.copy(alpha = if (cageResetEnabled) 0.55f else 0.25f),
                         ),
                     ) {
-                        Text("Reset")
+                        Text("重置")
                     }
                 },
             )
@@ -3405,8 +3423,8 @@ private fun SettingsScreen(
         item {
             val dailyResetEnabled = !strictActive
             SettingsRow(
-                title = "Daily reset",
-                subtitle = "Clear today's completed task checks now.",
+                title = "每日重置",
+                subtitle = "清掉今天已经打勾的任务。",
                 trailing = {
                     OutlinedButton(
                         onClick = onResetDaily,
@@ -3417,18 +3435,18 @@ private fun SettingsScreen(
                             Coral.copy(alpha = if (dailyResetEnabled) 0.55f else 0.25f),
                         ),
                     ) {
-                        Text("Reset")
+                        Text("重置")
                     }
                 },
             )
         }
         item {
             SettingsRow(
-                title = "History",
-                subtitle = "Remove local task and gacha records.",
+                title = "记录",
+                subtitle = "清掉这部手机上的任务和抽盒记录。",
                 trailing = {
                     OutlinedButton(onClick = onClearHistory, enabled = !strictActive) {
-                        Text("Clear")
+                        Text("清空")
                     }
                 },
             )
@@ -3439,24 +3457,24 @@ private fun SettingsScreen(
         var draftKey by remember { mutableStateOf(state.geminiApiKey) }
         AlertDialog(
             onDismissRequest = { showApiDialog = false },
-            title = { Text("Gemini API Key") },
+            title = { Text("Gemini 密钥") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Used for mission validation and proof checks. Stored locally only.",
+                        "只存在这部手机上，用来校验任务和看证明照片。",
                         style = MaterialTheme.typography.bodySmall,
                         color = Muted,
                     )
                     OutlinedTextField(
                         value = draftKey,
                         onValueChange = { draftKey = it },
-                        label = { Text("API Key") },
+                        label = { Text("密钥") },
                         placeholder = { Text("AIza...") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Text(
-                        "Models used (auto): gemini-3.6-flash → 3.5-flash → 3.5-flash-lite → 3.1-flash → 3.1-flash-lite",
+                        "自动依次使用：gemini-3.6-flash → 3.5-flash → 3.5-flash-lite → 3.1-flash → 3.1-flash-lite",
                         style = MaterialTheme.typography.labelSmall,
                         color = Muted.copy(alpha = 0.7f),
                     )
@@ -3466,10 +3484,10 @@ private fun SettingsScreen(
                 Button(onClick = {
                     onGeminiKey(draftKey.trim())
                     showApiDialog = false
-                }) { Text("Save") }
+                }) { Text("保存") }
             },
             dismissButton = {
-                TextButton(onClick = { showApiDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { showApiDialog = false }) { Text("取消") }
             },
         )
     }
@@ -3477,9 +3495,9 @@ private fun SettingsScreen(
     if (showResetLockDialog) {
         AlertDialog(
             onDismissRequest = { showResetLockDialog = false },
-            title = { Text("Reset cage timer?") },
+            title = { Text("重置锁定倒计时？") },
             text = {
-                Text("This action cannot be undone, think wise before cheating Beta")
+                Text("这一步不能撤销。想清楚再清掉现在的锁定。")
             },
             confirmButton = {
                 HoldToResetButton(
@@ -3491,7 +3509,7 @@ private fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showResetLockDialog = false }) {
-                    Text("Cancel")
+                    Text("取消")
                 }
             },
         )
@@ -3558,9 +3576,9 @@ private fun HoldToResetButton(onComplete: () -> Unit) {
         )
         Text(
             text = when {
-                completed -> "Reset-ed"
-                progress > 0f -> "Keep holding..."
-                else -> "Hold to reset (4s)"
+                completed -> "已重置"
+                progress > 0f -> "继续按住..."
+                else -> "按住 4 秒重置"
             },
             modifier = Modifier.align(Alignment.Center),
             color = Color.White,
@@ -3615,7 +3633,7 @@ private fun CountdownCard(
                 }
                 Spacer(Modifier.width(10.dp))
                 Column {
-                    Text("Locked timer", color = Muted, fontSize = 13.sp)
+                    Text("锁定倒计时", color = Muted, fontSize = 13.sp)
                     Text(formatDateTime(lockedUntilMillis), color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
             }
@@ -3636,14 +3654,14 @@ private fun CountdownCard(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = "${days}d",
+                            text = "${days}天",
                             color = Cyan,
                             fontWeight = FontWeight.Black,
                             fontSize = 44.sp,
                             fontFamily = FontFamily.Monospace,
                         )
                         Text(
-                            text = "${hours}h",
+                            text = "${hours}时",
                             color = Cyan,
                             fontWeight = FontWeight.Black,
                             fontSize = 44.sp,
@@ -3651,7 +3669,7 @@ private fun CountdownCard(
                         )
                     }
                     Text(
-                        text = "%02dm %02ds".format(minutes, seconds),
+                        text = "%02d分 %02d秒".format(minutes, seconds),
                         color = Cyan.copy(alpha = 0.65f),
                         fontWeight = FontWeight.Medium,
                         fontSize = 22.sp,
@@ -3672,9 +3690,9 @@ private fun CountdownCard(
             }
             Text(
                 text = when {
-                    frozen -> "Frozen until proof passes."
-                    remainingMillis == 0L -> "Unlocked. Suspiciously generous."
-                    else -> "Time left before mercy."
+                    frozen -> "证明通过之前先冻住。"
+                    remainingMillis == 0L -> "还没有锁定。"
+                    else -> "剩余锁定时间。"
                 },
                 color = Muted,
                 fontStyle = if (remainingMillis == 0L && !frozen) FontStyle.Italic else FontStyle.Normal,
@@ -3690,6 +3708,7 @@ private fun ProofCheckCard(
     proofStatus: String?,
     onStart: () -> Unit,
     onCapture: () -> Unit,
+    onPickGallery: () -> Unit,
 ) {
     val proof = state.proofCheck
     GlassCard(
@@ -3704,12 +3723,12 @@ private fun ProofCheckCard(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Proof check", color = Color.White, fontWeight = FontWeight.Bold)
+                    Text("证明检查", color = Color.White, fontWeight = FontWeight.Bold)
                     Text(
                         if (proof == null) {
-                            "Random checks can freeze the timer until verified."
+                            "随机检查会先冻住倒计时，直到照片通过。"
                         } else {
-                            "Code ${proof.code} - write it on paper or show it on another screen in the photo."
+                            "数字 ${proof.code}。写在纸上，或显示在另一块屏幕上，拍进照片里。"
                         },
                         color = Muted,
                         fontSize = 13.sp,
@@ -3719,10 +3738,10 @@ private fun ProofCheckCard(
             }
 
             proofStatus?.let {
-                Text(it, color = if (it.contains("passed", ignoreCase = true)) Cyan else Coral, fontSize = 13.sp)
+                Text(it, color = if (it.startsWith("通过")) Cyan else Coral, fontSize = 13.sp)
             }
             proof?.lastMessage?.let {
-                Text("Last reason: $it", color = Muted, fontSize = 12.sp)
+                Text("上次原因：$it", color = Muted, fontSize = 12.sp)
             }
 
             if (proof == null) {
@@ -3732,7 +3751,7 @@ private fun ProofCheckCard(
                         enabled = state.lockedUntilMillis > System.currentTimeMillis(),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Start test check")
+                        Text("开始一次检查")
                     }
                 }
             } else {
@@ -3742,7 +3761,14 @@ private fun ProofCheckCard(
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Ink),
                 ) {
-                    Text(if (proofBusy) "Checking..." else "Capture proof")
+                    Text(if (proofBusy) "正在看..." else "拍照")
+                }
+                OutlinedButton(
+                    onClick = onPickGallery,
+                    enabled = !proofBusy && state.canAskAi(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("从相册选择")
                 }
                 if (!state.canAskAi()) {
                     Text(state.aiMissingMessage(), color = Coral, fontSize = 13.sp)
@@ -3831,7 +3857,7 @@ private fun TaskRow(task: DailyTask, onChecked: (Boolean) -> Unit) {
                 Text(task.title, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (failed) {
                     Text(
-                        "✕ Failed yesterday",
+                        "昨天没完成",
                         style = MaterialTheme.typography.labelSmall,
                         color = Coral,
                     )
@@ -3863,11 +3889,11 @@ private fun TaskDialog(
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
-                    label = { Text("Task") },
+                    label = { Text("任务") },
                     singleLine = true,
                 )
                 Text(
-                    "Gemini validates the board and assigns BetaTokens after saving.",
+                    "保存后交给当前的 AI 校验，通过才发 Beta 点。",
                     color = Muted,
                     fontSize = 13.sp,
                 )
@@ -3878,12 +3904,12 @@ private fun TaskDialog(
                 enabled = text.isNotBlank(),
                 onClick = { onSave(text.trim()) },
             ) {
-                Text("Save")
+                Text("保存")
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel")
+                Text("取消")
             }
         },
     )
@@ -4027,7 +4053,7 @@ private fun OutcomePanel(prize: Prize) {
         shape = RoundedCornerShape(8.dp),
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
-            Text(if (relief) "Mercy found a loophole." else "Sentence updated. Naturally.", color = Color.White, fontWeight = FontWeight.Bold)
+            Text(if (relief) "时间少了一点。" else "时间加上了。", color = Color.White, fontWeight = FontWeight.Bold)
             Text(prize.label, color = rarityColor(prize.rarity))
             Text(prize.description, color = Muted, fontSize = 13.sp)
         }
@@ -4184,7 +4210,7 @@ private fun BetaTokenChip(count: Int, modifier: Modifier = Modifier) {
         ) {
             Image(
                 painter = painterResource(id = R.drawable.betacoin),
-                contentDescription = "BetaCoin",
+                contentDescription = "Beta 点",
                 modifier = Modifier.size(16.dp),
             )
             Text(
@@ -4223,11 +4249,11 @@ private fun DifficultyChip(difficulty: MissionDifficulty, modifier: Modifier = M
 @Composable
 private fun RarityChip(rarity: Rarity, modifier: Modifier = Modifier) {
     val (bg, fg, label) = when (rarity) {
-        Rarity.MilSpec    -> Triple(RarityMilSpec.copy(alpha = 0.15f), RarityMilSpec, "Mil-Spec")
-        Rarity.Restricted -> Triple(RarityRestricted.copy(alpha = 0.15f), RarityRestricted, "Restricted")
-        Rarity.Classified -> Triple(RarityClassified.copy(alpha = 0.15f), RarityClassified, "Classified")
-        Rarity.Covert     -> Triple(RarityCovert.copy(alpha = 0.15f), RarityCovert, "Covert")
-        Rarity.Gold       -> Triple(RarityGold.copy(alpha = 0.20f), RarityGold, "Gold")
+        Rarity.MilSpec    -> Triple(RarityMilSpec.copy(alpha = 0.15f), RarityMilSpec, "普通")
+        Rarity.Restricted -> Triple(RarityRestricted.copy(alpha = 0.15f), RarityRestricted, "少见")
+        Rarity.Classified -> Triple(RarityClassified.copy(alpha = 0.15f), RarityClassified, "稀有")
+        Rarity.Covert     -> Triple(RarityCovert.copy(alpha = 0.15f), RarityCovert, "罕见")
+        Rarity.Gold       -> Triple(RarityGold.copy(alpha = 0.20f), RarityGold, "金色")
     }
     Surface(modifier = modifier, shape = CircleShape, color = bg) {
         Text(
@@ -4312,9 +4338,8 @@ private fun AppState.withDailyReset(): AppState {
 
     val penaltyEntry = if (penaltyMinutes > 0) {
         HistoryEntry(
-            title = "Midnight penalty",
-            detail = "$incompleteValidated mission${if (incompleteValidated == 1) "" else "s"} " +
-                "missed — +${penaltyMinutes}m added to sentence.",
+            title = "跨日惩罚",
+            detail = "有 $incompleteValidated 条任务没完成，锁定加 ${penaltyMinutes} 分钟。",
             minutesDelta = penaltyMinutes,
             kind = "penalty",
         )
@@ -4378,7 +4403,7 @@ private fun AppState.editTask(task: DailyTask, title: String): AppState =
                     rewardTokens = 0,
                     validationStatus = MissionValidationStatus.Draft,
                     difficulty = null,
-                    validationReason = "Edited mission needs validation.",
+                    validationReason = "改过之后需要重新校验。",
                     missionSource = MissionSource.Custom,
                 )
             } else {
@@ -4410,8 +4435,8 @@ private fun AppState.toggleTask(task: DailyTask, checked: Boolean): AppState {
     }
     val entry = if (canClaimReward) {
         HistoryEntry(
-            title = "Task completed",
-            detail = "${task.title} earned $earned BetaTokens.",
+            title = "任务完成",
+            detail = "${task.title} 得到 $earned Beta 点。",
             minutesDelta = 0,
             kind = "task",
         )
@@ -4448,8 +4473,8 @@ private fun AppState.applyMissionValidation(results: List<MissionValidationResul
     }
     val approved = updated.count { it.validationStatus == MissionValidationStatus.Validated }
     val entry = HistoryEntry(
-        title = "Missions validated",
-        detail = "$approved/${tasks.size} missions approved by Gemini.",
+        title = "任务已校验",
+        detail = "$approved/${tasks.size} 条任务通过校验。",
         minutesDelta = 0,
         kind = "task",
     )
@@ -4460,8 +4485,8 @@ internal fun AppState.adjustTime(minutes: Int, kind: String, label: String): App
     val base = max(lockedUntilMillis, System.currentTimeMillis())
     val newLockedUntil = max(System.currentTimeMillis(), base + minutes.minutesMillis)
     val entry = HistoryEntry(
-        title = "$kind adjustment",
-        detail = "$label applied to timer.",
+        title = kind,
+        detail = label,
         minutesDelta = minutes,
         kind = kind.lowercase(),
     )
@@ -4474,8 +4499,8 @@ internal fun AppState.adjustTime(minutes: Int, kind: String, label: String): App
 
 private fun AppState.resetLock(): AppState {
     val entry = HistoryEntry(
-        title = "Cage timer reset",
-        detail = "Chastity lock countdown reset from Settings.",
+        title = "锁定已重置",
+        detail = "在设置里把锁定倒计时清掉了。",
         minutesDelta = 0,
         kind = "settings",
     )
@@ -4492,7 +4517,7 @@ private fun AppState.applyPrize(prize: Prize): AppState {
     val base = max(lockedUntilMillis, System.currentTimeMillis())
     val newLockedUntil = max(System.currentTimeMillis(), base + resolvedMinutes.minutesMillis)
     val entry = HistoryEntry(
-        title = "Case opened",
+        title = "开盒",
         detail = "${prize.label}: ${prize.description}",
         minutesDelta = resolvedMinutes,
         kind = "gacha",
@@ -4511,8 +4536,8 @@ private fun AppState.applyGamblingResult(result: GamblingResult): AppState {
     val newLockedUntil = max(System.currentTimeMillis(), base + result.minutesDelta.minutesMillis)
     val cost = gamblingCostTokens(result.machine)
     val entry = HistoryEntry(
-        title = "${result.machine} result",
-        detail = "${result.title}: ${result.detail} Cost: $cost BetaTokens.",
+        title = result.machine,
+        detail = "${result.title}：${result.detail} 花费 $cost Beta 点。",
         minutesDelta = result.minutesDelta,
         kind = "gambling",
     )
@@ -4529,8 +4554,8 @@ private fun AppState.buyShopMercy(minutes: Int, cost: Int): AppState {
     val base = max(lockedUntilMillis, System.currentTimeMillis())
     val newLockedUntil = max(System.currentTimeMillis(), base - minutes.minutesMillis)
     val entry = HistoryEntry(
-        title = "Shop mercy bought",
-        detail = "-${formatPenaltyLabel(minutes)} bought for $cost BetaTokens.",
+        title = "商店换时",
+        detail = "花 $cost Beta 点，减少 ${formatPenaltyLabel(minutes)}。",
         minutesDelta = -minutes,
         kind = "shop",
     )
@@ -4558,31 +4583,31 @@ private fun rouletteResult(number: Int, colorBets: Set<RouletteBetColor>, number
     val stake = colorBets.size + numberBets.size
     val winnings = colorBets.count { it == color } * 2 + numberBets.count { it == number } * 36
     val profitUnits = winnings - stake
-    val detail = "Landed $number ${rouletteColorLabel(number)}. Bets: ${rouletteBetSummary(colorBets, numberBets)}."
+    val detail = "停在 $number ${rouletteColorLabel(number)}。下注：${rouletteBetSummary(colorBets, numberBets)}。"
     return when {
         profitUnits > 0 -> GamblingResult(
-            title = "Roulette Paid Out",
-            detail = "$detail Profit units: +$profitUnits.",
+            title = "轮盘猜中",
+            detail = "$detail 净胜 $profitUnits。",
             minutesDelta = -profitUnits.hoursMinutes.coerceAtMost(1.daysMinutes),
-            machine = "Roulette",
+            machine = "轮盘",
         )
         profitUnits == 0 -> GamblingResult(
-            title = "Roulette Push",
-            detail = "$detail The table gave nothing and took nothing.",
+            title = "轮盘打平",
+            detail = "$detail 不增不减。",
             minutesDelta = 0,
-            machine = "Roulette",
+            machine = "轮盘",
         )
         number == 0 && RouletteBetColor.Green !in colorBets -> GamblingResult(
-            title = "Green Zero Tax",
-            detail = "$detail Zero punished every bad bet.",
+            title = "零被收税",
+            detail = "$detail 零把没押中的都罚了。",
             minutesDelta = 1.daysMinutes,
-            machine = "Roulette",
+            machine = "轮盘",
         )
         else -> GamblingResult(
-            title = "Roulette Denial",
-            detail = "$detail Loss units: ${-profitUnits}.",
+            title = "轮盘没中",
+            detail = "$detail 净负 ${-profitUnits}。",
             minutesDelta = (-profitUnits * 2).hoursMinutes,
-            machine = "Roulette",
+            machine = "轮盘",
         )
     }
 }
@@ -4602,9 +4627,9 @@ private fun rouletteBetColor(number: Int): RouletteBetColor =
 
 private fun rouletteColorLabel(number: Int): String =
     when {
-        number == 0 -> "green"
-        rouletteIsRed(number) -> "red"
-        else -> "black"
+        number == 0 -> "绿"
+        rouletteIsRed(number) -> "红"
+        else -> "黑"
     }
 
 private fun rouletteNumberColor(number: Int): Color =
@@ -4627,7 +4652,7 @@ private fun rouletteBetWon(number: Int, colorBets: Set<RouletteBetColor>, number
 private fun rouletteBetSummary(colorBets: Set<RouletteBetColor>, numberBets: Set<Int>): String {
     val colors = colorBets.joinToString { it.label }
     val numbers = numberBets.sorted().joinToString(prefix = "#")
-    return listOf(colors, numbers).filter { it.isNotBlank() && it != "#" }.joinToString(" + ").ifBlank { "None" }
+    return listOf(colors, numbers).filter { it.isNotBlank() && it != "#" }.joinToString(" + ").ifBlank { "未下注" }
 }
 
 private fun positiveModulo(value: Float, mod: Float): Float =
@@ -4645,10 +4670,10 @@ private fun towerCashoutResult(floor: Int, multiplier: Double): GamblingResult {
         else -> -2.daysMinutes
     }
     return GamblingResult(
-        title = "Cashed Out",
-        detail = "Floor $floor at ${"%.2f".format(multiplier)}x. You ran before the tower ate you.",
+        title = "收手",
+        detail = "第 $floor 层，倍率 ${"%.2f".format(multiplier)}。",
         minutesDelta = minutes,
-        machine = "Cage Tower",
+        machine = "锁塔",
     )
 }
 
@@ -4664,10 +4689,10 @@ private fun towerCollapseResult(floor: Int): GamblingResult {
         else -> 5.daysMinutes
     }
     return GamblingResult(
-        title = "Tower Collapsed",
-        detail = "Floor $floor broke under you. Buried a little deeper.",
+        title = "锁塔塌了",
+        detail = "第 $floor 层塌了。",
         minutesDelta = minutes,
-        machine = "Cage Tower",
+        machine = "锁塔",
     )
 }
 
@@ -4677,31 +4702,31 @@ private fun towerRewardLabel(floor: Int, multiplier: Double): String =
 private fun dropSlots(risk: DropRisk): List<DropSlot> =
     when (risk) {
         DropRisk.Low -> listOf(
-            DropSlot("+1d", 1.daysMinutes, 3, Coral),
-            DropSlot("+6h", 6.hoursMinutes, 7, CoralDim),
-            DropSlot("+2h", 2.hoursMinutes, 14, Violet),
-            DropSlot("+1h", 1.hoursMinutes, 18, Violet.copy(alpha = 0.6f)),
-            DropSlot("-30m", -30, 12, CyanDim),
-            DropSlot("-1h", -1.hoursMinutes, 7, CyanDim),
-            DropSlot("-6h", -6.hoursMinutes, 2, Cyan),
+            DropSlot("+1天", 1.daysMinutes, 3, Coral),
+            DropSlot("+6小时", 6.hoursMinutes, 7, CoralDim),
+            DropSlot("+2小时", 2.hoursMinutes, 14, Violet),
+            DropSlot("+1小时", 1.hoursMinutes, 18, Violet.copy(alpha = 0.6f)),
+            DropSlot("-30分钟", -30, 12, CyanDim),
+            DropSlot("-1小时", -1.hoursMinutes, 7, CyanDim),
+            DropSlot("-6小时", -6.hoursMinutes, 2, Cyan),
         )
         DropRisk.Mid -> listOf(
-            DropSlot("+3d", 3.daysMinutes, 3, Coral),
-            DropSlot("+1d", 1.daysMinutes, 8, CoralDim),
-            DropSlot("+8h", 8.hoursMinutes, 14, Violet),
-            DropSlot("+3h", 3.hoursMinutes, 18, Violet.copy(alpha = 0.6f)),
-            DropSlot("-1h", -1.hoursMinutes, 10, CyanDim),
-            DropSlot("-4h", -4.hoursMinutes, 5, Cyan),
-            DropSlot("-1d", -1.daysMinutes, 1, Mint),
+            DropSlot("+3天", 3.daysMinutes, 3, Coral),
+            DropSlot("+1天", 1.daysMinutes, 8, CoralDim),
+            DropSlot("+8小时", 8.hoursMinutes, 14, Violet),
+            DropSlot("+3小时", 3.hoursMinutes, 18, Violet.copy(alpha = 0.6f)),
+            DropSlot("-1小时", -1.hoursMinutes, 10, CyanDim),
+            DropSlot("-4小时", -4.hoursMinutes, 5, Cyan),
+            DropSlot("-1天", -1.daysMinutes, 1, Mint),
         )
         DropRisk.High -> listOf(
-            DropSlot("+7d", 7.daysMinutes, 4, Coral),
-            DropSlot("+3d", 3.daysMinutes, 8, CoralDim),
-            DropSlot("+1d", 1.daysMinutes, 14, Violet),
-            DropSlot("+12h", 12.hoursMinutes, 20, Violet.copy(alpha = 0.6f)),
-            DropSlot("-3h", -3.hoursMinutes, 7, CyanDim),
-            DropSlot("-12h", -12.hoursMinutes, 3, Cyan),
-            DropSlot("-2d", -2.daysMinutes, 1, Mint),
+            DropSlot("+7天", 7.daysMinutes, 4, Coral),
+            DropSlot("+3天", 3.daysMinutes, 8, CoralDim),
+            DropSlot("+1天", 1.daysMinutes, 14, Violet),
+            DropSlot("+12小时", 12.hoursMinutes, 20, Violet.copy(alpha = 0.6f)),
+            DropSlot("-3小时", -3.hoursMinutes, 7, CyanDim),
+            DropSlot("-12小时", -12.hoursMinutes, 3, Cyan),
+            DropSlot("-2天", -2.daysMinutes, 1, Mint),
         )
     }
 
@@ -4717,10 +4742,10 @@ private fun weightedDropSlot(slots: List<DropSlot>): Int {
 
 private fun DropSlot.toGamblingResult(): GamblingResult =
     GamblingResult(
-        title = "Lock Drop ${label}",
-        detail = if (minutesDelta >= 0) "The ball found punishment." else "The ball found a mercy pocket.",
+        title = "落锁 $label",
+        detail = if (minutesDelta >= 0) "球落在加时上。" else "球落在减时上。",
         minutesDelta = minutesDelta,
-        machine = "Lock Drop",
+        machine = "落锁",
     )
 
 private fun doubleOdds(attempt: Int): Int =
@@ -4733,8 +4758,8 @@ private fun improveGamblingResult(result: GamblingResult, attempt: Int): Gamblin
         else -> -30
     }
     return result.copy(
-        title = "Double Won x$attempt",
-        detail = "The button behaved. The next one gets worse.",
+        title = "再赌赢了 x$attempt",
+        detail = "这次按对了。下一次更难。",
         minutesDelta = improved,
     )
 }
@@ -4746,8 +4771,8 @@ private fun worsenGamblingResult(result: GamblingResult, attempt: Int): Gambling
         else -> 2.hoursMinutes
     }
     return result.copy(
-        title = "Double Lost x$attempt",
-        detail = "That beautiful button ate the result and spat sentence back.",
+        title = "再赌输了 x$attempt",
+        detail = "这一把把结果吃回去了。",
         minutesDelta = worsened,
     )
 }
@@ -4763,8 +4788,8 @@ private fun doubleFailureResult(result: GamblingResult, attempt: Int): GamblingR
     ).random()
     val finalPunishment = basePunishment * 2
     return GamblingResult(
-        title = "Double Betrayed",
-        detail = "The house rolled +${formatPenaltyLabel(basePunishment)} and doubled it for pressing the button.",
+        title = "再赌被反咬",
+        detail = "再赌被加了 ${formatPenaltyLabel(basePunishment)}，并且翻倍。",
         minutesDelta = finalPunishment,
         machine = result.machine,
     )
@@ -4772,7 +4797,7 @@ private fun doubleFailureResult(result: GamblingResult, attempt: Int): GamblingR
 
 private fun gamblingDeltaLabel(minutes: Int): String =
     when {
-        minutes == 0 -> "No change"
+        minutes == 0 -> "不变"
         minutes > 0 -> "+${formatPenaltyLabel(minutes)}"
         else -> "-${formatPenaltyLabel(-minutes)}"
     }
@@ -4829,7 +4854,7 @@ private fun formatDuration(milliseconds: Long): String {
     val minutes = (totalSeconds % 3_600) / 60
     val seconds = totalSeconds % 60
     return if (days > 0) {
-        "${days}d ${hours}h ${minutes}m"
+        "${days}天${hours}小时${minutes}分"
     } else {
         "%02d:%02d:%02d".format(hours, minutes, seconds)
     }
@@ -4837,9 +4862,9 @@ private fun formatDuration(milliseconds: Long): String {
 
 private fun formatPenaltyLabel(minutes: Int): String =
     when {
-        minutes % 1.daysMinutes == 0 -> "${minutes / 1.daysMinutes}d"
-        minutes % 60 == 0 -> "${minutes / 60}h"
-        else -> "${minutes}m"
+        minutes % 1.daysMinutes == 0 -> "${minutes / 1.daysMinutes}天"
+        minutes % 60 == 0 -> "${minutes / 60}小时"
+        else -> "${minutes}分钟"
     }
 
 private fun hourLabel(hour: Int): String = "${hour.coerceIn(0, 23).toString().padStart(2, '0')}:00"
@@ -4847,12 +4872,12 @@ private fun hourLabel(hour: Int): String = "${hour.coerceIn(0, 23).toString().pa
 private fun taskRewardLine(task: DailyTask): String =
     when (task.validationStatus) {
         MissionValidationStatus.Validated -> {
-            val difficulty = task.difficulty?.label ?: "Validated"
-            "$difficulty - ${task.rewardTokens} BetaTokens"
+            val difficulty = task.difficulty?.label ?: "已通过"
+            "$difficulty · ${task.rewardTokens} Beta 点"
         }
-        MissionValidationStatus.Rejected -> "Rejected - no BetaTokens"
-        MissionValidationStatus.Failed -> "Failed yesterday - +10m penalty"
-        MissionValidationStatus.Draft -> "Needs Gemini validation"
+        MissionValidationStatus.Rejected -> "未通过，没有 Beta 点"
+        MissionValidationStatus.Failed -> "昨天没完成，锁定加 10 分钟"
+        MissionValidationStatus.Draft -> "还需要校验"
     }
 
 private fun taskStatusColor(task: DailyTask): Color =
@@ -4874,9 +4899,9 @@ private fun parseMissionDifficulty(value: String?): MissionDifficulty? =
 
 private fun gamblingCostTokens(machine: String): Int =
     when (machine) {
-        "Roulette" -> RouletteCostTokens
-        "Cage Tower" -> TowerCostTokens
-        "Lock Drop" -> DropCostTokens
+        "轮盘", "Roulette" -> RouletteCostTokens
+        "锁塔", "Cage Tower" -> TowerCostTokens
+        "落锁", "Lock Drop" -> DropCostTokens
         else -> 0
     }
 
@@ -4892,21 +4917,21 @@ private fun isQuietHour(hour: Int, start: Int, end: Int): Boolean {
 }
 
 private fun formatDateTime(milliseconds: Long): String {
-    val formatter = DateTimeFormatter.ofPattern("MMM d, HH:mm")
+    val formatter = DateTimeFormatter.ofPattern("M月d日 HH:mm")
     return Instant.ofEpochMilli(milliseconds).atZone(ZoneId.systemDefault()).format(formatter)
 }
 
 private fun formatShortDate(milliseconds: Long): String {
-    val formatter = DateTimeFormatter.ofPattern("MMM d")
+    val formatter = DateTimeFormatter.ofPattern("M月d日")
     return Instant.ofEpochMilli(milliseconds).atZone(ZoneId.systemDefault()).format(formatter)
 }
 
 private fun formatHoursLabel(hours: Int): String {
     return if (hours % 24 == 0) {
         val days = hours / 24
-        "$days day${if (days == 1) "" else "s"}"
+        "$days 天"
     } else {
-        "$hours hour${if (hours == 1) "" else "s"}"
+        "$hours 小时"
     }
 }
 
@@ -4937,6 +4962,7 @@ private object GrokMissionClient {
                 Short natural-language missions are allowed.
                 Reject a mission when it is impossible, nonsensical, duplicate, credit-farming, non-consensual, or asks for serious injury or permanent harm.
                 Rank each valid mission as exactly one of: easy, medium, hard, hardcore.
+                Write reason in Simplified Chinese.
                 Return JSON only:
                 {"missions":[{"id":"same id","valid":true,"difficulty":"easy|medium|hard|hardcore","reason":"short reason"}]}
 
@@ -4956,7 +4982,7 @@ private object GrokMissionClient {
                     id = item.getString("id"),
                     valid = valid && difficulty != null,
                     difficulty = difficulty,
-                    reason = item.optString("reason", if (valid) "Validated." else "Rejected."),
+                    reason = item.optString("reason", if (valid) "已通过。" else "未通过。"),
                 )
             }
         }
@@ -4996,7 +5022,7 @@ private object GeminiMissionClient {
                             Reject only if the mission is impossible, nonsensical, duplicate, credit-farming, non-consensual, or asks for serious injury/permanent harm.
                             Rank each valid mission as exactly one of: easy, medium, hard, hardcore.
                             easy means quick/light but still real. medium means normal effort. hard means meaningful effort. hardcore means unusually demanding or time-consuming.
-                            Return JSON only.
+                            Return JSON only. Write reason in Simplified Chinese.
                             """.trimIndent()
                         )
                     )
@@ -5014,6 +5040,7 @@ private object GeminiMissionClient {
                                     "text",
                                     """
                                     Validate this full mission board in one pass.
+                                    Write every reason in Simplified Chinese.
                                     Return exactly:
                                     {
                                       "missions": [
@@ -5057,7 +5084,7 @@ private object GeminiMissionClient {
                 throw error
             }
         }
-        throw lastException ?: IllegalStateException("All Gemini models exhausted")
+        throw lastException ?: IllegalStateException("Gemini 的模型都试过了，没有成功。")
     }
 
     private fun parseMissionValidations(responseText: String): List<MissionValidationResult> {
@@ -5083,7 +5110,7 @@ private object GeminiMissionClient {
                 id = item.getString("id"),
                 valid = valid && difficulty != null,
                 difficulty = difficulty,
-                reason = item.optString("reason", if (valid) "Validated." else "Rejected."),
+                reason = item.optString("reason", if (valid) "已通过。" else "未通过。"),
             )
         }
     }
@@ -5173,7 +5200,7 @@ private object GeminiProofClient {
                 throw error
             }
         }
-        throw lastException ?: IllegalStateException("All Gemini models exhausted")
+        throw lastException ?: IllegalStateException("Gemini 的模型都试过了，没有成功。")
     }
 
     private fun safety(category: String): JSONObject =
@@ -5198,7 +5225,7 @@ private object GeminiProofClient {
         return ProofVerdict(
             passed = verdict == "PASSED" || verdict == "PASS",
             confidence = json.optDouble("confidence", 0.0).coerceIn(0.0, 1.0),
-            reason = json.optString("reason", "No reason returned."),
+            reason = json.optString("reason", "没有返回原因。"),
         )
     }
 }
@@ -5250,14 +5277,14 @@ internal object AppStore {
 
     private fun seedState(): AppState = AppState(
         tasks = listOf(
-            templateTask("Morning check-in", MissionDifficulty.Easy),
-            templateTask("Workout or stretch", MissionDifficulty.Medium),
-            templateTask("Evening reflection", MissionDifficulty.Easy),
+            templateTask("早晨报备", MissionDifficulty.Easy),
+            templateTask("锻炼或拉伸", MissionDifficulty.Medium),
+            templateTask("晚上复盘", MissionDifficulty.Easy),
         ),
         history = listOf(
             HistoryEntry(
-                title = "Prototype ready",
-                detail = "Choose a starting sentence to begin.",
+                title = "可以开始了",
+                detail = "选一段起始锁定，或者先不绑定直接进入。",
                 minutesDelta = 0,
                 kind = "system",
             )
@@ -5336,7 +5363,7 @@ internal object AppStore {
                     rewardClaimedDay = task.optString("rewardClaimedDay").ifBlank { null },
                     validationStatus = status,
                     difficulty = difficulty,
-                    validationReason = task.optString("validationReason").ifBlank { "Migrated from old task rewards." },
+                    validationReason = task.optString("validationReason").ifBlank { "从旧奖励迁移过来。" },
                     missionSource = source,
                 )
             },
@@ -5383,7 +5410,7 @@ internal object AppStore {
                     code = log.getString("code"),
                     passed = log.getBoolean("passed"),
                     confidence = log.optDouble("confidence", 0.0).coerceIn(0.0, 1.0),
-                    reason = log.optString("reason", "No reason stored."),
+                    reason = log.optString("reason", "没有保存原因。"),
                     penaltyMinutes = log.optInt("penaltyMinutes", 0),
                     timestampMillis = log.optLong("timestampMillis", System.currentTimeMillis()),
                 )
@@ -5603,8 +5630,10 @@ private fun proofCheckFromJson(json: String): ProofCheck? =
 
 private fun tokenTransactionsFromHistory(history: List<HistoryEntry>): List<TokenTransactionEntity> =
     history.mapNotNull { entry ->
-        val earned = Regex("""earned (\d+) BetaTokens""").find(entry.detail)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        val spent = Regex("""Cost: (\d+) BetaTokens|for (\d+) BetaTokens""").find(entry.detail)?.groupValues
+        val earned = Regex("""earned (\d+) BetaTokens|得到 (\d+) Beta 点""").find(entry.detail)?.groupValues
+            ?.drop(1)
+            ?.firstNotNullOfOrNull { it.toIntOrNull() }
+        val spent = Regex("""Cost: (\d+) BetaTokens|for (\d+) BetaTokens|花费 (\d+) Beta 点|花 (\d+) Beta 点""").find(entry.detail)?.groupValues
             ?.drop(1)
             ?.firstNotNullOfOrNull { it.toIntOrNull() }
         val delta = when {
@@ -5627,7 +5656,7 @@ private fun templateTask(title: String, difficulty: MissionDifficulty): DailyTas
         rewardTokens = difficulty.tokens,
         validationStatus = MissionValidationStatus.Validated,
         difficulty = difficulty,
-        validationReason = "Starter mission.",
+        validationReason = "初始任务。",
         missionSource = MissionSource.Template,
     )
 

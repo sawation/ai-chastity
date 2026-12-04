@@ -27,10 +27,10 @@ internal fun updateWidget(context: Context, appWidgetManager: AppWidgetManager, 
     val daysLocked = elapsedMillis / 86_400_000L
 
     val hoursText = when {
-        !isLocked -> "Free 🔓"
-        daysLocked >= 1L -> if (daysLocked == 1L) "1 day denied" else "$daysLocked days denied"
-        hoursLocked == 1L -> "1 hour denied"
-        else -> "$hoursLocked hours denied"
+        !isLocked -> "未锁定"
+        daysLocked >= 1L -> "已锁 ${daysLocked} 天"
+        hoursLocked == 1L -> "已锁 1 小时"
+        else -> "已锁 ${hoursLocked} 小时"
     }
 
     val views = RemoteViews(context.packageName, R.layout.widget_lock)

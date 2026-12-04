@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">betalocker</string>
-    <string name="widget_description">betalocker cage timer</string>
+    <string name="widget_description">betalocker 锁定计时</string>
 </resources>
