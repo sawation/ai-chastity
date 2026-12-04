@@ -48,3 +48,7 @@ next-env.d.ts
 /project-beta/build/
 /project-beta/app/build/
 /project-beta/local.properties
+
+# Already published; both APKs together exceed the site pack limit.
+/luna-control-arm64.apk
+/public/luna-control-arm64.apk
