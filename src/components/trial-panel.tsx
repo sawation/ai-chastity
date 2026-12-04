@@ -143,7 +143,7 @@ export function TrialPanel() {
         <CardHeader>
           <CardTitle>下载 betalocker</CardTitle>
           <CardDescription>
-            这一版可以不绑定锁盒直接进入。设置里可以选择 Grok 订阅，证明照片可以在「佩戴照片」和「锁盒照片」之间切换。包名是 com.roulete.chastity.debug，会装在你现在的正式包旁边，不会盖掉旧数据。签名是这份工程自己的调试证书。
+            这一版可以不绑定锁盒直接进入。设置里可以改 Grok 模型，也可以登录 ChatGPT 订阅并选择模型和思考强度。聊天页是琉璃子。包名是 com.roulete.chastity.debug，会装在正式包旁边。
           </CardDescription>
         </CardHeader>
         <CardContent>

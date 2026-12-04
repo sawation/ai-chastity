@@ -65,6 +65,8 @@ import androidx.compose.material.icons.filled.Casino
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.HourglassTop
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
@@ -178,7 +180,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
 
-private val DORO_FALLBACK_MODELS = listOf(
+internal val DORO_FALLBACK_MODELS = listOf(
     "gemini-3.6-flash",
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
@@ -197,7 +199,7 @@ private class GeminiHttpException(
     val responseBody: String,
 ) : java.io.IOException("HTTP $responseCode: $responseBody")
 
-private fun callGemini(apiKey: String, model: String, requestBody: JSONObject): String {
+internal fun callGemini(apiKey: String, model: String, requestBody: JSONObject): String {
     val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey")
     val connection = (url.openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
@@ -286,12 +288,13 @@ internal enum class MissionSource {
     Template,
     Custom,
     Daily,
+    Ai,
 }
 
 private val DAILY_AUTO_MISSIONS: List<DailyTask> = listOf(
     DailyTask(
         id = "daily_health_check",
-        title = "Check cage and ball for any health issues or discomfort",
+        title = "检查锁具和身体有没有不适",
         validationStatus = MissionValidationStatus.Validated,
         difficulty = MissionDifficulty.Easy,
         rewardTokens = MissionDifficulty.Easy.tokens,
@@ -299,7 +302,7 @@ private val DAILY_AUTO_MISSIONS: List<DailyTask> = listOf(
     ),
     DailyTask(
         id = "daily_lock_secure",
-        title = "Confirm the lock is still secure and the key is nowhere near you",
+        title = "确认锁还锁着，钥匙不在身边",
         validationStatus = MissionValidationStatus.Validated,
         difficulty = MissionDifficulty.Easy,
         rewardTokens = MissionDifficulty.Easy.tokens,
@@ -307,7 +310,7 @@ private val DAILY_AUTO_MISSIONS: List<DailyTask> = listOf(
     ),
     DailyTask(
         id = "daily_hygiene",
-        title = "Take a bath and clean your clitty properly",
+        title = "洗澡并清洁干净",
         validationStatus = MissionValidationStatus.Validated,
         difficulty = MissionDifficulty.Medium,
         rewardTokens = MissionDifficulty.Medium.tokens,
@@ -315,7 +318,7 @@ private val DAILY_AUTO_MISSIONS: List<DailyTask> = listOf(
     ),
     DailyTask(
         id = "daily_reflection",
-        title = "Spend 5 minutes staring at your flat cage and say out loud that you don't deserve release",
+        title = "看着锁好的装置，安静五分钟",
         validationStatus = MissionValidationStatus.Validated,
         difficulty = MissionDifficulty.Medium,
         rewardTokens = MissionDifficulty.Medium.tokens,
@@ -324,10 +327,10 @@ private val DAILY_AUTO_MISSIONS: List<DailyTask> = listOf(
 )
 
 internal enum class MissionDifficulty(val label: String, val tokens: Int) {
-    Easy("Easy", 5),
-    Medium("Medium", 7),
-    Hard("Hard", 10),
-    Hardcore("Hardcore", 20),
+    Easy("简单", 5),
+    Medium("中等", 7),
+    Hard("困难", 10),
+    Hardcore("硬核", 20),
 }
 
 private data class MissionValidationResult(
@@ -360,13 +363,30 @@ internal data class AppState(
     val proofFailurePenaltyMinutes: Int = 0,
     val proofHistory: List<ProofLog> = emptyList(),
     val selectedCase: CaseType = CaseType.Denial,
+    val grokModel: String = "grok-4.7",
+    val chatGptLinked: Boolean = false,
+    val chatGptModel: String = "",
+    val chatGptEffort: String = "",
+    val chatGptConfirmed: Boolean = false,
+    val messages: List<ChatLine> = emptyList(),
+    val lastEmergencyAt: Long = 0L,
+    val pendingExtensionMinutes: Int = 0,
+    val timeBudgetDay: String = "",
+    val timeBudgetUsed: Int = 0,
+    val vaultGrantUntil: Long = 0L,
 )
 
-private fun AppState.canAskAi(): Boolean =
-    if (aiProvider == "grok") grokLinked else geminiApiKey.isNotBlank()
+internal fun AppState.canAskAi(): Boolean = when (aiProvider) {
+    "grok" -> grokLinked
+    "chatgpt" -> chatGptLinked && chatGptModel.isNotBlank() && chatGptConfirmed
+    else -> geminiApiKey.isNotBlank()
+}
 
-private fun AppState.aiMissingMessage(): String =
-    if (aiProvider == "grok") "先在设置里登录 Grok 订阅。" else "Add your Gemini API key in Settings first."
+private fun AppState.aiMissingMessage(): String = when (aiProvider) {
+    "grok" -> "先在设置里登录 Grok 订阅。"
+    "chatgpt" -> "先在设置里登录 ChatGPT，选择模型，并确认使用订阅额度。"
+    else -> "先在设置里填写 Gemini 密钥。"
+}
 
 private enum class Rarity {
     MilSpec,
@@ -422,16 +442,18 @@ private data class Prize(
 )
 
 private enum class Screen(val label: String, val icon: ImageVector) {
-    Dashboard("Home", Icons.Filled.Home),
-    Tasks("Task", Icons.Filled.TaskAlt),
-    Gacha("Gamble", Icons.Filled.Casino),
-    History("History", Icons.Filled.History),
-    Shop("Shop", Icons.Filled.ShoppingBag),
-    Settings("Settings", Icons.Filled.Settings),
+    Dashboard("首页", Icons.Filled.Home),
+    Tasks("任务", Icons.Filled.TaskAlt),
+    Chat("聊天", Icons.Filled.Email),
+    Gacha("抽盒", Icons.Filled.Casino),
+    History("记录", Icons.Filled.History),
+    Shop("商店", Icons.Filled.ShoppingBag),
+    Vault("收藏", Icons.Filled.Star),
+    Settings("设置", Icons.Filled.Settings),
 }
 
-private val PrimaryScreens = listOf(Screen.Dashboard, Screen.Tasks, Screen.Gacha)
-private val DrawerScreens = listOf(Screen.History, Screen.Shop, Screen.Settings)
+private val PrimaryScreens = listOf(Screen.Dashboard, Screen.Tasks, Screen.Chat, Screen.Gacha)
+private val DrawerScreens = listOf(Screen.History, Screen.Shop, Screen.Vault, Screen.Settings)
 
 private enum class TutorialTarget {
     Countdown,
@@ -574,6 +596,8 @@ private fun RouleteApp() {
     var finishJob by remember { mutableStateOf<Job?>(null) }
     var proofBusy by remember { mutableStateOf(false) }
     var proofStatus by remember { mutableStateOf<String?>(null) }
+    var chatBusy by remember { mutableStateOf(false) }
+    var chatStatus by remember { mutableStateOf<String?>(null) }
     var missionValidationBusy by remember { mutableStateOf(false) }
     var missionValidationStatus by remember { mutableStateOf<String?>(null) }
     var pendingGambleResult by remember { mutableStateOf<GamblingResult?>(null) }
@@ -695,13 +719,15 @@ private fun RouleteApp() {
         missionValidationStatus = "Judging your mission${if (draftTasks.size == 1) "" else "s"}. You're not allowed to touch while you wait."
         scope.launch {
             val result = runCatching {
-                if (state.aiProvider == "grok") {
-                    GrokMissionClient.validate(context, draftTasks)
-                } else {
+                if (state.aiProvider == "gemini") {
                     GeminiMissionClient.validate(
                         apiKey = state.geminiApiKey,
                         tasks = draftTasks,
                     )
+                } else {
+                    GrokMissionClient.validate(context, draftTasks) { prompt ->
+                        AiChannel.complete(context, state, prompt)
+                    }
                 }
             }
             missionValidationBusy = false
@@ -774,21 +800,10 @@ private fun RouleteApp() {
                     )
                 },
                 onStart = { lockHours ->
-                    val millis = System.currentTimeMillis() + lockHours.hours
-                    state = state.copy(
+                    state = state.beginLock(lockHours).copy(
                         tasks = state.tasks.map { it.copy(completed = false) },
-                        lockedUntilMillis = millis,
-                        lockedSinceMillis = System.currentTimeMillis(),
                         betaTokens = max(state.betaTokens, CaseCostTokens),
                         onboardingComplete = true,
-                        history = listOf(
-                            HistoryEntry(
-                                title = "Sentence started",
-                                detail = formatHoursLabel(lockHours) + " starting lock selected. One welcome case funded.",
-                                minutesDelta = lockHours.hoursMinutes,
-                                kind = "onboarding",
-                            )
-                        ) + state.history,
                     )
                 },
             )
@@ -900,6 +915,16 @@ private fun RouleteApp() {
                                 state = state.toggleTask(task, checked)
                             },
                             onStartProofCheck = { startProofCheck() },
+                            onEmergency = {
+                                val next = state.emergencyUnlock()
+                                if (next == null) {
+                                    proofStatus = "紧急解锁还在冷却，三天一次。"
+                                } else {
+                                    state = next
+                                    proofStatus = "紧急解锁已经生效。"
+                                }
+                            },
+                            onBeginLock = { hours -> state = state.beginLock(hours) },
                             onVerifyProof = { bitmap ->
                                 val proof = state.proofCheck ?: return@DashboardScreen
                                 if (!state.canAskAi()) {
@@ -912,7 +937,15 @@ private fun RouleteApp() {
                                     val verdict = runCatching {
                                         val subject = ProofSubject.fromStorage(state.proofSubject)
                                         if (state.aiProvider == "grok") {
-                                            GrokSubscription.verifyProof(context, proof.code, subject, bitmap)
+                                            GrokSubscription.verifyProof(context, proof.code, subject, bitmap, state.grokModel)
+                                        } else if (state.aiProvider == "chatgpt") {
+                                            ChatGptSubscription.verifyImage(
+                                                context,
+                                                "验收证明照片。数字：${proof.code}。${subject.instruction}。reason 用简体中文。只返回 JSON，包含 code_matches、required_subject_visible、challenge_satisfied、confidence、verdict、reason。三项都为真才能 PASSED。",
+                                                bitmap,
+                                                state.chatGptModel,
+                                                state.chatGptEffort,
+                                            )
                                         } else {
                                             GeminiProofClient.verify(
                                                 context = context,
@@ -950,6 +983,31 @@ private fun RouleteApp() {
                                 }
                             },
                             onTaskChecked = { task, checked -> state = state.toggleTask(task, checked) },
+                            onAskProof = { task, code, bitmap ->
+                                if (!state.canAskAi()) {
+                                    missionValidationStatus = state.aiMissingMessage()
+                                    return@TasksScreen
+                                }
+                                missionValidationBusy = true
+                                missionValidationStatus = "琉璃子正在看这张照片。"
+                                scope.launch {
+                                    val verdict = runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            AiChannel.verifyTask(context, state, task, code, bitmap)
+                                        }
+                                    }.getOrElse { ProofVerdict(false, 0.0, it.message ?: "没有送到。") }
+                                    missionValidationBusy = false
+                                    if (verdict.passed) {
+                                        val done = state.toggleTask(task, true)
+                                        state = done.copy(
+                                            messages = (done.messages + ChatLine("assistant", verdict.reason)).takeLast(40),
+                                        )
+                                        missionValidationStatus = "她确认了：${verdict.reason}"
+                                    } else {
+                                        missionValidationStatus = "没有通过：${verdict.reason}"
+                                    }
+                                }
+                            },
                             onTourTargetBounds = { target, bounds -> tutorialBounds[target] = bounds },
                         )
 
@@ -995,6 +1053,37 @@ private fun RouleteApp() {
                             onTourTargetBounds = { target, bounds -> tutorialBounds[target] = bounds },
                         )
 
+                        Screen.Chat -> CompanionChatScreen(
+                            state = state,
+                            busy = chatBusy,
+                            status = chatStatus,
+                            onSend = { text ->
+                                if (!state.canAskAi()) {
+                                    chatStatus = state.aiMissingMessage()
+                                    return@CompanionChatScreen
+                                }
+                                chatBusy = true
+                                chatStatus = "正在发给她。"
+                                scope.launch {
+                                    val reply = runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            AiChannel.complete(context, state, chatPrompt(context, state, text))
+                                        }
+                                    }
+                                    chatBusy = false
+                                    reply.onSuccess { raw ->
+                                        state = state.acceptReply(text, raw)
+                                        chatStatus = null
+                                    }.onFailure {
+                                        chatStatus = it.message ?: "没有送到。"
+                                    }
+                                }
+                            },
+                        )
+                        Screen.Vault -> VaultScreen(
+                            grantUntil = state.vaultGrantUntil,
+                            onGrantUsed = { state = state.copy(vaultGrantUntil = 0L) },
+                        )
                         Screen.Settings -> SettingsScreen(
                             state = state,
                             strictActive = strictActive,
@@ -1005,6 +1094,19 @@ private fun RouleteApp() {
                             onAiProvider = { value -> state = state.copy(aiProvider = value) },
                             onProofSubject = { value -> state = state.copy(proofSubject = value) },
                             onGrokLinked = { linked -> state = state.copy(grokLinked = linked) },
+                            onGrokModel = { model -> state = state.copy(grokModel = model) },
+                            onChatGptLinked = { linked ->
+                                state = state.copy(
+                                    chatGptLinked = linked,
+                                    chatGptModel = if (linked) ChatGptSubscription.model(context) else "",
+                                    chatGptEffort = if (linked) ChatGptSubscription.effort(context) else "",
+                                    chatGptConfirmed = if (linked) state.chatGptConfirmed else false,
+                                )
+                            },
+                            onChatGptSelection = { model, effort ->
+                                state = state.copy(chatGptModel = model, chatGptEffort = effort, chatGptLinked = true)
+                            },
+                            onChatGptConfirmed = { value -> state = state.copy(chatGptConfirmed = value) },
                             onProofChecksEnabled = { enabled -> state = state.copy(proofChecksEnabled = enabled) },
                             onProofChance = { value -> state = state.copy(proofChancePercentPerHour = value) },
                             onProofQuietStart = { value -> state = state.copy(proofQuietStartHour = value) },
@@ -1090,7 +1192,7 @@ private fun AppDrawer(
                 modifier = Modifier.padding(10.dp),
             )
             HorizontalDivider(color = Divider)
-            Text("Local tools", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 10.dp))
+            Text("主要", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 10.dp))
             PrimaryScreens.forEach { screen ->
                 NavigationDrawerItem(
                     label = { Text(screen.label) },
@@ -1098,7 +1200,7 @@ private fun AppDrawer(
                     onClick = { onSelect(screen) },
                     icon = { Icon(screen.icon, contentDescription = null) },
                     badge = if (screen == Screen.Tasks && navBlocked) {
-                        { Text("Fix") }
+                        { Text("先改") }
                     } else null,
                     colors = NavigationDrawerItemDefaults.colors(
                         selectedContainerColor = CyanDim,
@@ -1108,7 +1210,7 @@ private fun AppDrawer(
                 )
             }
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = Color.White.copy(alpha = 0.12f))
-            Text("More", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 10.dp))
+            Text("更多", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 10.dp))
             DrawerScreens.forEach { screen ->
                 if (screen == Screen.Settings) {
                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = Divider)
@@ -1127,7 +1229,7 @@ private fun AppDrawer(
             }
             if (navBlocked) {
                 Text(
-                    "Rejected missions are blocking navigation. Edit or delete them on Task first.",
+                    "有被拒绝的任务，先在任务页改掉。",
                     color = Coral,
                     fontSize = 12.sp,
                     modifier = Modifier.padding(10.dp),
@@ -1391,6 +1493,8 @@ private fun DashboardScreen(
     onTaskChecked: (DailyTask, Boolean) -> Unit,
     onStartProofCheck: () -> Unit,
     onVerifyProof: (Bitmap) -> Unit,
+    onEmergency: () -> Unit,
+    onBeginLock: (Int) -> Unit,
     onTourTargetBounds: (TutorialTarget, Rect) -> Unit,
 ) {
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -1459,6 +1563,16 @@ private fun DashboardScreen(
         }
 
         item {
+            LockControlCard(
+                locked = isLocked,
+                emergencyReady = state.emergencyAvailable(now),
+                extraMinutes = state.pendingExtensionMinutes,
+                onEmergency = onEmergency,
+                onBeginLock = onBeginLock,
+            )
+        }
+
+        item {
             ProofCheckCard(
                 state = state,
                 proofBusy = proofBusy,
@@ -1514,6 +1628,44 @@ private fun DashboardScreen(
 }
 
 @Composable
+private fun LockControlCard(
+    locked: Boolean,
+    emergencyReady: Boolean,
+    extraMinutes: Int,
+    onEmergency: () -> Unit,
+    onBeginLock: (Int) -> Unit,
+) {
+    var hours by remember { mutableStateOf("1") }
+    GlassCard(modifier = Modifier.fillMaxWidth(), tier = 1) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (locked) {
+                Text("紧急解锁三天一次。点下去立刻结束这次锁定，扣 20 Beta 点，下一次锁定加 24 小时。她会在聊天里看到。", color = Muted, fontSize = 13.sp)
+                Button(onClick = onEmergency, enabled = emergencyReady, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (emergencyReady) "紧急解锁" else "紧急解锁冷却中")
+                }
+            } else {
+                Text("现在没有锁定。", color = Color.White, fontWeight = FontWeight.Bold)
+                if (extraMinutes > 0) {
+                    Text("下一次会额外加上 ${extraMinutes / 60} 小时。", color = Coral, fontSize = 13.sp)
+                }
+                OutlinedTextField(
+                    value = hours,
+                    onValueChange = { value -> hours = value.filter { it.isDigit() }.take(3) },
+                    label = { Text("小时") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = { onBeginLock((hours.toIntOrNull() ?: 1).coerceAtLeast(1)) },
+                    enabled = hours.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("开始锁定") }
+            }
+        }
+    }
+}
+
+@Composable
 private fun TasksScreen(
     state: AppState,
     strictActive: Boolean,
@@ -1524,14 +1676,25 @@ private fun TasksScreen(
     onEdit: (DailyTask, String) -> Unit,
     onDelete: (DailyTask) -> Unit,
     onTaskChecked: (DailyTask, Boolean) -> Unit,
+    onAskProof: (DailyTask, String, Bitmap) -> Unit,
     onTourTargetBounds: (TutorialTarget, Rect) -> Unit,
 ) {
     var editorTask by remember { mutableStateOf<DailyTask?>(null) }
+    var proofTask by remember { mutableStateOf<DailyTask?>(null) }
+    var proofCode by remember { mutableStateOf("") }
     var showAdd by remember { mutableStateOf(false) }
     var completingIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
     val reduceMotion = (context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == 0
+    val taskCamera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
+        val task = proofTask
+        if (bitmap != null && task != null) onAskProof(task, proofCode, bitmap)
+        proofTask = null
+    }
+    val taskCameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) taskCamera.launch(null)
+    }
     val visibleTasks = state.tasks.filter {
         !it.completed || it.id in completingIds ||
             it.validationStatus == MissionValidationStatus.Rejected ||
@@ -1649,19 +1812,8 @@ private fun TasksScreen(
                         ) {
                             Checkbox(
                                 checked = (task.validationStatus == MissionValidationStatus.Validated && task.completed) || completing,
-                                enabled = task.validationStatus == MissionValidationStatus.Validated && !completing,
-                                onCheckedChange = { checked ->
-                                    if (checked) {
-                                        completingIds = completingIds + task.id
-                                        scope.launch {
-                                            delay(620)
-                                            onTaskChecked(task, true)
-                                            completingIds = completingIds - task.id
-                                        }
-                                    } else {
-                                        onTaskChecked(task, false)
-                                    }
-                                },
+                                enabled = false,
+                                onCheckedChange = {},
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Row(
@@ -1678,13 +1830,13 @@ private fun TasksScreen(
                                         textDecoration = if (completing) TextDecoration.LineThrough else null,
                                         color = if (completing) Muted else Color.White,
                                     )
-                                    if (task.missionSource == MissionSource.Daily) {
+                                    if (task.missionSource == MissionSource.Daily || task.missionSource == MissionSource.Ai) {
                                         Surface(
                                             shape = RoundedCornerShape(4.dp),
                                             color = CyanDim,
                                         ) {
                                             Text(
-                                                text = "DAILY",
+                                                text = if (task.missionSource == MissionSource.Ai) "琉璃子" else "每日",
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = Cyan,
@@ -1723,13 +1875,16 @@ private fun TasksScreen(
                                     Text(it, color = Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
-                            if (task.missionSource != MissionSource.Daily) {
+                            if (task.missionSource == MissionSource.Custom) {
                                 IconButton(onClick = { editorTask = task }, enabled = !strictActive) {
-                                    Icon(Icons.Filled.Edit, contentDescription = "Edit")
+                                    Icon(Icons.Filled.Edit, contentDescription = "修改")
                                 }
-                                IconButton(onClick = { onDelete(task) }, enabled = !strictActive) {
-                                    Icon(Icons.Filled.Delete, contentDescription = "Delete", tint = Coral)
-                                }
+                            }
+                            if (!task.completed && task.validationStatus == MissionValidationStatus.Validated) {
+                                TextButton(onClick = {
+                                    proofCode = Random.nextInt(0, 100_000).toString().padStart(5, '0')
+                                    proofTask = task
+                                }) { Text("请她验收") }
                             }
                         }
                     }
@@ -1747,6 +1902,24 @@ private fun TasksScreen(
                 onAdd(text)
                 showAdd = false
             },
+        )
+    }
+
+    proofTask?.let { task ->
+        AlertDialog(
+            onDismissRequest = { proofTask = null },
+            title = { Text("把数字写进照片") },
+            text = { Text("任务：${task.title}\n数字：$proofCode\n写在纸上，或显示在另一块屏幕上，和任务一起拍下来。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (context.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        taskCamera.launch(null)
+                    } else {
+                        taskCameraPermission.launch(android.Manifest.permission.CAMERA)
+                    }
+                }) { Text("拍照") }
+            },
+            dismissButton = { TextButton(onClick = { proofTask = null }) { Text("取消") } },
         )
     }
 
@@ -2993,6 +3166,10 @@ private fun SettingsScreen(
     onAiProvider: (String) -> Unit,
     onProofSubject: (String) -> Unit,
     onGrokLinked: (Boolean) -> Unit,
+    onGrokModel: (String) -> Unit,
+    onChatGptLinked: (Boolean) -> Unit,
+    onChatGptSelection: (String, String) -> Unit,
+    onChatGptConfirmed: (Boolean) -> Unit,
     onProofChecksEnabled: (Boolean) -> Unit,
     onProofChance: (Int) -> Unit,
     onProofQuietStart: (Int) -> Unit,
@@ -3063,13 +3240,39 @@ private fun SettingsScreen(
                             label = { Text("Grok 订阅") },
                         )
                         FilterChip(
-                            selected = state.aiProvider != "grok",
+                            selected = state.aiProvider == "chatgpt",
+                            onClick = { onAiProvider("chatgpt") },
+                            label = { Text("ChatGPT 订阅") },
+                        )
+                        FilterChip(
+                            selected = state.aiProvider == "gemini",
                             onClick = { onAiProvider("gemini") },
                             label = { Text("Gemini") },
                         )
                     }
                     if (state.aiProvider == "grok") {
                         GrokLoginPanel(linked = state.grokLinked, onLinked = onGrokLinked)
+                        Text("模型", color = Muted, fontSize = 13.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GrokModels.forEach { model ->
+                                FilterChip(
+                                    selected = state.grokModel == model,
+                                    onClick = { onGrokModel(model) },
+                                    label = { Text(model) },
+                                )
+                            }
+                        }
+                        Text("这条订阅通道没有单独的思考强度开关，用的是默认强度。", color = Muted, fontSize = 12.sp)
+                    }
+                    if (state.aiProvider == "chatgpt") {
+                        ChatGptLoginPanel(
+                            linked = state.chatGptLinked,
+                            model = state.chatGptModel,
+                            effort = state.chatGptEffort,
+                            onLinked = onChatGptLinked,
+                            onSelection = onChatGptSelection,
+                            onConfirmed = onChatGptConfirmed,
+                        )
                     }
                     Text("证明照片看什么", color = Muted, fontSize = 13.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3621,8 +3824,8 @@ private fun TaskRow(task: DailyTask, onChecked: (Boolean) -> Unit) {
             )
             Checkbox(
                 checked = task.completed,
-                enabled = task.validationStatus == MissionValidationStatus.Validated,
-                onCheckedChange = onChecked,
+                enabled = false,
+                onCheckedChange = {},
             )
             Column(Modifier.weight(1f)) {
                 Text(task.title, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -4253,7 +4456,7 @@ private fun AppState.applyMissionValidation(results: List<MissionValidationResul
     return copy(tasks = updated, history = listOf(entry) + history)
 }
 
-private fun AppState.adjustTime(minutes: Int, kind: String, label: String): AppState {
+internal fun AppState.adjustTime(minutes: Int, kind: String, label: String): AppState {
     val base = max(lockedUntilMillis, System.currentTimeMillis())
     val newLockedUntil = max(System.currentTimeMillis(), base + minutes.minutesMillis)
     val entry = HistoryEntry(
@@ -4710,7 +4913,11 @@ private fun formatHoursLabel(hours: Int): String {
 private fun todayKey(): String = LocalDate.now(ZoneId.systemDefault()).toString()
 
 private object GrokMissionClient {
-    suspend fun validate(context: Context, tasks: List<DailyTask>): List<MissionValidationResult> =
+    suspend fun validate(
+        context: Context,
+        tasks: List<DailyTask>,
+        complete: (String) -> String,
+    ): List<MissionValidationResult> =
         withContext(Dispatchers.IO) {
             val taskList = JSONArray().apply {
                 tasks.forEach { task ->
@@ -4723,8 +4930,7 @@ private object GrokMissionClient {
                     )
                 }
             }
-            val reply = GrokSubscription.completeText(
-                context,
+            val reply = complete(
                 """
                 You validate solo app missions for a private gamified chastity timer.
                 Judge whether each mission is real, actionable, and not obvious low-effort credit farming.
@@ -4895,7 +5101,7 @@ private object GeminiProofClient {
         bitmap: Bitmap,
     ): ProofVerdict = withContext(Dispatchers.IO) {
         val masterPrompt = context.assets.open("gemini.txt").bufferedReader().use { it.readText() }
-        val imageBase64 = bitmap.toJpegBase64()
+        val imageBase64 = bitmap.proofJpegBase64()
         val request = JSONObject()
             .put(
                 "systemInstruction",
@@ -4997,7 +5203,7 @@ private object GeminiProofClient {
     }
 }
 
-private fun Bitmap.toJpegBase64(): String {
+private fun Bitmap.proofJpegBase64(): String {
     val output = ByteArrayOutputStream()
     compress(Bitmap.CompressFormat.JPEG, 88, output)
     return Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
@@ -5061,12 +5267,8 @@ internal object AppStore {
     private fun loadRoom(context: Context, dao: BetalockerDao): AppState? {
         val meta = dao.getMeta() ?: return null
         val prefs = context.getSharedPreferences(Prefs, Context.MODE_PRIVATE)
-        val lockedSinceMillis = prefs.getString(StateKey, null)
-            ?.let { legacy ->
-                runCatching {
-                    JSONObject(legacy).optLong("lockedSinceMillis", System.currentTimeMillis())
-                }.getOrNull()
-            }
+        val legacy = prefs.getString(StateKey, null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val lockedSinceMillis = legacy?.optLong("lockedSinceMillis", System.currentTimeMillis())
             ?: System.currentTimeMillis()
         return AppState(
             tasks = dao.getMissions().map { it.toDailyTask() },
@@ -5086,6 +5288,17 @@ internal object AppStore {
             aiProvider = prefs.getString(AiProviderKey, "grok") ?: "grok",
             proofSubject = prefs.getString(ProofSubjectKey, ProofSubject.LOCKBOX.storage) ?: ProofSubject.LOCKBOX.storage,
             grokLinked = GrokSubscription.isLinked(context),
+            grokModel = legacy?.optString("grokModel", "grok-4.7") ?: "grok-4.7",
+            chatGptLinked = ChatGptSubscription.isLinked(context),
+            chatGptModel = ChatGptSubscription.model(context),
+            chatGptEffort = ChatGptSubscription.effort(context),
+            chatGptConfirmed = ChatGptSubscription.confirmed(context),
+            messages = chatLinesFrom(legacy?.optJSONArray("messages")),
+            lastEmergencyAt = legacy?.optLong("lastEmergencyAt", 0L) ?: 0L,
+            pendingExtensionMinutes = legacy?.optInt("pendingExtensionMinutes", 0) ?: 0,
+            timeBudgetDay = legacy?.optString("timeBudgetDay", "") ?: "",
+            timeBudgetUsed = legacy?.optInt("timeBudgetUsed", 0) ?: 0,
+            vaultGrantUntil = legacy?.optLong("vaultGrantUntil", 0L) ?: 0L,
             proofChecksEnabled = meta.proofChecksEnabled,
             proofCheck = meta.proofCheckJson?.let(::proofCheckFromJson),
             proofChancePercentPerHour = meta.proofChancePercentPerHour,
@@ -5150,6 +5363,13 @@ internal object AppStore {
             aiProvider = root.optString("aiProvider", "grok"),
             proofSubject = root.optString("proofSubject", ProofSubject.LOCKBOX.storage),
             grokLinked = false,
+            grokModel = root.optString("grokModel", "grok-4.7"),
+            messages = chatLinesFrom(root.optJSONArray("messages")),
+            lastEmergencyAt = root.optLong("lastEmergencyAt", 0L),
+            pendingExtensionMinutes = root.optInt("pendingExtensionMinutes", 0),
+            timeBudgetDay = root.optString("timeBudgetDay", ""),
+            timeBudgetUsed = root.optInt("timeBudgetUsed", 0),
+            vaultGrantUntil = root.optLong("vaultGrantUntil", 0L),
             proofChecksEnabled = root.optBoolean("proofChecksEnabled", false),
             proofChancePercentPerHour = root.optInt("proofChancePercentPerHour", 8).coerceIn(0, 100),
             proofQuietStartHour = root.optInt("proofQuietStartHour", 0).coerceIn(0, 23),
@@ -5251,6 +5471,17 @@ private fun AppState.toLegacyJson(): String = JSONObject().apply {
         },
     )
     put("selectedCase", selectedCase.name)
+    put("grokModel", grokModel)
+    put("messages", JSONArray().apply {
+        messages.takeLast(40).forEach { line ->
+            put(JSONObject().put("role", line.role).put("text", line.text).put("at", line.at))
+        }
+    })
+    put("lastEmergencyAt", lastEmergencyAt)
+    put("pendingExtensionMinutes", pendingExtensionMinutes)
+    put("timeBudgetDay", timeBudgetDay)
+    put("timeBudgetUsed", timeBudgetUsed)
+    put("vaultGrantUntil", vaultGrantUntil)
     proofCheck?.let { put("proofCheck", JSONObject(it.toJsonString())) }
 }.toString()
 

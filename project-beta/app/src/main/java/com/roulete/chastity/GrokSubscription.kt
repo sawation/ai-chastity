@@ -31,6 +31,8 @@ internal enum class ProofSubject(val storage: String, val label: String, val ins
     }
 }
 
+internal val GrokModels = listOf("grok-4.7", "grok-4.5")
+
 internal object GrokSubscription {
     private const val Prefs = "grok_subscription"
     private const val Refresh = "refresh"
@@ -96,30 +98,26 @@ internal object GrokSubscription {
         }
     }
 
-    fun completeText(context: Context, prompt: String): String {
-        val version = clientVersion()
-        val access = accessToken(context)
-        val models = listOf("grok-4.7", "grok-4.5")
-        var lastError: Exception? = null
-        for (model in models) {
-            val body = JSONObject()
-                .put("model", model)
-                .put("input", prompt)
-                .put("stream", false)
-            val response = postJson(Proxy, body, access, version)
-            if (response.status == 404 || response.body.contains("model", ignoreCase = true) && response.status !in 200..299) {
-                lastError = IllegalStateException("HTTP ${response.status}")
-                continue
-            }
-            if (response.status !in 200..299) {
-                throw IllegalStateException("Grok 返回 ${response.status}")
-            }
-            return extractReply(response.body).ifBlank { response.body }
-        }
-        throw lastError ?: IllegalStateException("Grok 没有可用模型")
+    fun completeText(context: Context, prompt: String, model: String): String =
+        completeBody(context, JSONObject().put("model", chosen(model)).put("input", prompt).put("stream", false))
+
+    fun completeImage(context: Context, prompt: String, bitmap: Bitmap, model: String): String {
+        val content = JSONArray()
+            .put(JSONObject().put("type", "input_text").put("text", prompt))
+            .put(JSONObject().put("type", "input_image").put("image_url", "data:image/jpeg;base64,${bitmap.scaledForUpload().toJpegBase64()}"))
+        val input = JSONArray().put(JSONObject().put("role", "user").put("content", content))
+        return completeBody(context, JSONObject().put("model", chosen(model)).put("input", input).put("stream", false))
     }
 
-    fun verifyProof(context: Context, code: String, subject: ProofSubject, bitmap: Bitmap): ProofVerdict {
+    private fun completeBody(context: Context, body: JSONObject): String {
+        val response = postJson(Proxy, body, accessToken(context), clientVersion())
+        if (response.status !in 200..299) throw IllegalStateException("Grok 返回 ${response.status}")
+        return extractReply(response.body).ifBlank { response.body }
+    }
+
+    private fun chosen(model: String): String = if (model in GrokModels) model else GrokModels.first()
+
+    fun verifyProof(context: Context, code: String, subject: ProofSubject, bitmap: Bitmap, model: String): ProofVerdict {
         val prompt = """
             Evaluate this proof check.
             Required code: $code
@@ -131,26 +129,13 @@ internal object GrokSubscription {
             verdict must be PASSED only if code_matches, required_subject_visible, and challenge_satisfied are all true.
         """.trimIndent()
         val image = bitmap.scaledForUpload().toJpegBase64()
-        val version = clientVersion()
-        val access = accessToken(context)
         val content = JSONArray()
             .put(JSONObject().put("type", "input_text").put("text", prompt))
             .put(JSONObject().put("type", "input_image").put("image_url", "data:image/jpeg;base64,$image"))
         val input = JSONArray().put(
             JSONObject().put("role", "user").put("content", content),
         )
-        var lastStatus = 0
-        for (model in listOf("grok-4.7", "grok-4.5")) {
-            val body = JSONObject().put("model", model).put("input", input).put("stream", false)
-            val response = postJson(Proxy, body, access, version)
-            lastStatus = response.status
-            if (response.status == 404) continue
-            if (response.status !in 200..299) {
-                throw IllegalStateException("Grok 返回 ${response.status}")
-            }
-            return parseProofVerdict(extractReply(response.body).ifBlank { response.body })
-        }
-        throw IllegalStateException("Grok 没有接受这张照片（$lastStatus）")
+        return parseProofVerdict(completeBody(context, JSONObject().put("model", chosen(model)).put("input", input).put("stream", false)))
     }
 
     private fun accessToken(context: Context): String {
@@ -286,14 +271,14 @@ internal object GrokSubscription {
     }
 }
 
-private fun Bitmap.scaledForUpload(): Bitmap {
+internal fun Bitmap.scaledForUpload(): Bitmap {
     val longest = maxOf(width, height)
     if (longest <= 1024) return this
     val scale = 1024f / longest
     return Bitmap.createScaledBitmap(this, (width * scale).toInt().coerceAtLeast(1), (height * scale).toInt().coerceAtLeast(1), true)
 }
 
-private fun Bitmap.toJpegBase64(): String {
+internal fun Bitmap.toJpegBase64(): String {
     val output = ByteArrayOutputStream()
     compress(Bitmap.CompressFormat.JPEG, 82, output)
     return Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)

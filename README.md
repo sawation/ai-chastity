@@ -20,7 +20,7 @@ Grok 在这一版里不能决定锁定时长，也不能开锁。
 
 `public/project-beta.apk` 是 ProjectBeta / betalocker `0.1.0` 的调试包，包名 `com.roulete.chastity.debug`。它和正式包可以同时安装。设置里可以选择 Grok 订阅，证明照片可以在佩戴照片和锁盒照片之间切换。第一屏有「不绑定锁盒，先进入软件」。SHA256：
 
-`3533982495107f2324ced6a501f9b3f389c498f807f2731d02f62731af64d64b`
+`046621eb2c143b1d5f62757ee5253fce9606f63a36804f378059e8b04c5ec95b`
 
 ## 本地运行
 

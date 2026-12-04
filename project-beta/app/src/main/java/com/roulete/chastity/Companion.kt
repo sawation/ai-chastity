@@ -1,0 +1,352 @@
+package com.roulete.chastity
+
+import android.content.Context
+import android.graphics.Bitmap
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+import kotlin.math.max
+import kotlin.math.min
+
+internal data class ChatLine(
+    val role: String,
+    val text: String,
+    val at: Long = System.currentTimeMillis(),
+)
+
+private const val PerMessageMinutes = 360
+private const val DailyMinutes = 1440
+private const val MinimumRemainingMinutes = 60
+private const val EmergencyPenaltyTokens = 20
+private const val EmergencyExtraMinutes = 24 * 60
+internal const val EmergencyCooldownMillis = 3L * 24 * 60 * 60 * 1000
+internal const val VaultViewMillis = 10L * 60 * 1000
+
+internal fun AppState.emergencyAvailable(now: Long = System.currentTimeMillis()): Boolean {
+    val locked = proofCheck != null || lockedUntilMillis > now
+    if (!locked || lastEmergencyAt <= 0L) return locked
+    if (now < lastEmergencyAt) return false
+    return now >= lastEmergencyAt + EmergencyCooldownMillis
+}
+
+internal fun AppState.emergencyUnlock(now: Long = System.currentTimeMillis()): AppState? {
+    if (!emergencyAvailable(now)) return null
+    val line = ChatLine(
+        role = "event",
+        text = "你使用了紧急解锁。这次锁定已经结束，扣了 $EmergencyPenaltyTokens Beta 点。下一次开始锁定时，会在你选的时长上再加 24 小时。",
+        at = now,
+    )
+    return copy(
+        lockedUntilMillis = now,
+        lockedSinceMillis = now,
+        proofCheck = null,
+        betaTokens = betaTokens - EmergencyPenaltyTokens,
+        pendingExtensionMinutes = pendingExtensionMinutes + EmergencyExtraMinutes,
+        lastEmergencyAt = now,
+        messages = (messages + line).takeLast(40),
+        history = listOf(
+            HistoryEntry(
+                title = "紧急解锁",
+                detail = "锁定结束，扣 $EmergencyPenaltyTokens Beta 点。下一次锁定额外加 24 小时。",
+                minutesDelta = 0,
+                kind = "emergency",
+            ),
+        ) + history,
+    )
+}
+
+internal fun AppState.beginLock(hours: Int, now: Long = System.currentTimeMillis()): AppState {
+    val chosen = hours.coerceIn(1, 24 * 14)
+    val extra = pendingExtensionMinutes.coerceAtLeast(0)
+    val totalMinutes = chosen * 60 + extra
+    val detail = if (extra > 0) {
+        "选择 $chosen 小时，另加紧急解锁留下的 ${extra / 60} 小时。"
+    } else {
+        "选择 $chosen 小时。"
+    }
+    return copy(
+        lockedUntilMillis = now + totalMinutes * 60_000L,
+        lockedSinceMillis = now,
+        pendingExtensionMinutes = 0,
+        proofCheck = null,
+        history = listOf(
+            HistoryEntry(
+                title = "开始锁定",
+                detail = detail,
+                minutesDelta = totalMinutes,
+                kind = "lock",
+            ),
+        ) + history,
+    )
+}
+
+internal fun AppState.acceptReply(userText: String, rawReply: String, now: Long = System.currentTimeMillis()): AppState {
+    val (speech, actions) = splitSpeech(rawReply)
+    val spoken = speech.ifBlank { "……" }
+    val withTalk = copy(
+        messages = (messages + ChatLine("user", userText.trim(), now) + ChatLine("assistant", spoken, now)).takeLast(40),
+    )
+    return withTalk.applyActions(actions, now)
+}
+
+private fun AppState.applyActions(actions: JSONArray, now: Long): AppState {
+    var next = this
+    val notes = mutableListOf<String>()
+    for (index in 0 until actions.length()) {
+        val action = actions.optJSONObject(index) ?: continue
+        when (action.optString("type")) {
+            "assign_task" -> {
+                val title = action.optString("title").trim().take(80)
+                if (title.isBlank()) continue
+                val difficulty = parseDifficulty(action.optString("difficulty"))
+                val task = DailyTask(
+                    id = UUID.randomUUID().toString(),
+                    title = title,
+                    rewardTokens = difficulty.tokens,
+                    validationStatus = MissionValidationStatus.Validated,
+                    difficulty = difficulty,
+                    validationReason = "琉璃子布置的任务。",
+                    missionSource = MissionSource.Ai,
+                )
+                next = next.copy(tasks = next.tasks + task)
+                notes += "她布置了任务：$title"
+            }
+            "cancel_task" -> {
+                val id = action.optString("id")
+                val task = next.tasks.firstOrNull { it.id == id } ?: continue
+                next = next.copy(tasks = next.tasks.filterNot { it.id == id })
+                notes += "她取消了任务：${task.title}"
+            }
+            "adjust_minutes" -> {
+                val requested = action.optInt("minutes", 0)
+                val applied = next.clampMinutes(requested, now)
+                if (applied == 0) {
+                    notes += "这次加减时间没有执行。"
+                    continue
+                }
+                val reason = action.optString("reason").trim().ifBlank { "按聊天里的判断" }
+                val day = todayKey()
+                val used = (if (next.timeBudgetDay == day) next.timeBudgetUsed else 0) + kotlin.math.abs(applied)
+                next = next.adjustTime(applied, "聊天", reason).copy(
+                    timeBudgetDay = day,
+                    timeBudgetUsed = used,
+                )
+                notes += "锁定时间${if (applied > 0) "增加" else "减少"}了 ${kotlin.math.abs(applied)} 分钟。"
+            }
+            "grant_view" -> {
+                next = next.copy(vaultGrantUntil = now + VaultViewMillis)
+                notes += "她允许你看一张收藏，十分钟内有效，看过一次就收回。"
+            }
+        }
+    }
+    if (notes.isEmpty()) return next
+    val line = ChatLine("event", notes.joinToString(" "), now)
+    return next.copy(
+        messages = (next.messages + line).takeLast(40),
+        history = listOf(
+            HistoryEntry(
+                title = "琉璃子的决定",
+                detail = notes.joinToString(" "),
+                minutesDelta = 0,
+                kind = "chat",
+            ),
+        ) + next.history,
+    )
+}
+
+private fun AppState.clampMinutes(requested: Int, now: Long): Int {
+    if (requested == 0) return 0
+    var minutes = requested.coerceIn(-PerMessageMinutes, PerMessageMinutes)
+    val day = todayKey()
+    val used = if (timeBudgetDay == day) timeBudgetUsed else 0
+    val room = (DailyMinutes - used).coerceAtLeast(0)
+    minutes = minutes.coerceIn(-room, room)
+    if (minutes >= 0) return minutes
+    val remaining = (max(0L, lockedUntilMillis - now) / 60_000L).toInt()
+    val maxCut = (remaining - MinimumRemainingMinutes).coerceAtLeast(0)
+    return max(minutes, -maxCut)
+}
+
+private fun parseDifficulty(value: String): MissionDifficulty = when (value.lowercase()) {
+    "easy", "简单" -> MissionDifficulty.Easy
+    "hard", "困难" -> MissionDifficulty.Hard
+    "hardcore", "硬核" -> MissionDifficulty.Hardcore
+    else -> MissionDifficulty.Medium
+}
+
+private fun splitSpeech(raw: String): Pair<String, JSONArray> {
+    val fenced = Regex("```(?:json)?\\s*(\\{.*?\\})\\s*```", RegexOption.DOT_MATCHES_ALL).find(raw)
+    val payload = fenced?.groupValues?.getOrNull(1)
+        ?: Regex("\\{[^{}]*\"actions\"\\s*:\\s*\\[.*]}", RegexOption.DOT_MATCHES_ALL).find(raw)?.value
+    val actions = payload?.let { text ->
+        runCatching { JSONObject(text).optJSONArray("actions") }.getOrNull()
+    } ?: JSONArray()
+    val speech = if (fenced != null) raw.removeRange(fenced.range).trim() else raw.substringBefore("```").trim()
+    return speech to actions
+}
+
+internal fun chatPrompt(context: Context, state: AppState, userText: String, now: Long = System.currentTimeMillis()): String {
+    val persona = context.assets.open("ruriko.txt").bufferedReader().use { it.readText() }
+    val remaining = max(0L, state.lockedUntilMillis - now) / 60_000L
+    val openTasks = JSONArray().apply {
+        state.tasks.filterNot { it.completed }.forEach { task ->
+            put(
+                JSONObject()
+                    .put("id", task.id)
+                    .put("title", task.title)
+                    .put("source", task.missionSource.name)
+                    .put("status", task.validationStatus.name),
+            )
+        }
+    }
+    val doneTasks = JSONArray().apply {
+        state.tasks.filter { it.completed }.take(12).forEach { task ->
+            put(JSONObject().put("id", task.id).put("title", task.title))
+        }
+    }
+    val recent = state.messages.takeLast(12).joinToString("\n") { line ->
+        val who = when (line.role) {
+            "assistant" -> "琉璃子"
+            "event" -> "记录"
+            else -> "波奇"
+        }
+        "$who：${line.text}"
+    }
+    return """
+        $persona
+
+        你现在在 betalocker 里和波奇聊天。下面的记录由软件提供，是事实。不要改写它们，也不要声称自己已经改了锁或任务。
+        软件只执行你在回复最后给出的 JSON。没有这段 JSON，锁定时间、任务和收藏都不会变化。
+        一次最多加减 $PerMessageMinutes 分钟，当天合计最多 $DailyMinutes 分钟。你不能把剩余时间减到 $MinimumRemainingMinutes 分钟以下，也不能靠聊天直接开锁。
+        你不能在聊天里把任务标成完成。波奇要在任务页拍照，软件会另一次把照片交给你。
+        紧急解锁是手机上的按钮，三天一次，你不能阻止。发生之后，记录里会写出来。
+        收藏里的原图不会自动给你。你可以给一次观看资格。
+        先写给波奇看的话。最后另起一行，只放一个 json 代码块，格式固定为 {"actions":[]}。
+        动作只能是这些：
+        {"type":"assign_task","title":"简短任务","difficulty":"easy|medium|hard|hardcore"}
+        {"type":"cancel_task","id":"上面记录里的 id"}
+        {"type":"adjust_minutes","minutes":30,"reason":"短理由"}
+        {"type":"grant_view","reason":"短理由"}
+        没有动作时 actions 为空数组。不要向波奇解释这个代码块。
+
+        当前记录：
+        剩余分钟：$remaining
+        Beta 点：${state.betaTokens}
+        下次锁定会追加的分钟：${state.pendingExtensionMinutes}
+        今日已经调整的分钟：${if (state.timeBudgetDay == todayKey()) state.timeBudgetUsed else 0}
+        未完成任务：$openTasks
+        已完成任务：$doneTasks
+
+        最近对话：
+        $recent
+
+        波奇刚说：
+        ${userText.trim()}
+    """.trimIndent()
+}
+
+internal fun taskProofPrompt(task: DailyTask, code: String): String = """
+    你是琉璃子，正在验收一张任务照片。
+    任务：${task.title}
+    照片里必须能看见这组数字：$code
+    数字要写在纸上或显示在另一块屏幕上。提示词本身不算。
+    只有照片清楚表明这件任务已经做完，并且数字对得上，verdict 才能是 PASSED。
+    reason 用简体中文写一两句，像琉璃子在聊天里说话，不要写成审查报告。
+    只返回 JSON：{"code_matches":true,"task_done":true,"confidence":0.0,"verdict":"PASSED","reason":""}
+""".trimIndent()
+
+internal object AiChannel {
+    fun complete(context: Context, state: AppState, prompt: String): String = when (state.aiProvider) {
+        "grok" -> GrokSubscription.completeText(context, prompt, state.grokModel)
+        "chatgpt" -> ChatGptSubscription.completeText(context, prompt, state.chatGptModel, state.chatGptEffort)
+        else -> geminiText(state.geminiApiKey, prompt)
+    }
+
+    fun verifyTask(context: Context, state: AppState, task: DailyTask, code: String, bitmap: Bitmap): ProofVerdict {
+        val prompt = taskProofPrompt(task, code)
+        val text = when (state.aiProvider) {
+            "grok" -> GrokSubscription.completeImage(context, prompt, bitmap, state.grokModel)
+            "chatgpt" -> ChatGptSubscription.completeImage(context, prompt, bitmap, state.chatGptModel, state.chatGptEffort)
+            else -> geminiImage(state.geminiApiKey, prompt, bitmap)
+        }
+        return parseTaskVerdict(text)
+    }
+}
+
+private fun parseTaskVerdict(text: String): ProofVerdict {
+    val cleaned = text.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+    val start = cleaned.indexOf('{')
+    val end = cleaned.lastIndexOf('}')
+    val json = if (start >= 0 && end > start) JSONObject(cleaned.substring(start, end + 1)) else JSONObject(cleaned)
+    val verdict = json.optString("verdict", "FAILED").uppercase()
+    val passed = (verdict == "PASSED" || verdict == "PASS") &&
+        json.optBoolean("code_matches", false) &&
+        json.optBoolean("task_done", false)
+    return ProofVerdict(
+        passed = passed,
+        confidence = json.optDouble("confidence", 0.0).coerceIn(0.0, 1.0),
+        reason = json.optString("reason", "没有看清。"),
+    )
+}
+
+private fun geminiText(apiKey: String, prompt: String): String {
+    val request = JSONObject()
+        .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
+    return geminiReply(geminiCall(apiKey, request))
+}
+
+private fun geminiImage(apiKey: String, prompt: String, bitmap: Bitmap): String {
+    val request = JSONObject().put(
+        "contents",
+        JSONArray().put(
+            JSONObject().put("role", "user").put(
+                "parts",
+                JSONArray()
+                    .put(JSONObject().put("text", prompt))
+                    .put(
+                        JSONObject().put(
+                            "inline_data",
+                            JSONObject().put("mime_type", "image/jpeg").put("data", bitmap.scaledForUpload().toJpegBase64()),
+                        ),
+                    ),
+            ),
+        ),
+    )
+    return geminiReply(geminiCall(apiKey, request))
+}
+
+private fun geminiCall(apiKey: String, request: JSONObject): String {
+    var last: Exception? = null
+    for (model in DORO_FALLBACK_MODELS) {
+        try {
+            return callGemini(apiKey, model, request)
+        } catch (error: Exception) {
+            last = error
+        }
+    }
+    throw last ?: IllegalStateException("Gemini 没有可用模型")
+}
+
+private fun geminiReply(raw: String): String =
+    JSONObject(raw)
+        .getJSONArray("candidates")
+        .getJSONObject(0)
+        .getJSONObject("content")
+        .getJSONArray("parts")
+        .getJSONObject(0)
+        .getString("text")
+
+internal fun chatLinesFrom(array: JSONArray?): List<ChatLine> {
+    if (array == null) return emptyList()
+    return buildList {
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            val text = item.optString("text")
+            if (text.isBlank()) continue
+            add(ChatLine(item.optString("role", "user"), text, item.optLong("at", System.currentTimeMillis())))
+        }
+    }
+}
+
+private fun todayKey(): String =
+    java.time.LocalDate.now(java.time.ZoneId.systemDefault()).toString()
