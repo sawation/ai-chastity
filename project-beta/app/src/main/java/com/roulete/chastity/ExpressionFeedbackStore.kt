@@ -11,7 +11,9 @@ import androidx.room.Upsert
 import androidx.room.migration.Migration
 import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -100,6 +102,9 @@ interface ExpressionFeedbackDao {
 
     @Query("SELECT * FROM expression_preferences ORDER BY id")
     fun observePreferences(): Flow<List<ExpressionPreferenceEntity>>
+
+    @Query("SELECT * FROM expression_preferences WHERE status = 'Approved'")
+    suspend fun approvedPreferences(): List<ExpressionPreferenceEntity>
 
     @Query("SELECT * FROM expression_preferences WHERE id = :id")
     suspend fun preference(id: String): ExpressionPreferenceEntity?
@@ -280,6 +285,13 @@ internal class ExpressionFeedbackStore(context: Context) {
 
     suspend fun readBackup(): ExpressionBackup = database.withTransaction {
         ExpressionBackup(dao.allRecords(), dao.allLabels())
+    }
+
+    suspend fun dialogueReference(query: String): DialogueReference {
+        val (records, decisions) = database.withTransaction { dao.allRecords() to dao.approvedPreferences() }
+        return withContext(Dispatchers.Default) {
+            deriveDialogueReference(query, records, decisions, System.currentTimeMillis())
+        }
     }
 
     suspend fun importBackup(backup: ExpressionBackup): Int = database.withTransaction {

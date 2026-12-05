@@ -602,6 +602,7 @@ private fun RouleteApp() {
     var proofBusy by remember { mutableStateOf(false) }
     var proofStatus by remember { mutableStateOf<String?>(null) }
     var chatBusy by remember { mutableStateOf(false) }
+    var showDialogueV2 by remember { mutableStateOf(false) }
     var showRuriko by remember { mutableStateOf(false) }
     var showChatMemory by remember { mutableStateOf(false) }
     var pendingScene by remember { mutableStateOf<ScenePrompt?>(null) }
@@ -881,6 +882,9 @@ private fun RouleteApp() {
                             }
                         },
                         actions = {
+                            if (selected == Screen.Chat && !showDialogueV2) {
+                                TextButton(enabled = !chatBusy, onClick = { showDialogueV2 = true }) { Text("纯文字 V2") }
+                            }
                             BetaTokenChip(count = state.betaTokens, modifier = Modifier.padding(end = 12.dp))
                         },
                         colors = TopAppBarDefaults.topAppBarColors(
@@ -1094,7 +1098,16 @@ private fun RouleteApp() {
                             onTourTargetBounds = { target, bounds -> tutorialBounds[target] = bounds },
                         )
 
-                        Screen.Chat -> CompanionChatScreen(
+                        Screen.Chat -> if (showDialogueV2) {
+                            DialogueV2Screen(
+                                provider = state.aiProvider,
+                                chatGptLinked = state.chatGptLinked,
+                                chatGptModel = state.chatGptModel,
+                                chatGptEffort = state.chatGptEffort,
+                                chatGptConfirmed = state.chatGptConfirmed,
+                                onBack = { showDialogueV2 = false },
+                            )
+                        } else CompanionChatScreen(
                             state = state,
                             busy = chatBusy,
                             status = chatStatus,
