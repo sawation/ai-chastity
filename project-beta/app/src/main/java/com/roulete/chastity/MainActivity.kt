@@ -1136,6 +1136,7 @@ private fun RouleteApp() {
                                 chatBusy = true
                                 chatStatus = if (images.isEmpty()) "正在发给她。" else "正在把照片发给她。"
                                 val chatState = state
+                                val sentAt = System.currentTimeMillis()
                                 scope.launch {
                                     val reply = runCatching {
                                         withContext(Dispatchers.IO) {
@@ -1143,20 +1144,22 @@ private fun RouleteApp() {
                                             val memory = ChatMemoryStore.prepare(context, earliestRecent)
                                             val prompt = chatPrompt(context, chatState, spoken, memory, images.size)
                                             val response = decodeCompanionReply(AiChannel.complete(context, chatState, prompt, images))
-                                            val summaryFailed = runCatching {
-                                                ChatMemoryStore.applySummary(context, memory, response.memorySummary)
-                                            }.isFailure
-                                            response to summaryFailed
+                                            val memoryResult = runCatching {
+                                                ChatMemoryStore.recordReply(context, memory, response, spoken, sentAt)
+                                            }
+                                            response to memoryResult
                                         }
                                     }
                                     chatBusy = false
-                                    reply.onSuccess { (response, summaryFailed) ->
+                                    reply.onSuccess { (response, memoryResult) ->
                                         val effects = ReplyEffects()
                                         state = state.acceptReply(context, spoken, response, effects = effects)
                                         pendingScene = effects.scene
+                                        val pendingCount = memoryResult.getOrDefault(0)
                                         chatStatus = when {
                                             effects.scene != null -> "她想画一张。确认后才会用 NovelAI 额度。"
-                                            summaryFailed -> "本次聊天的自动摘要未能保存。"
+                                            memoryResult.isFailure -> "本次聊天的记忆更新未能保存。"
+                                            pendingCount > 0 -> "新增 $pendingCount 条记忆建议，可去「设置 → 聊天记忆」核对。"
                                             else -> null
                                         }
                                     }.onFailure {
@@ -3497,7 +3500,7 @@ private fun SettingsScreen(
                 )
                 SettingsRow(
                     title = "聊天记忆",
-                    subtitle = "查看和编辑重要记忆与聊天摘要。",
+                    subtitle = "核对 AI 建议，编辑重要记忆和聊天摘要。",
                     trailing = {
                         TextButton(onClick = onOpenChatMemory) { Text("打开") }
                     },

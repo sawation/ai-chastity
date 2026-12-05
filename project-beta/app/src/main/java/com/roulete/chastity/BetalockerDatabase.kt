@@ -105,6 +105,17 @@ data class ChatMemoryEntity(
     val summary: String = "",
     val summarizedThrough: Long = 0,
     val summaryRevision: Long = 0,
+    @ColumnInfo(defaultValue = "0") val suggestionsThrough: Long = 0,
+)
+
+@Entity(tableName = "chat_memory_suggestions")
+data class ChatMemorySuggestionEntity(
+    @PrimaryKey val key: String,
+    val text: String,
+    val quote: String,
+    val sourceAt: Long,
+    val createdAt: Long,
+    val status: String = "pending",
 )
 
 @Dao
@@ -135,7 +146,7 @@ interface BetalockerDao {
         sequence < (SELECT sequence FROM chat_messages WHERE messageId = :beforeId)
         ORDER BY sequence LIMIT :limit
     """)
-    fun getChatForSummary(after: Long, beforeId: String, limit: Int): List<ChatMessageEntity>
+    fun getOlderChat(after: Long, beforeId: String, limit: Int): List<ChatMessageEntity>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     fun insertChatMessages(messages: List<ChatMessageEntity>)
@@ -164,6 +175,21 @@ interface BetalockerDao {
         WHERE id = 1 AND summaryRevision = :revision AND summarizedThrough = :previousThrough
     """)
     fun applyChatSummary(text: String, through: Long, revision: Long, previousThrough: Long)
+
+    @Query("SELECT * FROM chat_memory_suggestions WHERE status = 'pending' ORDER BY createdAt DESC, `key`")
+    fun observeMemorySuggestions(): Flow<List<ChatMemorySuggestionEntity>>
+
+    @Query("SELECT * FROM chat_memory_suggestions WHERE `key` = :key AND status = 'pending'")
+    fun getPendingMemorySuggestion(key: String): ChatMemorySuggestionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    fun insertMemorySuggestions(suggestions: List<ChatMemorySuggestionEntity>): List<Long>
+
+    @Query("UPDATE chat_memory_suggestions SET status = :status WHERE `key` = :key AND status = 'pending'")
+    fun reviewMemorySuggestion(key: String, status: String)
+
+    @Query("UPDATE chat_memory SET suggestionsThrough = :through WHERE id = 1 AND suggestionsThrough = :previousThrough")
+    fun advanceMemorySuggestionReview(through: Long, previousThrough: Long)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun insertMeta(meta: AppMetaEntity)
@@ -202,8 +228,9 @@ interface BetalockerDao {
         TokenTransactionEntity::class,
         ChatMessageEntity::class,
         ChatMemoryEntity::class,
+        ChatMemorySuggestionEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class BetalockerDatabase : RoomDatabase() {
@@ -225,6 +252,12 @@ abstract class BetalockerDatabase : RoomDatabase() {
                 db.execSQL("CREATE TABLE IF NOT EXISTS chat_memory (id INTEGER NOT NULL, important TEXT NOT NULL, summary TEXT NOT NULL, summarizedThrough INTEGER NOT NULL, summaryRevision INTEGER NOT NULL, PRIMARY KEY(id))")
             }
         }
+        private val addMemorySuggestions = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE chat_memory ADD COLUMN suggestionsThrough INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE TABLE IF NOT EXISTS chat_memory_suggestions (`key` TEXT NOT NULL, text TEXT NOT NULL, quote TEXT NOT NULL, sourceAt INTEGER NOT NULL, createdAt INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY(`key`))")
+            }
+        }
 
         fun get(context: Context): BetalockerDatabase =
             instance ?: synchronized(this) {
@@ -233,7 +266,7 @@ abstract class BetalockerDatabase : RoomDatabase() {
                     BetalockerDatabase::class.java,
                     "betalocker.db",
                 )
-                    .addMigrations(addChatPoints, addChatMemory)
+                    .addMigrations(addChatPoints, addChatMemory, addMemorySuggestions)
                     .allowMainThreadQueries()
                     .build()
                     .also { instance = it }

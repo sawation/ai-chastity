@@ -292,11 +292,16 @@ private fun parseDifficulty(value: String): MissionDifficulty = when (value.lowe
     else -> MissionDifficulty.Medium
 }
 
-internal data class CompanionReply(val speech: String, val actions: JSONArray, val memorySummary: String?)
+internal data class CompanionReply(
+    val speech: String,
+    val actions: JSONArray,
+    val memorySummary: String?,
+    val memorySuggestions: JSONArray?,
+)
 
 internal fun decodeCompanionReply(raw: String): CompanionReply {
     val fenced = Regex("```(?:json)?\\s*(\\{.*?\\})\\s*```", RegexOption.DOT_MATCHES_ALL).findAll(raw).lastOrNull()
-    val bare = if (fenced == null) Regex("""\{\s*"(?:actions|memory_summary)"\s*:""").find(raw) else null
+    val bare = if (fenced == null) Regex("""\{\s*"(?:actions|memory_summary|memory_suggestions)"\s*:""").find(raw) else null
     val payload = fenced?.groupValues?.getOrNull(1) ?: bare?.let { raw.substring(it.range.first).trim() }
     val root = payload?.let { runCatching { JSONObject(it) }.getOrNull() }
     val speech = when {
@@ -304,7 +309,12 @@ internal fun decodeCompanionReply(raw: String): CompanionReply {
         bare != null && root != null -> raw.substring(0, bare.range.first)
         else -> raw.substringBefore("```")
     }.trim()
-    return CompanionReply(speech, root?.optJSONArray("actions") ?: JSONArray(), root?.opt("memory_summary") as? String)
+    return CompanionReply(
+        speech,
+        root?.optJSONArray("actions") ?: JSONArray(),
+        root?.opt("memory_summary") as? String,
+        root?.optJSONArray("memory_suggestions"),
+    )
 }
 
 internal fun chatPrompt(

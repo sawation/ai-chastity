@@ -3,10 +3,12 @@ package com.roulete.chastity
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
@@ -32,8 +34,11 @@ internal fun ChatMemoryScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val changes = remember(context) { BetalockerDatabase.get(context).dao().observeChatMemory() }
+    val suggestionChanges = remember(context) { BetalockerDatabase.get(context).dao().observeMemorySuggestions() }
     val saved by changes.collectAsState(initial = null)
+    val suggestions by suggestionChanges.collectAsState(initial = emptyList())
     var editor by remember { mutableStateOf<ChatMemorySection?>(null) }
+    var reviewing by remember { mutableStateOf<ChatMemorySuggestionEntity?>(null) }
     var draft by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf<String?>(null) }
@@ -49,12 +54,31 @@ internal fun ChatMemoryScreen(onBack: () -> Unit) {
             Text("保存的记忆会作为对话背景发给当前 AI。")
             feedback?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
         }
+        item {
+            val title = if (suggestions.isEmpty()) "待核对的记忆" else "待核对的记忆（${suggestions.size}）"
+            Text(title, style = MaterialTheme.typography.titleLarge)
+            if (suggestions.isEmpty()) {
+                Text("有新的长期目标、偏好或约定时，AI 会从聊天里整理成建议。")
+            }
+        }
+        items(suggestions, key = { it.key }) { suggestion ->
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(suggestion.text)
+                    Text(todayLabel(suggestion.sourceAt), style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = {
+                        reviewing = suggestion
+                        feedback = null
+                    }) { Text("核对") }
+                }
+            }
+        }
         val memory = saved
         if (memory == null) {
             item { Text("正在读取记忆…") }
         } else {
             item {
-                MemoryCard(ChatMemorySection.Important, memory.important, "你亲自维护的长期目标、偏好和约定。") {
+                MemoryCard(ChatMemorySection.Important, memory.important, "由你确认和维护的长期目标、偏好和约定。") {
                     editor = ChatMemorySection.Important
                     draft = memory.important
                     feedback = null
@@ -68,6 +92,17 @@ internal fun ChatMemoryScreen(onBack: () -> Unit) {
                 }
             }
         }
+    }
+
+    reviewing?.let { suggestion ->
+        MemorySuggestionReview(
+            suggestion = suggestion,
+            onDismiss = { reviewing = null },
+            onFinish = { accepted ->
+                reviewing = null
+                feedback = if (accepted) "已收录到重要记忆。" else "已忽略这条建议。"
+            },
+        )
     }
 
     editor?.let { field ->
@@ -117,6 +152,71 @@ internal fun ChatMemoryScreen(onBack: () -> Unit) {
             dismissButton = { TextButton(onClick = { editor = null }, enabled = !saving) { Text("取消") } },
         )
     }
+}
+
+@Composable
+private fun MemorySuggestionReview(
+    suggestion: ChatMemorySuggestionEntity,
+    onDismiss: () -> Unit,
+    onFinish: (Boolean) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var draft by remember(suggestion.key) { mutableStateOf(suggestion.text) }
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun finish(accept: Boolean) {
+        val reviewed = draft
+        saving = true
+        error = null
+        scope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    if (accept) ChatMemoryStore.approveSuggestion(context, suggestion.key, reviewed)
+                    else ChatMemoryStore.ignoreSuggestion(context, suggestion.key)
+                }
+            }
+            saving = false
+            result.onSuccess { onFinish(accept) }.onFailure {
+                error = if (it is IllegalArgumentException || it is IllegalStateException) {
+                    it.message ?: "这次没有保存成功，请重试。"
+                } else {
+                    "这次没有保存成功，请重试。"
+                }
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text("核对记忆建议") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${todayLabel(suggestion.sourceAt)}的原话", style = MaterialTheme.typography.labelMedium)
+                Text("「${suggestion.quote}」")
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it.take(MemorySuggestionLimit) },
+                    label = { Text("收录内容") },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !saving,
+                    minLines = 2,
+                    maxLines = 5,
+                )
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { finish(true) }, enabled = !saving && draft.isNotBlank()) { Text("收录") }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onDismiss, enabled = !saving) { Text("取消") }
+                TextButton(onClick = { finish(false) }, enabled = !saving) { Text("忽略") }
+            }
+        },
+    )
 }
 
 @Composable
