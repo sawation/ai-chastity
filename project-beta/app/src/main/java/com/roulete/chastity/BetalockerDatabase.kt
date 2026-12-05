@@ -5,6 +5,7 @@ import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
@@ -13,6 +14,7 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "app_meta")
 data class AppMetaEntity(
@@ -86,6 +88,25 @@ data class TokenTransactionEntity(
     val timestampMillis: Long,
 )
 
+@Entity(tableName = "chat_messages", indices = [Index(value = ["messageId"], unique = true)])
+data class ChatMessageEntity(
+    @PrimaryKey(autoGenerate = true) val sequence: Long = 0,
+    val messageId: String,
+    val role: String,
+    val text: String,
+    val at: Long,
+    val imagePath: String?,
+)
+
+@Entity(tableName = "chat_memory")
+data class ChatMemoryEntity(
+    @PrimaryKey val id: Int = 1,
+    val important: String = "",
+    val summary: String = "",
+    val summarizedThrough: Long = 0,
+    val summaryRevision: Long = 0,
+)
+
 @Dao
 interface BetalockerDao {
     @Query("SELECT * FROM app_meta WHERE id = 'state' LIMIT 1")
@@ -102,6 +123,47 @@ interface BetalockerDao {
 
     @Query("SELECT * FROM token_transactions ORDER BY timestampMillis DESC")
     fun getTokenTransactions(): List<TokenTransactionEntity>
+
+    @Query("SELECT * FROM chat_messages ORDER BY sequence DESC LIMIT :limit")
+    fun getRecentChat(limit: Int): List<ChatMessageEntity>
+
+    @Query("SELECT messageId FROM chat_messages ORDER BY sequence DESC LIMIT 1")
+    fun getLatestChatId(): String?
+
+    @Query("""
+        SELECT * FROM chat_messages WHERE sequence > :after AND
+        sequence < (SELECT sequence FROM chat_messages WHERE messageId = :beforeId)
+        ORDER BY sequence LIMIT :limit
+    """)
+    fun getChatForSummary(after: Long, beforeId: String, limit: Int): List<ChatMessageEntity>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    fun insertChatMessages(messages: List<ChatMessageEntity>)
+
+    @Query("SELECT * FROM chat_memory WHERE id = 1")
+    fun getChatMemory(): ChatMemoryEntity?
+
+    @Query("SELECT * FROM chat_memory WHERE id = 1")
+    fun observeChatMemory(): Flow<ChatMemoryEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    fun insertChatMemory(memory: ChatMemoryEntity)
+
+    @Query("UPDATE chat_memory SET important = :text WHERE id = 1")
+    fun setImportantChatMemory(text: String)
+
+    @Query("""
+        UPDATE chat_memory SET summary = :text, summaryRevision = summaryRevision + 1,
+        summarizedThrough = COALESCE((SELECT MAX(sequence) FROM chat_messages), 0)
+        WHERE id = 1
+    """)
+    fun editChatSummary(text: String)
+
+    @Query("""
+        UPDATE chat_memory SET summary = :text, summarizedThrough = :through
+        WHERE id = 1 AND summaryRevision = :revision AND summarizedThrough = :previousThrough
+    """)
+    fun applyChatSummary(text: String, through: Long, revision: Long, previousThrough: Long)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun insertMeta(meta: AppMetaEntity)
@@ -138,8 +200,10 @@ interface BetalockerDao {
         HistoryEntity::class,
         ProofLogEntity::class,
         TokenTransactionEntity::class,
+        ChatMessageEntity::class,
+        ChatMemoryEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class BetalockerDatabase : RoomDatabase() {
@@ -154,6 +218,13 @@ abstract class BetalockerDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE history_entries ADD COLUMN pointsDelta INTEGER NOT NULL DEFAULT 0")
             }
         }
+        private val addChatMemory = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS chat_messages (sequence INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, messageId TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, imagePath TEXT)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_chat_messages_messageId ON chat_messages (messageId)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS chat_memory (id INTEGER NOT NULL, important TEXT NOT NULL, summary TEXT NOT NULL, summarizedThrough INTEGER NOT NULL, summaryRevision INTEGER NOT NULL, PRIMARY KEY(id))")
+            }
+        }
 
         fun get(context: Context): BetalockerDatabase =
             instance ?: synchronized(this) {
@@ -162,7 +233,7 @@ abstract class BetalockerDatabase : RoomDatabase() {
                     BetalockerDatabase::class.java,
                     "betalocker.db",
                 )
-                    .addMigrations(addChatPoints)
+                    .addMigrations(addChatPoints, addChatMemory)
                     .allowMainThreadQueries()
                     .build()
                     .also { instance = it }

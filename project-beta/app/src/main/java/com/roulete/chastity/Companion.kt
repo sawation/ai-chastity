@@ -13,6 +13,7 @@ internal data class ChatLine(
     val text: String,
     val at: Long = System.currentTimeMillis(),
     val imagePath: String? = null,
+    val id: String = UUID.randomUUID().toString(),
 )
 
 internal class ReplyEffects {
@@ -48,7 +49,7 @@ internal fun AppState.emergencyUnlock(now: Long = System.currentTimeMillis()): A
         betaTokens = betaTokens - EmergencyPenaltyTokens,
         pendingExtensionMinutes = pendingExtensionMinutes + EmergencyExtraMinutes,
         lastEmergencyAt = now,
-        messages = (messages + line).takeLast(40),
+        messages = (messages + line).takeLast(ChatHistoryWindow),
         history = listOf(
             HistoryEntry(
                 title = "紧急解锁",
@@ -88,16 +89,15 @@ internal fun AppState.beginLock(hours: Int, now: Long = System.currentTimeMillis
 internal fun AppState.acceptReply(
     context: Context,
     userText: String,
-    rawReply: String,
+    reply: CompanionReply,
     now: Long = System.currentTimeMillis(),
     effects: ReplyEffects = ReplyEffects(),
 ): AppState {
-    val (speech, actions) = splitSpeech(rawReply)
-    val spoken = speech.ifBlank { "……" }
+    val spoken = reply.speech.ifBlank { "……" }
     val withTalk = copy(
-        messages = (messages + ChatLine("user", userText.trim(), now) + ChatLine("assistant", spoken, now)).takeLast(40),
+        messages = (messages + ChatLine("user", userText.trim(), now) + ChatLine("assistant", spoken, now)).takeLast(ChatHistoryWindow),
     )
-    return withTalk.applyActions(context, actions, now, effects)
+    return withTalk.applyActions(context, reply.actions, now, effects)
 }
 
 private fun AppState.applyActions(context: Context, actions: JSONArray, now: Long, effects: ReplyEffects): AppState {
@@ -267,7 +267,7 @@ private fun AppState.applyActions(context: Context, actions: JSONArray, now: Lon
         ),
     ) + next.history
     return next.copy(
-        messages = (next.messages + line).takeLast(40),
+        messages = (next.messages + line).takeLast(ChatHistoryWindow),
         history = history,
     )
 }
@@ -292,18 +292,29 @@ private fun parseDifficulty(value: String): MissionDifficulty = when (value.lowe
     else -> MissionDifficulty.Medium
 }
 
-private fun splitSpeech(raw: String): Pair<String, JSONArray> {
-    val fenced = Regex("```(?:json)?\\s*(\\{.*?\\})\\s*```", RegexOption.DOT_MATCHES_ALL).find(raw)
-    val payload = fenced?.groupValues?.getOrNull(1)
-        ?: Regex("\\{[^{}]*\"actions\"\\s*:\\s*\\[.*]}", RegexOption.DOT_MATCHES_ALL).find(raw)?.value
-    val actions = payload?.let { text ->
-        runCatching { JSONObject(text).optJSONArray("actions") }.getOrNull()
-    } ?: JSONArray()
-    val speech = if (fenced != null) raw.removeRange(fenced.range).trim() else raw.substringBefore("```").trim()
-    return speech to actions
+internal data class CompanionReply(val speech: String, val actions: JSONArray, val memorySummary: String?)
+
+internal fun decodeCompanionReply(raw: String): CompanionReply {
+    val fenced = Regex("```(?:json)?\\s*(\\{.*?\\})\\s*```", RegexOption.DOT_MATCHES_ALL).findAll(raw).lastOrNull()
+    val bare = if (fenced == null) Regex("""\{\s*"(?:actions|memory_summary)"\s*:""").find(raw) else null
+    val payload = fenced?.groupValues?.getOrNull(1) ?: bare?.let { raw.substring(it.range.first).trim() }
+    val root = payload?.let { runCatching { JSONObject(it) }.getOrNull() }
+    val speech = when {
+        fenced != null -> raw.removeRange(fenced.range)
+        bare != null && root != null -> raw.substring(0, bare.range.first)
+        else -> raw.substringBefore("```")
+    }.trim()
+    return CompanionReply(speech, root?.optJSONArray("actions") ?: JSONArray(), root?.opt("memory_summary") as? String)
 }
 
-internal fun chatPrompt(context: Context, state: AppState, userText: String, imageCount: Int = 0, now: Long = System.currentTimeMillis()): String {
+internal fun chatPrompt(
+    context: Context,
+    state: AppState,
+    userText: String,
+    memory: ChatMemoryContext,
+    imageCount: Int = 0,
+    now: Long = System.currentTimeMillis(),
+): String {
     val pack = RurikoStore.snapshot(context)
     val routed = RurikoLogic.route(userText, state.tasks.count { !it.completed }, RurikoLogic.hasActivePunishment(pack.memoryTasks))
     val persona = RurikoLogic.assemble(pack, routed)
@@ -324,7 +335,7 @@ internal fun chatPrompt(context: Context, state: AppState, userText: String, ima
             put(JSONObject().put("id", task.id).put("title", task.title))
         }
     }
-    val recent = state.messages.takeLast(12).joinToString("\n") { line ->
+    val recent = state.messages.takeLast(RecentChatContext).joinToString("\n") { line ->
         val who = when (line.role) {
             "assistant" -> "琉璃子"
             "event" -> "记录"
@@ -344,7 +355,7 @@ internal fun chatPrompt(context: Context, state: AppState, userText: String, ima
         聊天奖扣分用 adjust_points。正数奖励，负数扣分。根据本轮有具体依据的实际表现决定，写明原因；聊天请求、承诺、玩笑或重复提到已经结算的事不能当作新的依据。加扣合计每日本机上限 $ChatPointsPerDay 点，每条回复最多一笔且最多 $ChatPointsPerReply 点。任务页已发放的完成奖励不重复结算。没有确切依据就不调整。
         紧急解锁是手机上的按钮，三天一次，你不能阻止。发生之后，记录里会写出来。
         收藏里的原图不会自动给你。你可以给一次观看资格。
-        先写给波奇看的话。最后另起一行，只放一个 json 代码块，格式固定为 {"actions":[]}。
+        先写给波奇看的话。最后另起一行，只放一个 json 代码块，至少包含 {"actions":[]}。只有本轮明确要求整理旧对话时才附上 memory_summary。
         动作只能是这些：
         ${RurikoLogic.actionGuide(routed)}
         没有动作时 actions 为空数组。不要向波奇解释这个代码块。
@@ -358,6 +369,8 @@ internal fun chatPrompt(context: Context, state: AppState, userText: String, ima
         今日已经调整的分钟：${if (state.timeBudgetDay == todayKey()) state.timeBudgetUsed else 0}
         未完成任务：$openTasks
         已完成任务：$doneTasks
+
+        ${memory.background()}
 
         最近对话：
         $recent

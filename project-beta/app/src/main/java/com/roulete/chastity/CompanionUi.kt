@@ -140,7 +140,7 @@ internal fun CompanionChatScreen(
     val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) camera.launch(null) else voiceNote = "没有相机权限。"
     }
-    LaunchedEffect(state.messages.size) {
+    LaunchedEffect(state.messages.lastOrNull()?.id) {
         hidePunishment = false
         if (state.messages.isNotEmpty()) listState.animateScrollToItem(state.messages.lastIndex)
     }
@@ -154,7 +154,7 @@ internal fun CompanionChatScreen(
         Text("琉璃子", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
         Text("可以打字、说话，也可以发最多四张照片。聊天里的照片不会直接把任务勾掉。她出声用的是这部手机的系统语音，换手机音色就会变，不是固定的人物声。", color = Quiet, fontSize = 13.sp)
         LazyColumn(state = listState, modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(state.messages, key = { "${it.at}-${it.role}-${it.text.hashCode()}" }) { line ->
+            items(state.messages, key = { it.id }) { line ->
                 val mine = line.role == "user"
                 Card(colors = CardDefaults.cardColors(containerColor = if (mine) Color(0xFF12343A) else CardInk)) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

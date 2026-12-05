@@ -603,6 +603,7 @@ private fun RouleteApp() {
     var proofStatus by remember { mutableStateOf<String?>(null) }
     var chatBusy by remember { mutableStateOf(false) }
     var showRuriko by remember { mutableStateOf(false) }
+    var showChatMemory by remember { mutableStateOf(false) }
     var pendingScene by remember { mutableStateOf<ScenePrompt?>(null) }
     var chatStatus by remember { mutableStateOf<String?>(null) }
     var missionValidationBusy by remember { mutableStateOf(false) }
@@ -1040,7 +1041,7 @@ private fun RouleteApp() {
                                     if (verdict.passed) {
                                         val done = state.toggleTask(task, true)
                                         state = done.copy(
-                                            messages = (done.messages + ChatLine("assistant", verdict.reason)).takeLast(40),
+                                            messages = (done.messages + ChatLine("assistant", verdict.reason)).takeLast(ChatHistoryWindow),
                                         )
                                         missionValidationStatus = "她确认了：${verdict.reason}"
                                     } else {
@@ -1113,7 +1114,7 @@ private fun RouleteApp() {
                                     chatBusy = false
                                     result.onSuccess { path ->
                                         val caption = scene.caption.ifBlank { "画好了。" }
-                                        state = state.copy(messages = (state.messages + ChatLine("assistant", caption, imagePath = path)).takeLast(40))
+                                        state = state.copy(messages = (state.messages + ChatLine("assistant", caption, imagePath = path)).takeLast(ChatHistoryWindow))
                                         chatStatus = null
                                     }.onFailure { chatStatus = it.message ?: "没有画成。" }
                                 }
@@ -1134,18 +1135,30 @@ private fun RouleteApp() {
                                 }
                                 chatBusy = true
                                 chatStatus = if (images.isEmpty()) "正在发给她。" else "正在把照片发给她。"
+                                val chatState = state
                                 scope.launch {
                                     val reply = runCatching {
                                         withContext(Dispatchers.IO) {
-                                            AiChannel.complete(context, state, chatPrompt(context, state, spoken, images.size), images)
+                                            val earliestRecent = chatState.messages.takeLast(RecentChatContext).firstOrNull()?.id
+                                            val memory = ChatMemoryStore.prepare(context, earliestRecent)
+                                            val prompt = chatPrompt(context, chatState, spoken, memory, images.size)
+                                            val response = decodeCompanionReply(AiChannel.complete(context, chatState, prompt, images))
+                                            val summaryFailed = runCatching {
+                                                ChatMemoryStore.applySummary(context, memory, response.memorySummary)
+                                            }.isFailure
+                                            response to summaryFailed
                                         }
                                     }
                                     chatBusy = false
-                                    reply.onSuccess { raw ->
+                                    reply.onSuccess { (response, summaryFailed) ->
                                         val effects = ReplyEffects()
-                                        state = state.acceptReply(context, spoken, raw, effects = effects)
+                                        state = state.acceptReply(context, spoken, response, effects = effects)
                                         pendingScene = effects.scene
-                                        chatStatus = if (effects.scene == null) null else "她想画一张。确认后才会用 NovelAI 额度。"
+                                        chatStatus = when {
+                                            effects.scene != null -> "她想画一张。确认后才会用 NovelAI 额度。"
+                                            summaryFailed -> "本次聊天的自动摘要未能保存。"
+                                            else -> null
+                                        }
                                     }.onFailure {
                                         chatStatus = it.message ?: "没有送到。"
                                     }
@@ -1156,7 +1169,9 @@ private fun RouleteApp() {
                             grantUntil = state.vaultGrantUntil,
                             onGrantUsed = { state = state.copy(vaultGrantUntil = 0L) },
                         )
-                        Screen.Settings -> if (showRuriko) {
+                        Screen.Settings -> if (showChatMemory) {
+                            ChatMemoryScreen(onBack = { showChatMemory = false })
+                        } else if (showRuriko) {
                             RurikoStudioScreen(onBack = { showRuriko = false })
                         } else SettingsScreen(
                             state = state,
@@ -1201,6 +1216,7 @@ private fun RouleteApp() {
                             onReplayTutorial = { state = state.copy(tutorialComplete = false) },
                             onTourTargetBounds = { target, bounds -> tutorialBounds[target] = bounds },
                             onOpenCharacter = { showRuriko = true },
+                            onOpenChatMemory = { showChatMemory = true },
                         )
                         Screen.History -> HistoryScreen(state.history)
                         Screen.Shop -> ShopScreen(
@@ -3450,6 +3466,7 @@ private fun SettingsScreen(
     onReplayTutorial: () -> Unit,
     onTourTargetBounds: (TutorialTarget, Rect) -> Unit,
     onOpenCharacter: () -> Unit,
+    onOpenChatMemory: () -> Unit,
 ) {
     var showApiDialog by remember { mutableStateOf(false) }
     var showResetLockDialog by remember { mutableStateOf(false) }
@@ -3470,13 +3487,22 @@ private fun SettingsScreen(
     ) {
         item { Header("设置", "都存在这部手机上。") }
         item {
-            SettingsRow(
-                title = "琉璃子",
-                subtitle = "改人格、技能、处罚、奖励、规矩和生图。",
-                trailing = {
-                    TextButton(onClick = onOpenCharacter) { Text("打开") }
-                },
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                SettingsRow(
+                    title = "琉璃子",
+                    subtitle = "改人格、技能、处罚、奖励、规矩和生图。",
+                    trailing = {
+                        TextButton(onClick = onOpenCharacter) { Text("打开") }
+                    },
+                )
+                SettingsRow(
+                    title = "聊天记忆",
+                    subtitle = "查看和编辑重要记忆与聊天摘要。",
+                    trailing = {
+                        TextButton(onClick = onOpenChatMemory) { Text("打开") }
+                    },
+                )
+            }
         }
         item {
             SettingsRow(
@@ -5505,7 +5531,9 @@ internal object AppStore {
 
     fun load(context: Context): AppState {
         val database = BetalockerDatabase.get(context)
-        val fromRoom = loadRoom(context, database.dao())
+        val dao = database.dao()
+        dao.insertChatMemory(ChatMemoryEntity())
+        val fromRoom = loadRoom(context, dao)
         if (fromRoom != null) return fromRoom
 
         val json = context.getSharedPreferences(Prefs, Context.MODE_PRIVATE).getString(StateKey, null)
@@ -5527,6 +5555,11 @@ internal object AppStore {
             dao.insertProofLogs(state.proofHistory.take(80).map { it.toEntity() })
             dao.clearTokenTransactions()
             dao.insertTokenTransactions(tokenTransactionsFromHistory(state.history))
+            if (state.messages.isNotEmpty()) {
+                val lastSavedId = dao.getLatestChatId()
+                val unsaved = state.messages.drop(state.messages.indexOfLast { it.id == lastSavedId } + 1)
+                if (unsaved.isNotEmpty()) dao.insertChatMessages(unsaved.map { it.toChatEntity() })
+            }
         }
         context.getSharedPreferences(Prefs, Context.MODE_PRIVATE)
             .edit()
@@ -5557,6 +5590,11 @@ internal object AppStore {
         val meta = dao.getMeta() ?: return null
         val prefs = context.getSharedPreferences(Prefs, Context.MODE_PRIVATE)
         val legacy = prefs.getString(StateKey, null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val chat = dao.getRecentChat(ChatHistoryWindow).asReversed().map { it.toChatLine() }.ifEmpty {
+            chatLinesFrom(legacy?.optJSONArray("messages")).takeLast(ChatHistoryWindow).also { migrated ->
+                if (migrated.isNotEmpty()) dao.insertChatMessages(migrated.map { it.toChatEntity() })
+            }
+        }
         val lockedSinceMillis = legacy?.optLong("lockedSinceMillis", System.currentTimeMillis())
             ?: System.currentTimeMillis()
         return AppState(
@@ -5582,7 +5620,7 @@ internal object AppStore {
             chatGptModel = ChatGptSubscription.model(context),
             chatGptEffort = ChatGptSubscription.effort(context),
             chatGptConfirmed = ChatGptSubscription.confirmed(context),
-            messages = chatLinesFrom(legacy?.optJSONArray("messages")),
+            messages = chat,
             lastEmergencyAt = legacy?.optLong("lastEmergencyAt", 0L) ?: 0L,
             pendingExtensionMinutes = legacy?.optInt("pendingExtensionMinutes", 0) ?: 0,
             timeBudgetDay = legacy?.optString("timeBudgetDay", "") ?: "",
@@ -5656,7 +5694,7 @@ internal object AppStore {
             proofSubject = root.optString("proofSubject", ProofSubject.LOCKBOX.storage),
             grokLinked = false,
             grokModel = root.optString("grokModel", "grok-4.7"),
-            messages = chatLinesFrom(root.optJSONArray("messages")),
+            messages = chatLinesFrom(root.optJSONArray("messages")).takeLast(ChatHistoryWindow),
             lastEmergencyAt = root.optLong("lastEmergencyAt", 0L),
             pendingExtensionMinutes = root.optInt("pendingExtensionMinutes", 0),
             timeBudgetDay = root.optString("timeBudgetDay", ""),
@@ -5767,11 +5805,6 @@ private fun AppState.toLegacyJson(): String = JSONObject().apply {
     )
     put("selectedCase", selectedCase.name)
     put("grokModel", grokModel)
-    put("messages", JSONArray().apply {
-        messages.takeLast(40).forEach { line ->
-            put(JSONObject().put("role", line.role).put("text", line.text).put("at", line.at).put("imagePath", line.imagePath.orEmpty()))
-        }
-    })
     put("lastEmergencyAt", lastEmergencyAt)
     put("pendingExtensionMinutes", pendingExtensionMinutes)
     put("timeBudgetDay", timeBudgetDay)
