@@ -21,7 +21,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -81,6 +82,24 @@ internal fun CompanionChatScreen(
     var hidePunishment by remember { mutableStateOf(false) }
     val photos = remember { mutableStateListOf<Bitmap>() }
     val listState = rememberLazyListState()
+    val feedbackStore = remember(context) { ExpressionFeedbackStore(context.applicationContext) }
+    val expressionTurns = remember(state.messages) {
+        state.messages.indices.map { expressionTurnAt(state.messages, it) }
+    }
+    val feedbackIds = remember(expressionTurns, feedbackStore) {
+        feedbackStore.observeRatedIds(expressionTurns.mapNotNull { it?.messageId })
+    }
+    val ratedIds by feedbackIds.collectAsState(initial = emptyList())
+    var feedbackMessageId by remember { mutableStateOf<String?>(null) }
+    val feedbackIndex = feedbackMessageId?.let { id -> expressionTurns.indexOfFirst { it?.messageId == id } } ?: -1
+    expressionTurns.getOrNull(feedbackIndex)?.let { turn ->
+        ExpressionFeedbackDialog(
+            turn = turn,
+            previousTurn = expressionTurns.getOrNull(feedbackIndex - 2),
+            store = feedbackStore,
+            onClose = { feedbackMessageId = null },
+        )
+    }
     var spokenAt by remember { mutableLongStateOf(state.messages.lastOrNull { it.role == "assistant" }?.at ?: 0L) }
     val recognizer = remember {
         if (SpeechRecognizer.isRecognitionAvailable(context)) {
@@ -154,7 +173,7 @@ internal fun CompanionChatScreen(
         Text("琉璃子", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
         Text("可以打字、说话，也可以发最多四张照片。聊天里的照片不会直接把任务勾掉。她出声用的是这部手机的系统语音，换手机音色就会变，不是固定的人物声。", color = Quiet, fontSize = 13.sp)
         LazyColumn(state = listState, modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(state.messages, key = { it.id }) { line ->
+            itemsIndexed(state.messages, key = { _, line -> line.id }) { index, line ->
                 val mine = line.role == "user"
                 Card(colors = CardDefaults.cardColors(containerColor = if (mine) Color(0xFF12343A) else CardInk)) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -177,6 +196,11 @@ internal fun CompanionChatScreen(
                             },
                             color = if (line.role == "event") Accent else Color.White,
                         )
+                        if (expressionTurns[index] != null) {
+                            TextButton(onClick = { feedbackMessageId = line.id }) {
+                                Text(if (line.id in ratedIds) "编辑表达评价" else "评价表达")
+                            }
+                        }
                     }
                 }
             }

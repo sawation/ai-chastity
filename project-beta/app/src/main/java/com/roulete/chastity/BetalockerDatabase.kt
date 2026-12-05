@@ -96,6 +96,8 @@ data class ChatMessageEntity(
     val text: String,
     val at: Long,
     val imagePath: String?,
+    val expressionProvider: String? = null,
+    val expressionModel: String? = null,
 )
 
 @Entity(tableName = "chat_memory")
@@ -229,12 +231,14 @@ interface BetalockerDao {
         ChatMessageEntity::class,
         ChatMemoryEntity::class,
         ChatMemorySuggestionEntity::class,
+        ExpressionFeedbackEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class BetalockerDatabase : RoomDatabase() {
     abstract fun dao(): BetalockerDao
+    abstract fun expressionFeedback(): ExpressionFeedbackDao
 
     companion object {
         @Volatile private var instance: BetalockerDatabase? = null
@@ -266,7 +270,7 @@ abstract class BetalockerDatabase : RoomDatabase() {
                     BetalockerDatabase::class.java,
                     "betalocker.db",
                 )
-                    .addMigrations(addChatPoints, addChatMemory, addMemorySuggestions)
+                    .addMigrations(addChatPoints, addChatMemory, addMemorySuggestions, addExpressionFeedback)
                     .allowMainThreadQueries()
                     .build()
                     .also { instance = it }

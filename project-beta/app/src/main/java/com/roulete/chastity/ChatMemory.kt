@@ -118,7 +118,13 @@ internal object ChatMemoryStore {
 }
 
 internal fun ChatLine.toChatEntity(): ChatMessageEntity =
-    ChatMessageEntity(messageId = id, role = role, text = text, at = at, imagePath = imagePath)
+    ChatMessageEntity(
+        messageId = id, role = role, text = text, at = at, imagePath = imagePath,
+        expressionProvider = expressionProvider, expressionModel = expressionModel,
+    )
 
 internal fun ChatMessageEntity.toChatLine(): ChatLine =
-    ChatLine(role = role, text = text, at = at, imagePath = imagePath, id = messageId)
+    ChatLine(
+        role = role, text = text, at = at, imagePath = imagePath, id = messageId,
+        expressionProvider = expressionProvider, expressionModel = expressionModel,
+    )

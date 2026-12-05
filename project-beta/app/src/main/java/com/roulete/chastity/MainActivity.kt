@@ -1153,7 +1153,16 @@ private fun RouleteApp() {
                                     chatBusy = false
                                     reply.onSuccess { (response, memoryResult) ->
                                         val effects = ReplyEffects()
-                                        state = state.acceptReply(context, spoken, response, effects = effects)
+                                        val provider = chatState.aiProvider.takeIf { images.isEmpty() }
+                                        val model = when (provider) {
+                                            "chatgpt" -> chatState.chatGptModel
+                                            "grok" -> chatState.grokModel.takeIf { it in GrokModels } ?: GrokModels.first()
+                                            else -> null // Gemini's fallback path does not expose the responding model.
+                                        }
+                                        state = state.acceptReply(
+                                            context, spoken, response, effects = effects,
+                                            expressionProvider = provider, expressionModel = model,
+                                        )
                                         pendingScene = effects.scene
                                         val pendingCount = memoryResult.getOrDefault(0)
                                         chatStatus = when {

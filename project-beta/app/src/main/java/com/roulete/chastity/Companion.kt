@@ -14,6 +14,8 @@ internal data class ChatLine(
     val at: Long = System.currentTimeMillis(),
     val imagePath: String? = null,
     val id: String = UUID.randomUUID().toString(),
+    val expressionProvider: String? = null,
+    val expressionModel: String? = null,
 )
 
 internal class ReplyEffects {
@@ -92,10 +94,15 @@ internal fun AppState.acceptReply(
     reply: CompanionReply,
     now: Long = System.currentTimeMillis(),
     effects: ReplyEffects = ReplyEffects(),
+    expressionProvider: String? = null,
+    expressionModel: String? = null,
 ): AppState {
     val spoken = reply.speech.ifBlank { "……" }
+    val assistantLine = ChatLine(
+        "assistant", spoken, now, expressionProvider = expressionProvider, expressionModel = expressionModel,
+    )
     val withTalk = copy(
-        messages = (messages + ChatLine("user", userText.trim(), now) + ChatLine("assistant", spoken, now)).takeLast(ChatHistoryWindow),
+        messages = (messages + ChatLine("user", userText.trim(), now) + assistantLine).takeLast(ChatHistoryWindow),
     )
     return withTalk.applyActions(context, reply.actions, now, effects)
 }
