@@ -4,9 +4,10 @@ import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -15,14 +16,17 @@ import org.junit.rules.TemporaryFolder
 class DialogueV2HistoryTest {
     @get:Rule val folder = TemporaryFolder()
     private val defaults = DialogueV2Options()
+    private val selected = "合成对话档案"
+    private val passphrase = "sample-field-birch-42"
 
     @Test
-    fun restoresDialogueAndAllCandidatesThenAllowsOfflineVersionSelection() = runBlocking {
+    fun restoresAllCandidatesAndSelectionOnlyAfterExplicitUnlock() = runBlocking {
         val root = folder.newFolder()
-        val history = history(root, "test-model")
-        val session = DialogueV2Session(historyStore = history)
+        val session = DialogueV2Session(historyStore = create(root))
+        val prompts = mutableListOf<String>()
         var calls = 0
-        val endpoint = DialogueTextEndpoint {
+        val endpoint = DialogueTextEndpoint { prompt ->
+            prompts.add(prompt)
             calls++
             "合成回复 $calls。"
         }
@@ -33,116 +37,96 @@ class DialogueV2HistoryTest {
         assertTrue(session.chooseVersion(0, 1))
         assertTrue(session.submit("我先去走一会儿。", defaults, endpoint))
         assertEquals(4, calls)
+        session.close()
+        assertTrue(session.state.value.turns.isEmpty())
 
-        val reopened = DialogueV2Session(historyStore = history(root, "test-model"))
+        val temporary = DialogueV2Session()
+        temporary.loadHistory()
+        assertTrue(temporary.state.value.turns.isEmpty())
+        assertFalse(root.listFiles()!!.single().readBytes().toString(Charsets.UTF_8).contains("沿河"))
+
+        val reopened = DialogueV2Session(historyStore = unlock(root))
         assertFalse(reopened.state.value.historyReady)
         reopened.loadHistory()
-        val turns = reopened.state.value.turns
-        assertEquals(listOf("沿河有什么好看的？", "我先去走一会儿。"), turns.map { it.user })
-        assertEquals(listOf("合成回复 1。", "合成回复 2。", "合成回复 3。"), turns.first().versions)
-        assertEquals(1, turns.first().selectedVersion)
+        val restored = reopened.state.value.turns.first()
+        assertEquals(listOf("合成回复 1。", "合成回复 2。", "合成回复 3。"), restored.versions)
+        assertEquals(1, restored.selectedVersion)
         assertTrue(reopened.chooseVersion(0, 2))
         assertEquals(4, calls)
+        reopened.close()
 
-        val onceMore = DialogueV2Session(historyStore = history(root, "test-model"))
+        val onceMore = DialogueV2Session(historyStore = unlock(root))
         onceMore.loadHistory()
         assertEquals("合成回复 3。", onceMore.state.value.turns.first().reply)
-        val prompts = mutableListOf<String>()
-        val next = DialogueTextEndpoint { prompt ->
-            prompts.add(prompt)
-            "又见面啦。"
+        val tryToShare = DialogueV2Options(useRecentContext = true)
+        assertTrue(onceMore.submit("继续聊吧。", tryToShare, endpoint))
+        assertTrue(onceMore.regenerateLatest(tryToShare, endpoint))
+        assertEquals(6, calls)
+        prompts.takeLast(2).forEach { prompt ->
+            assertTrue(prompt.contains("继续聊吧"))
+            assertFalse(prompt.contains("沿河有什么好看的"))
+            assertFalse(prompt.contains("我先去走一会儿"))
+            assertFalse(prompt.contains("合成回复"))
+            assertFalse(prompt.contains(selected))
+            assertFalse(prompt.contains(passphrase))
         }
-        assertTrue(onceMore.submit("继续聊吧。", defaults, next))
-        assertFalse(prompts.single().contains("沿河有什么好看的"))
-        assertFalse(prompts.single().contains("合成回复"))
-        assertTrue(onceMore.submit("那后来呢？", DialogueV2Options(useRecentContext = true), next))
-        assertTrue(prompts.last().contains("我先去走一会儿"))
-        assertFalse(prompts.last().contains("合成回复 1"))
+        assertEquals(0, onceMore.state.value.diagnostics?.recentTurns)
+        onceMore.close()
     }
 
     @Test
-    fun modelScopesCannotShareHistoryAndClearingOneKeepsOtherLocalData() = runBlocking {
+    fun profileChoiceSeparatesArchivesEvenWhenThePassphrasesMatch() = runBlocking {
         val root = folder.newFolder()
-        val v1 = File(root, "v1-sentinel").apply { writeText("synthetic unrelated data") }
-        val first = DialogueV2Session(historyStore = history(root, "model/A"))
-        val second = DialogueV2Session(historyStore = history(root, "model-B"))
-        val marker = "PRIVATE_MODEL_A_SYNTHETIC"
-        assertTrue(first.submit("今天散步看见云。", defaults, DialogueTextEndpoint { marker }))
-        assertTrue(second.submit(
-            "换个话题聊热茶。", DialogueV2Options(useRecentContext = true), DialogueTextEndpoint { prompt ->
-                assertFalse(prompt.contains(marker))
-                assertFalse(prompt.contains("今天散步看见云"))
-                "一杯茶挺暖和。"
-            },
-        ))
-        assertNull(DialogueV2History.forAccount(root, "grok", "model/A", "synthetic-account-a"))
-        assertNull(DialogueV2History.forAccount(root, "gemini", "model/A", "synthetic-account-a"))
-        assertTrue(first.clearHistory())
-        assertTrue(history(root, "model/A").load().turns.isEmpty())
-        assertEquals("一杯茶挺暖和。", history(root, "model-B").load().turns.single().reply)
-        assertEquals("synthetic unrelated data", v1.readText())
-        assertFalse(root.listFiles().orEmpty().any { it.readText().contains(marker) })
-    }
-
-    @Test
-    fun differentSyntheticAccountsOnTheSameModelNeverOpenOrSendEachOthersTurns() = runBlocking {
-        val root = folder.newFolder()
-        val model = "same-model"
-        val first = DialogueV2Session(historyStore = history(root, model, "synthetic-account-a"))
-        val second = DialogueV2Session(historyStore = history(root, model, "synthetic-account-b"))
-        assertTrue(first.submit("今天散步看见云。", defaults, DialogueTextEndpoint { "PRIVATE_ACCOUNT_A" }))
-        second.loadHistory()
-        assertEquals(emptyList<DialogueV2Turn>(), second.state.value.turns)
-        var calls = 0
-        val share = DialogueV2Options(useRecentContext = true)
-        assertTrue(second.submit("换个话题喝茶。", share, DialogueTextEndpoint { prompt ->
-            calls++
-            assertFalse(prompt.contains("PRIVATE_ACCOUNT_A"))
-            assertFalse(prompt.contains("今天散步看见云"))
-            "PRIVATE_ACCOUNT_B"
+        val nameA = "合成甲"
+        val nameB = "合成乙"
+        val first = DialogueV2Session(historyStore = create(root, nameA))
+        val fileA = root.listFiles()!!.single()
+        val second = DialogueV2Session(historyStore = create(root, nameB))
+        val fileB = root.listFiles()!!.single { it != fileA }
+        assertTrue(first.submit("今天天气好。", defaults, DialogueTextEndpoint { "SYNTHETIC_ACCOUNT_A" }))
+        assertTrue(second.submit("聊热茶吧。", defaults, DialogueTextEndpoint {
+            assertFalse(it.contains("SYNTHETIC_ACCOUNT_A"))
+            "SYNTHETIC_ACCOUNT_B"
         }))
-        assertEquals(1, calls)
-        assertEquals("PRIVATE_ACCOUNT_A", history(root, model, "synthetic-account-a").load().turns.single().reply)
-        assertEquals("PRIVATE_ACCOUNT_B", history(root, model, "synthetic-account-b").load().turns.single().reply)
-        assertFalse(root.listFiles().orEmpty().any { file ->
-            file.name.contains("synthetic-account") || file.readText().contains("synthetic-account")
-        })
+        first.close()
+        second.close()
+        unlock(root, nameA).use { assertEquals("SYNTHETIC_ACCOUNT_A", it.load().turns.single().reply) }
+        unlock(root, nameB).use { assertEquals("SYNTHETIC_ACCOUNT_B", it.load().turns.single().reply) }
+        assertThrows(Exception::class.java) { unlock(root, "其他档案") }
+
+        // Copying an authenticated envelope to another chosen profile also fails with the correct passphrase.
+        fileB.writeBytes(fileA.readBytes())
+        assertThrows(Exception::class.java) { unlock(root, nameB) }
+        unlock(root, nameA).use { assertEquals("SYNTHETIC_ACCOUNT_A", it.load().turns.single().reply) }
     }
 
     @Test
-    fun unverifiedAccountDoesNotReadLegacyArchiveOrRestoreAnEarlierPage() = runBlocking {
+    fun wrongPassphraseAndCorruptionNeverExposeOrOverwriteTheArchive() = runBlocking {
         val root = folder.newFolder()
-        val model = "legacy-model"
-        val first = DialogueV2Session(historyStore = history(root, model))
-        assertTrue(first.submit("昨晚看了电影。", defaults, DialogueTextEndpoint { "PRIVATE_LEGACY" }))
-        val legacy = File(root, dialogueFingerprint("chatgpt\u0000$model") + ".json")
-        assertTrue(root.listFiles()!!.single().renameTo(legacy))
-        val snapshot = legacy.readText()
-        assertTrue(history(root, model).load().turns.isEmpty())
+        val seeded = DialogueV2Session(historyStore = create(root))
+        assertTrue(seeded.submit("早上好", defaults, DialogueTextEndpoint { "SYNTHETIC_EARLY" }))
+        seeded.close()
+        val file = root.listFiles()!!.single()
+        val original = file.readBytes()
+        val storedText = original.toString(Charsets.UTF_8)
+        assertFalse(storedText.contains("早上好"))
+        assertFalse(storedText.contains("SYNTHETIC_EARLY"))
+        assertFalse(storedText.contains(passphrase))
+        assertFalse(file.name.contains(selected))
 
-        fun openPage(): DialogueV2Session {
-            val store = DialogueV2History.forAccount(root, "chatgpt", model, trustedAccountId = null)
-            assertNull(store)
-            return DialogueV2Session(historyStore = store)
-        }
-        val page = openPage()
-        assertTrue(page.submit("聊聊下雨吧。", DialogueV2Options(useRecentContext = true), DialogueTextEndpoint {
-            assertFalse(it.contains("PRIVATE_LEGACY"))
-            "PAGE_ONLY"
-        }))
-        val reopened = openPage()
-        reopened.loadHistory()
-        assertTrue(reopened.state.value.turns.isEmpty())
-        assertTrue(page.clearHistory())
-        assertTrue(page.state.value.turns.isEmpty())
-        assertEquals(snapshot, legacy.readText())
-        assertEquals(listOf(legacy), root.listFiles()!!.toList())
+        assertThrows(Exception::class.java) { unlock(root, password = "incorrect-passphrase") }
+        assertThrows(Exception::class.java) { create(root) }
+        assertArrayEquals(original, file.readBytes())
+        val corrupted = original.copyOf().apply { this[lastIndex] = (this[lastIndex].toInt() xor 1).toByte() }
+        file.writeBytes(corrupted)
+        assertThrows(Exception::class.java) { unlock(root) }
+        assertArrayEquals(corrupted, file.readBytes())
     }
 
     @Test
     fun clearingPreventsAnInFlightRequestFromPuttingOldTextBack() = runBlocking {
         val root = folder.newFolder()
-        val session = DialogueV2Session(historyStore = history(root, "one"))
+        val session = DialogueV2Session(historyStore = create(root))
         val entered = CompletableDeferred<Unit>()
         val reply = CompletableDeferred<String>()
         var calls = 0
@@ -154,48 +138,111 @@ class DialogueV2HistoryTest {
             })
         }
         entered.await()
-        val other = DialogueV2Session(historyStore = history(root, "one"))
+        val other = DialogueV2Session(historyStore = unlock(root))
         assertTrue(other.clearHistory())
         reply.complete("这条回复在清理前已开始。")
         assertFalse(sending.await())
         assertEquals(1, calls)
-        assertTrue(history(root, "one").load().turns.isEmpty())
+        unlock(root).use { assertTrue(it.load().turns.isEmpty()) }
         assertTrue(session.state.value.turns.isEmpty())
+        session.close()
+        other.close()
     }
 
     @Test
-    fun unreadableHistoryNeedsAnExplicitClearBeforeGeneration() = runBlocking {
+    fun closingErasesVisibleStateAndDiscardsAnUnfinishedReply() = runBlocking {
         val root = folder.newFolder()
-        val store = history(root, "retry")
-        val seeded = DialogueV2Session(historyStore = store)
-        assertTrue(seeded.submit("早上好", defaults, DialogueTextEndpoint { "一切都好。" }))
+        val archive = create(root)
+        val session = DialogueV2Session(historyStore = archive)
+        assertTrue(session.submit("这只是合成聊天。", defaults, DialogueTextEndpoint { "已经保存。" }))
+        val entered = CompletableDeferred<Unit>()
+        val reply = CompletableDeferred<String>()
+        val sending = async {
+            session.submit("尚未完成。", defaults, DialogueTextEndpoint {
+                entered.complete(Unit)
+                reply.await()
+            })
+        }
+        entered.await()
+        session.close()
+        assertEquals(DialogueV2State(), session.state.value)
+        reply.complete("这句不能保存。")
+        assertFalse(sending.await())
+        assertThrows(IllegalStateException::class.java) { archive.load() }
+        assertFalse(session.submit("再次发送", defaults, DialogueTextEndpoint { error("must not call") }))
+        unlock(root).use { assertEquals("已经保存。", it.load().turns.single().reply) }
+    }
+
+    @Test
+    fun deletionCannotBeReversedByAReplyOrAnotherArchiveHandle() = runBlocking {
+        val root = folder.newFolder()
+        val old = create(root)
+        val oldSession = DialogueV2Session(historyStore = old)
+        val entered = CompletableDeferred<Unit>()
+        val reply = CompletableDeferred<String>()
+        val sending = async {
+            oldSession.submit("合成记录", defaults, DialogueTextEndpoint {
+                entered.complete(Unit)
+                reply.await()
+            })
+        }
+        entered.await()
+        val deleting = DialogueV2Session(historyStore = unlock(root))
+        assertTrue(deleting.deleteArchive())
+        assertThrows(Exception::class.java) { unlock(root) }
+        create(root).use { assertTrue(it.load().turns.isEmpty()) }
+        reply.complete("已经撤销的旧回复。")
+        assertFalse(sending.await())
+        unlock(root).use { assertTrue(it.load().turns.isEmpty()) }
+        oldSession.close()
+    }
+
+    @Test
+    fun legacyFilesAndUnknownFormatsAreNeverOpenedOrMigrated() = runBlocking {
+        val parent = folder.newFolder()
+        val oldRoot = File(parent, "dialogue-v2-history").apply { mkdir() }
+        val root = File(parent, "dialogue-v2-archives")
+        val legacy = File(oldRoot, dialogueFingerprint("chatgpt\u0000synthetic-model") + ".json")
+        val legacyText = """{"format":1,"turns":[{"user":"PRIVATE_LEGACY"}]}"""
+        legacy.writeText(legacyText)
+        val v1 = File(parent, "v1-sentinel").apply { writeText("synthetic unrelated data") }
+        assertThrows(Exception::class.java) { unlock(root) }
+        create(root).use { assertTrue(it.load().turns.isEmpty()) }
+        assertEquals(legacyText, legacy.readText())
+        assertEquals("synthetic unrelated data", v1.readText())
         val file = root.listFiles()!!.single()
-        file.writeText("synthetic bad file")
-        val reopened = DialogueV2Session(historyStore = store)
-        var calls = 0
-        val endpoint = DialogueTextEndpoint { calls++; "下次慢慢聊。" }
-        reopened.loadHistory()
-        assertFalse(reopened.state.value.historyReady)
-        assertFalse(reopened.submit("继续聊", defaults, endpoint))
-        assertEquals(0, calls)
-        assertEquals("synthetic bad file", file.readText())
-        assertTrue(reopened.clearHistory())
-        assertTrue(reopened.submit("继续聊", defaults, endpoint))
-        assertEquals(1, calls)
+        val unknown = file.readBytes().apply { this[7] = '2'.code.toByte() }
+        file.writeBytes(unknown)
+        assertThrows(Exception::class.java) { unlock(root) }
+        assertArrayEquals(unknown, file.readBytes())
     }
 
     @Test
     fun onlyLatestThirtyRoundsAreSaved() = runBlocking {
         val root = folder.newFolder()
-        val session = DialogueV2Session(historyStore = history(root, "bounded"))
+        val store = create(root)
+        val session = DialogueV2Session(historyStore = store)
         repeat(DialogueV2HistoryLimit + 2) { index ->
-            assertTrue(session.submit("天气闲聊 $index", defaults, DialogueTextEndpoint { "第 $index 轮。"}))
+            assertTrue(session.submit("天气闲聊 $index", defaults, DialogueTextEndpoint { "第 $index 轮。" }))
         }
-        val stored = history(root, "bounded").load().turns
+        val stored = store.load().turns
         assertEquals(DialogueV2HistoryLimit, stored.size)
         assertEquals("天气闲聊 2", stored.first().user)
+        session.close()
     }
 
-    private fun history(root: File, model: String, account: String = "synthetic-account-a"): DialogueV2History =
-        checkNotNull(DialogueV2History.forAccount(root, "chatgpt", model, account))
+    private fun create(root: File, name: String = selected): DialogueV2History =
+        withPassword(passphrase) { DialogueV2History.create(root, name, it) }
+
+    private fun unlock(root: File, name: String = selected, password: String = passphrase): DialogueV2History =
+        withPassword(password) { DialogueV2History.unlock(root, name, it) }
+
+    private fun withPassword(password: String, action: (CharArray) -> DialogueV2History): DialogueV2History {
+        val chars = password.toCharArray()
+        try {
+            return action(chars)
+        } finally {
+            chars.fill('\u0000')
+        }
+    }
 }

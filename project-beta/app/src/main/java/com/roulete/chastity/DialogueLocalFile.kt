@@ -7,8 +7,10 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import org.json.JSONObject
 
-internal fun writeDialogueLocalFile(file: File, json: JSONObject, maxBytes: Long) {
-    val payload = json.toString().toByteArray(Charsets.UTF_8)
+internal fun writeDialogueLocalFile(file: File, json: JSONObject, maxBytes: Long) =
+    writeDialogueLocalFile(file, json.toString().toByteArray(Charsets.UTF_8), maxBytes)
+
+internal fun writeDialogueLocalFile(file: File, payload: ByteArray, maxBytes: Long) {
     check(payload.size <= maxBytes)
     val directory = checkNotNull(file.parentFile)
     check(directory.isDirectory || directory.mkdirs())

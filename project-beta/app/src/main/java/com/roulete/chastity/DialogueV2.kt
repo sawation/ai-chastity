@@ -1,5 +1,6 @@
 package com.roulete.chastity
 
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -257,11 +258,27 @@ internal class DialogueV2Session(
     private val localRole: DialogueRoleSession? = null,
     private val historyStore: DialogueV2History? = null,
     private val loadReference: suspend (String) -> DialogueReference = { DialogueReference() },
-) {
+) : AutoCloseable {
     private val lock = Mutex()
+    private val stateLock = Any()
     private val data = MutableStateFlow(DialogueV2State(historyReady = historyStore == null))
-    private var savedHistory: DialogueHistorySnapshot? = null
+    private var savedRevision: UUID? = null
+    @Volatile private var closed = false
     val state = data.asStateFlow()
+
+    private fun publish(change: (DialogueV2State) -> DialogueV2State): Boolean = synchronized(stateLock) {
+        if (closed) return@synchronized false
+        data.value = change(data.value)
+        true
+    }
+
+    override fun close() {
+        synchronized(stateLock) {
+            closed = true
+            data.value = DialogueV2State()
+        }
+        historyStore?.close()
+    }
 
     suspend fun loadHistory() {
         if (!lock.tryLock()) return
@@ -273,16 +290,32 @@ internal class DialogueV2Session(
     }
 
     suspend fun clearHistory(): Boolean {
-        if (!lock.tryLock()) return false
+        if (closed || !lock.tryLock()) return false
         try {
             localRole?.noteActivity()
-            savedHistory = historyStore?.let { store -> withContext(Dispatchers.IO) { store.clear() } }
-            data.value = DialogueV2State()
+            savedRevision = historyStore?.let { store -> withContext(Dispatchers.IO) { store.clear() }.revision }
+            return publish { DialogueV2State() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            publish { it.copy(historyError = "未能清理本机对话。请重试。") }
+            return false
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    suspend fun deleteArchive(): Boolean {
+        val store = historyStore ?: return false
+        if (closed || !lock.tryLock()) return false
+        try {
+            withContext(Dispatchers.IO) { store.delete() }
+            close()
             return true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            data.value = data.value.copy(historyError = "未能清理本机对话。请重试。")
+            publish { it.copy(historyError = "未能删除档案。请重试。") }
             return false
         } finally {
             lock.unlock()
@@ -309,12 +342,7 @@ internal class DialogueV2Session(
             val flags = if (turnIndex == turns.lastIndex) {
                 styleFlags(chosen.reply, DialoguePolicy.choose(chosen.user), turns.dropLast(1))
             } else current.styleFlags
-            data.value = data.value.copy(
-                turns = turns,
-                styleFlags = flags,
-                status = null,
-            )
-            return true
+            return publish { it.copy(turns = turns, styleFlags = flags, status = null) }
         } finally {
             lock.unlock()
         }
@@ -339,12 +367,12 @@ internal class DialogueV2Session(
                 else -> null
             }
             if (unavailable != null) {
-                data.value = current.copy(status = unavailable)
+                publish { it.copy(status = unavailable) }
                 return false
             }
-            data.value = current.copy(
-                busy = true, status = null, diagnostics = null, styleFlags = emptySet(), referenceUnavailable = false,
-            )
+            if (!publish {
+                it.copy(busy = true, status = null, diagnostics = null, styleFlags = emptySet(), referenceUnavailable = false)
+            }) return false
             started = true
             localRole?.noteActivity()
             val scene = DialoguePolicy.choose(input)
@@ -354,24 +382,27 @@ internal class DialogueV2Session(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    data.value = data.value.copy(referenceUnavailable = true)
+                    publish { it.copy(referenceUnavailable = true) }
                     null
                 }
             } else null
             val history = if (candidate) current.turns.dropLast(1) else current.turns
+            val shareRecent = historyStore == null && options.useRecentContext
             val role = localRole?.guidance(scene) ?: DialogueRoleGuidance()
             val request = DialoguePromptBuilder.build(
-                input, history, options.useRecentContext, reference, candidate = candidate, role = role,
+                input, if (shareRecent) history else emptyList(), shareRecent, reference,
+                candidate = candidate, role = role,
             )
-            data.value = data.value.copy(diagnostics = request.diagnostics)
+            if (!publish { it.copy(diagnostics = request.diagnostics) }) return false
             val reply = checkNotNull(endpoint).completeText(request.text).trim()
+            if (closed) return false
             if (reply.length > DialogueV2ReplyLimit || !DialogueTextBoundary.acceptsReply(reply)) {
-                data.value = data.value.copy(status = "本次未收到可显示的普通文字。")
+                publish { it.copy(status = "本次未收到可显示的普通文字。") }
                 return false
             }
             val completedTurn = if (candidate && latest != null) {
                 if (latest.versions.any { DialogueAntiSlop.fingerprint(it) == DialogueAntiSlop.fingerprint(reply) }) {
-                    data.value = data.value.copy(status = "这一版与已有回复相同，已保留已有版本。")
+                    publish { it.copy(status = "这一版与已有回复相同，已保留已有版本。") }
                     return false
                 }
                 latest.copy(versions = latest.versions + reply)
@@ -381,55 +412,54 @@ internal class DialogueV2Session(
             val turns = (history + completedTurn).takeLast(DialogueV2HistoryLimit)
             if (!persistTurns(turns)) return false
             if (!candidate) localRole?.recordCompletedTurn(scene)
-            data.value = data.value.copy(turns = turns, styleFlags = styleFlags(completedTurn.reply, scene, history))
-            return true
+            return publish { it.copy(turns = turns, styleFlags = styleFlags(completedTurn.reply, scene, history)) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            data.value = data.value.copy(status = "V2 本次未完成，请检查模型设置后手动重试。")
+            publish { it.copy(status = "V2 本次未完成，请检查模型设置后手动重试。") }
             return false
         } finally {
             if (started) localRole?.noteActivity()
-            data.value = data.value.copy(busy = false)
+            publish { it.copy(busy = false) }
             lock.unlock()
         }
     }
 
     private suspend fun restoreHistory(): Boolean {
+        if (closed) return false
         val store = historyStore ?: return true
-        if (savedHistory != null) return true
+        if (savedRevision != null) return true
         return try {
             val loaded = withContext(Dispatchers.IO) { store.load() }
-            savedHistory = loaded
-            data.value = data.value.copy(turns = loaded.turns, historyReady = true, historyError = null)
-            true
+            savedRevision = loaded.revision
+            publish { it.copy(turns = loaded.turns, historyReady = true, historyError = null) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            data.value = data.value.copy(turns = emptyList(), historyReady = false, historyError = "无法读取本机对话。")
+            publish { it.copy(turns = emptyList(), historyReady = false, historyError = "无法读取本机对话。") }
             false
         }
     }
 
     private suspend fun persistTurns(turns: List<DialogueV2Turn>): Boolean {
+        if (closed) return false
         val store = historyStore ?: return true
         return try {
-            val expected = checkNotNull(savedHistory).revision
+            val expected = checkNotNull(savedRevision)
             val updated = withContext(Dispatchers.IO) { store.save(expected, turns) }
             if (updated == null) {
-                savedHistory = null
+                savedRevision = null
                 restoreHistory()
-                data.value = data.value.copy(historyError = "本机对话已更新，本次改动未覆盖已保存的内容。")
+                publish { it.copy(historyError = "本机对话已更新，本次改动未覆盖已保存的内容。") }
                 false
             } else {
-                savedHistory = updated
-                data.value = data.value.copy(historyError = null)
-                true
+                savedRevision = updated.revision
+                publish { it.copy(historyError = null) }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            data.value = data.value.copy(historyError = "本次未能保存到本机，已有对话已保留。")
+            publish { it.copy(historyError = "本次未能保存到本机，已有对话已保留。") }
             false
         }
     }

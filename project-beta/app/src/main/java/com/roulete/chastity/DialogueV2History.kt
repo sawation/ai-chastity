@@ -1,7 +1,14 @@
 package com.roulete.chastity
 
 import java.io.File
+import java.nio.file.Files
+import java.security.SecureRandom
 import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -9,7 +16,14 @@ internal const val DialogueV2HistoryLimit = 30
 
 internal data class DialogueHistorySnapshot(val revision: UUID? = null, val turns: List<DialogueV2Turn> = emptyList())
 
-internal class DialogueV2History private constructor(private val file: File) {
+internal class DialogueV2History private constructor(
+    private val file: File,
+    private val salt: ByteArray,
+    private val key: ByteArray,
+) : AutoCloseable {
+    private val keyLock = Any()
+    private var closed = false
+
     fun load(): DialogueHistorySnapshot = synchronized(lock) { read() }
 
     fun save(expectedRevision: UUID?, turns: List<DialogueV2Turn>): DialogueHistorySnapshot? = synchronized(lock) {
@@ -18,12 +32,36 @@ internal class DialogueV2History private constructor(private val file: File) {
     }
 
     // An empty snapshot retains a new revision, so a request opened before clearing cannot restore old text.
-    fun clear(): DialogueHistorySnapshot = synchronized(lock) { write(emptyList()) }
+    fun clear(): DialogueHistorySnapshot = synchronized(lock) {
+        read()
+        write(emptyList())
+    }
+
+    fun delete() = synchronized(lock) {
+        read()
+        Files.delete(file.toPath())
+        close()
+    }
+
+    override fun close() {
+        synchronized(keyLock) {
+            closed = true
+            key.fill(0)
+        }
+    }
 
     private fun read(): DialogueHistorySnapshot {
-        if (!file.exists()) return DialogueHistorySnapshot()
-        check(file.length() in 1..MaxBytes)
-        val root = JSONObject(file.readText(Charsets.UTF_8))
+        val envelope = readEnvelope(file)
+        check(envelope.copyOfRange(Magic.size, HeaderSize).contentEquals(salt))
+        val nonce = envelope.copyOfRange(HeaderSize, HeaderSize + NonceSize)
+        val plaintext = cipher(Cipher.DECRYPT_MODE, nonce).doFinal(
+            envelope, HeaderSize + NonceSize, envelope.size - HeaderSize - NonceSize,
+        )
+        val root = try {
+            JSONObject(plaintext.toString(Charsets.UTF_8))
+        } finally {
+            plaintext.fill(0)
+        }
         check(root.getInt("format") == 1)
         val rows = root.getJSONArray("turns")
         check(rows.length() <= DialogueV2HistoryLimit)
@@ -50,8 +88,28 @@ internal class DialogueV2History private constructor(private val file: File) {
                 .put("selectedVersion", turn.selectedVersion)
         }
         val json = JSONObject().put("format", 1).put("revision", snapshot.revision.toString()).put("turns", JSONArray(rows))
-        writeDialogueLocalFile(file, json, MaxBytes)
+        val plaintext = json.toString().toByteArray(Charsets.UTF_8)
+        val nonce = randomBytes(NonceSize)
+        val encrypted = try {
+            cipher(Cipher.ENCRYPT_MODE, nonce).doFinal(plaintext)
+        } finally {
+            plaintext.fill(0)
+        }
+        writeDialogueLocalFile(file, Magic + salt + nonce + encrypted, MaxBytes)
         return snapshot
+    }
+
+    private fun cipher(mode: Int, nonce: ByteArray): Cipher {
+        val secret = synchronized(keyLock) {
+            check(!closed)
+            SecretKeySpec(key, "AES")
+        }
+        return Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(mode, secret, GCMParameterSpec(TagBits, nonce))
+            updateAAD(Magic)
+            updateAAD(salt)
+            updateAAD(file.name.toByteArray(Charsets.US_ASCII))
+        }
     }
 
     private fun validateTurn(turn: DialogueV2Turn) {
@@ -62,20 +120,72 @@ internal class DialogueV2History private constructor(private val file: File) {
     }
 
     companion object {
+        // V1 fixes the KDF, salt, nonce and tag sizes. A future scheme gets its own format version.
+        private val Magic = "PRBVLT01".toByteArray(Charsets.US_ASCII)
+        private const val SaltSize = 16
+        private const val NonceSize = 12
+        private const val TagBits = 128
+        private const val Iterations = 600_000
         private const val MaxBytes = 3 * 1024 * 1024L
+        private val HeaderSize = Magic.size + SaltSize
         private val lock = Any()
+        private val random = SecureRandom()
 
-        fun forAccount(
-            directory: File,
-            provider: String,
-            model: String,
-            trustedAccountId: String?,
-        ): DialogueV2History? {
-            if (provider != "chatgpt" || model.isBlank() || trustedAccountId.isNullOrBlank()) return null
-            if (trustedAccountId.length > 256 || trustedAccountId.any(Char::isISOControl)) return null
-            val scope = dialogueFingerprint("$provider\u0000$trustedAccountId\u0000$model")
-            // Model-only archives have no verifiable owner. Never open or migrate them into this scope.
-            return DialogueV2History(File(directory, "account-$scope.json"))
+        fun create(directory: File, name: String, passphrase: CharArray): DialogueV2History {
+            val file = archiveFile(directory, name)
+            val salt = randomBytes(SaltSize)
+            val archive = DialogueV2History(file, salt, deriveKey(passphrase, salt))
+            return archive.initialize {
+                check(!file.exists())
+                archive.write(emptyList())
+            }
+        }
+
+        fun unlock(directory: File, name: String, passphrase: CharArray): DialogueV2History {
+            val file = archiveFile(directory, name)
+            val salt = synchronized(lock) { readEnvelope(file).copyOfRange(Magic.size, HeaderSize) }
+            val archive = DialogueV2History(file, salt, deriveKey(passphrase, salt))
+            return archive.initialize { archive.read() }
+        }
+
+        fun validName(name: String): Boolean = name.trim().let { trimmed ->
+            trimmed.length in 1..32 && trimmed.none { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() }
+        }
+
+        private fun archiveFile(directory: File, name: String): File {
+            require(validName(name))
+            val id = dialogueFingerprint("local-dialogue-archive:${name.trim()}")
+            return File(directory, "$id.vault")
+        }
+
+        private fun deriveKey(passphrase: CharArray, salt: ByteArray): ByteArray {
+            require(passphrase.size in 12..128 && passphrase.all { it in ' '..'~' })
+            val spec = PBEKeySpec(passphrase, salt, Iterations, 256)
+            return try {
+                SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+            } finally {
+                spec.clearPassword()
+            }
+        }
+
+        private fun randomBytes(size: Int): ByteArray = ByteArray(size).also(random::nextBytes)
+
+        private fun readEnvelope(file: File): ByteArray {
+            check(file.length() in (HeaderSize + NonceSize + TagBits / 8).toLong()..MaxBytes)
+            return file.readBytes().also {
+                check(it.copyOfRange(0, Magic.size).contentEquals(Magic))
+            }
+        }
+
+        private fun DialogueV2History.initialize(action: () -> Unit): DialogueV2History {
+            var ready = false
+            try {
+                synchronized(lock, action)
+                ready = true
+                return this
+            } finally {
+                if (!ready) close()
+            }
         }
     }
 }
