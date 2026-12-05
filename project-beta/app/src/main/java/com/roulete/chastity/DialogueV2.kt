@@ -1,9 +1,11 @@
 package com.roulete.chastity
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 internal const val DialogueV2InputLimit = 800
@@ -12,7 +14,6 @@ internal const val DialogueV2ReplyLimit = 4000
 internal const val DialogueV2VersionLimit = 3
 private const val RecentDialogueTurns = 2
 private const val HistoryLineLimit = 140
-private const val MaxLocalTurns = 30
 private const val PromptHintLimit = 3
 
 internal data class DialogueV2Options(
@@ -37,8 +38,7 @@ internal val DialogueScene.supportsExpressionReference: Boolean
         else -> false
     }
 
-internal data class DialogueReference(
-    val hints: List<DialogueStyleHint> = emptyList(),
+internal data class DialogueReferenceCounts(
     val eligibleRecords: Int = 0,
     val relatedRecords: Int = 0,
     val positiveMatches: Int = 0,
@@ -47,13 +47,30 @@ internal data class DialogueReference(
     val approvedRules: Int = 0,
 )
 
-private val approvedHintById = mapOf(
-    "colloquial" to DialogueStyleHint.Colloquial,
-    "shorter" to DialogueStyleHint.Shorter,
-    "fewer-questions" to DialogueStyleHint.FewerQuestions,
-    "less-explanation" to DialogueStyleHint.LessExplanation,
-    "continuity" to DialogueStyleHint.Continuity,
+internal enum class DialogueApprovedRule(val key: String, val hint: DialogueStyleHint) {
+    Colloquial("colloquial", DialogueStyleHint.Colloquial),
+    Shorter("shorter", DialogueStyleHint.Shorter),
+    FewerQuestions("fewer-questions", DialogueStyleHint.FewerQuestions),
+    LessExplanation("less-explanation", DialogueStyleHint.LessExplanation),
+    Continuity("continuity", DialogueStyleHint.Continuity),
+}
+
+internal sealed interface DialogueReferenceSource {
+    data class Rule(val rule: DialogueApprovedRule, val revision: Int) : DialogueReferenceSource
+    data class Sample(val kind: ExpressionSampleKind, val localCode: String) : DialogueReferenceSource {
+        init {
+            require(localCode.length == 12 && localCode.all { it in "0123456789abcdef" })
+        }
+    }
+}
+
+internal data class DialogueReference(
+    val hints: List<DialogueStyleHint> = emptyList(),
+    val counts: DialogueReferenceCounts = DialogueReferenceCounts(),
+    val sources: Map<DialogueStyleHint, DialogueReferenceSource> = emptyMap(),
 )
+
+internal data class DialogueReferenceUse(val hint: DialogueStyleHint, val source: DialogueReferenceSource)
 
 internal fun deriveDialogueReference(
     query: String,
@@ -62,16 +79,19 @@ internal fun deriveDialogueReference(
     now: Long,
 ): DialogueReference {
     val approved = decisions.filter { it.status == ExpressionPreferenceStatus.Approved.name }.associateBy { it.id }
-    val approvedHints = expressionPreferenceProposals(records).mapNotNull { proposal ->
-        val decision = approved[proposal.spec.id] ?: return@mapNotNull null
+    val sources = linkedMapOf<DialogueStyleHint, DialogueReferenceSource>()
+    expressionPreferenceProposals(records).forEach { proposal ->
+        val decision = approved[proposal.spec.id] ?: return@forEach
         val reviewed = decision.reviewedSourceIds()
-        if (proposal.sourceIds.count { it in reviewed } < 3) return@mapNotNull null
-        approvedHintById[proposal.spec.id]
+        if (decision.revision <= 0 || proposal.sourceIds.count { it in reviewed } < 3) return@forEach
+        val rule = DialogueApprovedRule.entries.firstOrNull { it.key == proposal.spec.id } ?: return@forEach
+        sources[rule.hint] = DialogueReferenceSource.Rule(rule, decision.revision)
     }
+    val approvedCount = sources.size
     val result = retrieveExpressions(records.map { ExpressionLibraryRecord(it) }, query, now)
     val scene = DialoguePolicy.choose(query)
-    val localHints = buildSet {
-        result.results.forEach { sample ->
+    result.results.forEach { sample ->
+        val hints = buildList {
             if (sample.kind == ExpressionSampleKind.Negative) {
                 if (DialogueAntiSlop.hasTemplate(sample.text)) add(DialogueStyleHint.LessExplanation)
                 if (DialogueAntiSlop.hasList(sample.text)) add(DialogueStyleHint.FewerLists)
@@ -80,15 +100,24 @@ internal fun deriveDialogueReference(
                 add(DialogueStyleHint.Shorter)
             }
         }
+        if (hints.isNotEmpty()) {
+            // Imported message IDs may contain arbitrary text. Diagnostics only expose a bounded local code.
+            val code = dialogueFingerprint("expression:${sample.messageId}").take(12)
+            val source = DialogueReferenceSource.Sample(sample.kind, code)
+            hints.forEach { sources.putIfAbsent(it, source) }
+        }
     }
     return DialogueReference(
-        hints = (approvedHints + localHints).distinct(),
-        eligibleRecords = result.eligibleRecords,
-        relatedRecords = result.matchedRecords,
-        positiveMatches = result.results.count { it.kind == ExpressionSampleKind.Positive },
-        negativeMatches = result.results.count { it.kind == ExpressionSampleKind.Negative },
-        correctionMatches = result.results.count { it.kind == ExpressionSampleKind.Correction },
-        approvedRules = approvedHints.size,
+        hints = sources.keys.toList(),
+        counts = DialogueReferenceCounts(
+            eligibleRecords = result.eligibleRecords,
+            relatedRecords = result.matchedRecords,
+            positiveMatches = result.results.count { it.kind == ExpressionSampleKind.Positive },
+            negativeMatches = result.results.count { it.kind == ExpressionSampleKind.Negative },
+            correctionMatches = result.results.count { it.kind == ExpressionSampleKind.Correction },
+            approvedRules = approvedCount,
+        ),
+        sources = sources,
     )
 }
 
@@ -96,9 +125,11 @@ internal data class DialoguePromptDiagnostics(
     val scene: DialogueScene,
     val characters: Int,
     val characterLimit: Int,
+    val estimatedTokens: Int,
     val recentTurns: Int,
     val hints: List<DialogueStyleHint>,
-    val reference: DialogueReference?,
+    val reference: DialogueReferenceCounts?,
+    val referenceUses: List<DialogueReferenceUse>,
     val candidate: Boolean,
     val roleTone: DialogueRoleTone?,
     val growthHints: List<DialogueStyleHint>,
@@ -171,9 +202,15 @@ internal object DialoguePromptBuilder {
             recent.asReversed().forEach(::append)
             append(current)
         }
+        val uses = hints.filterNot { it in growth }.mapNotNull { hint ->
+            reference?.sources?.get(hint)?.let { DialogueReferenceUse(hint, it) }
+        }
         return DialoguePrompt(
             text,
-            DialoguePromptDiagnostics(scene, text.length, budget, recent.size, hints, reference, candidate, tone, hints.filter { it in growth }),
+            DialoguePromptDiagnostics(
+                scene, text.length, budget, estimateDialogueTokens(text), recent.size, hints,
+                reference?.counts, uses, candidate, tone, hints.filter { it in growth },
+            ),
         )
     }
 
@@ -184,6 +221,12 @@ internal object DialoguePromptBuilder {
         val end = if (getOrNull(HistoryLineLimit)?.isLowSurrogate() == true) HistoryLineLimit - 1 else HistoryLineLimit
         return take(end)
     }
+}
+
+internal fun estimateDialogueTokens(text: String): Int {
+    val ascii = text.count { it.code < 128 }
+    val other = text.codePointCount(0, text.length) - ascii
+    return (ascii + 3) / 4 + other
 }
 
 internal fun interface DialogueTextEndpoint {
@@ -204,15 +247,46 @@ internal data class DialogueV2State(
     val diagnostics: DialoguePromptDiagnostics? = null,
     val styleFlags: Set<DialogueStyleFlag> = emptySet(),
     val referenceUnavailable: Boolean = false,
+    val historyReady: Boolean = true,
+    val historyError: String? = null,
 )
 
 internal class DialogueV2Session(
     private val localRole: DialogueRoleSession? = null,
+    private val historyStore: DialogueV2History? = null,
     private val loadReference: suspend (String) -> DialogueReference = { DialogueReference() },
 ) {
     private val lock = Mutex()
-    private val data = MutableStateFlow(DialogueV2State())
+    private val data = MutableStateFlow(DialogueV2State(historyReady = historyStore == null))
+    private var savedHistory: DialogueHistorySnapshot? = null
     val state = data.asStateFlow()
+
+    suspend fun loadHistory() {
+        if (!lock.tryLock()) return
+        try {
+            restoreHistory()
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    suspend fun clearHistory(): Boolean {
+        if (!lock.tryLock()) return false
+        try {
+            val store = historyStore ?: return false
+            localRole?.noteActivity()
+            savedHistory = withContext(Dispatchers.IO) { store.clear() }
+            data.value = DialogueV2State(status = "已清理当前模型的本机对话。")
+            return true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            data.value = data.value.copy(historyError = "未能清理本机对话。请重试。")
+            return false
+        } finally {
+            lock.unlock()
+        }
+    }
 
     suspend fun submit(text: String, options: DialogueV2Options, endpoint: DialogueTextEndpoint?): Boolean =
         request(text, options, endpoint)
@@ -220,20 +294,26 @@ internal class DialogueV2Session(
     suspend fun regenerateLatest(options: DialogueV2Options, endpoint: DialogueTextEndpoint?): Boolean =
         request(null, options, endpoint)
 
-    fun chooseLatestVersion(index: Int) {
-        if (!lock.tryLock()) return
+    suspend fun chooseVersion(turnIndex: Int, version: Int): Boolean {
+        if (!lock.tryLock()) return false
         try {
+            if (!restoreHistory()) return false
             val current = data.value
-            val latest = current.turns.lastOrNull() ?: return
-            if (index !in latest.versions.indices || index == latest.selectedVersion) return
-            val earlier = current.turns.dropLast(1)
-            val chosen = latest.copy(selectedVersion = index)
+            val turn = current.turns.getOrNull(turnIndex) ?: return false
+            if (version !in turn.versions.indices || version == turn.selectedVersion) return false
+            val chosen = turn.copy(selectedVersion = version)
+            val turns = current.turns.toMutableList().apply { this[turnIndex] = chosen }
             localRole?.noteActivity()
-            data.value = current.copy(
-                turns = earlier + chosen,
-                styleFlags = styleFlags(chosen.reply, DialoguePolicy.choose(chosen.user), earlier),
+            if (!persistTurns(turns)) return false
+            val flags = if (turnIndex == turns.lastIndex) {
+                styleFlags(chosen.reply, DialoguePolicy.choose(chosen.user), turns.dropLast(1))
+            } else current.styleFlags
+            data.value = data.value.copy(
+                turns = turns,
+                styleFlags = flags,
                 status = null,
             )
+            return true
         } finally {
             lock.unlock()
         }
@@ -243,6 +323,7 @@ internal class DialogueV2Session(
         if (!lock.tryLock()) return false
         var started = false
         try {
+            if (!restoreHistory()) return false
             val current = data.value
             val candidate = text == null
             val latest = current.turns.lastOrNull()
@@ -287,22 +368,19 @@ internal class DialogueV2Session(
                 data.value = data.value.copy(status = "本次未收到可显示的普通文字。")
                 return false
             }
-            if (candidate && latest != null) {
+            val completedTurn = if (candidate && latest != null) {
                 if (latest.versions.any { DialogueAntiSlop.fingerprint(it) == DialogueAntiSlop.fingerprint(reply) }) {
                     data.value = data.value.copy(status = "这一版与已有回复相同，已保留已有版本。")
                     return false
                 }
-                data.value = data.value.copy(
-                    turns = history + latest.copy(versions = latest.versions + reply),
-                    styleFlags = styleFlags(latest.reply, scene, history),
-                )
+                latest.copy(versions = latest.versions + reply)
             } else {
-                localRole?.recordCompletedTurn(scene)
-                data.value = data.value.copy(
-                    turns = (current.turns + DialogueV2Turn(input, reply)).takeLast(MaxLocalTurns),
-                    styleFlags = styleFlags(reply, scene, history),
-                )
+                DialogueV2Turn(input, reply)
             }
+            val turns = (history + completedTurn).takeLast(DialogueV2HistoryLimit)
+            if (!persistTurns(turns)) return false
+            if (!candidate) localRole?.recordCompletedTurn(scene)
+            data.value = data.value.copy(turns = turns, styleFlags = styleFlags(completedTurn.reply, scene, history))
             return true
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -313,6 +391,45 @@ internal class DialogueV2Session(
             if (started) localRole?.noteActivity()
             data.value = data.value.copy(busy = false)
             lock.unlock()
+        }
+    }
+
+    private suspend fun restoreHistory(): Boolean {
+        val store = historyStore ?: return true
+        if (savedHistory != null) return true
+        return try {
+            val loaded = withContext(Dispatchers.IO) { store.load() }
+            savedHistory = loaded
+            data.value = data.value.copy(turns = loaded.turns, historyReady = true, historyError = null)
+            true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            data.value = data.value.copy(turns = emptyList(), historyReady = false, historyError = "无法读取本机对话。")
+            false
+        }
+    }
+
+    private suspend fun persistTurns(turns: List<DialogueV2Turn>): Boolean {
+        val store = historyStore ?: return true
+        return try {
+            val expected = checkNotNull(savedHistory).revision
+            val updated = withContext(Dispatchers.IO) { store.save(expected, turns) }
+            if (updated == null) {
+                savedHistory = null
+                restoreHistory()
+                data.value = data.value.copy(historyError = "本机对话已更新，本次改动未覆盖已保存的内容。")
+                false
+            } else {
+                savedHistory = updated
+                data.value = data.value.copy(historyError = null)
+                true
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            data.value = data.value.copy(historyError = "本次未能保存到本机，已有对话已保留。")
+            false
         }
     }
 

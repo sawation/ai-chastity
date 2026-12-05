@@ -79,7 +79,7 @@ internal object DialogueAntiSlop {
         if (scene.concise && hasList(reply)) add(DialogueStyleFlag.UnneededList)
         val normalized = fingerprint(reply)
         val closing = closingLine(reply)
-        if (normalized.length >= 8 && previousReplies.any { fingerprint(it) == normalized }) {
+        if (normalized.length >= 8 && previousReplies.any { isRepetition(normalized, fingerprint(it)) }) {
             add(DialogueStyleFlag.RepeatedReply)
         }
         if (closing.length >= 6 && previousReplies.any { closingLine(it) == closing }) {
@@ -94,6 +94,15 @@ internal object DialogueAntiSlop {
 
     private fun closingLine(text: String): String =
         fingerprint(text.split(sentences).lastOrNull { it.isNotBlank() }.orEmpty())
+
+    private fun isRepetition(current: String, previous: String): Boolean {
+        if (current == previous) return true
+        if (minOf(current.length, previous.length) < 14) return false
+        val a = current.windowed(2).toSet()
+        val b = previous.windowed(2).toSet()
+        val shared = a.count { it in b }
+        return shared * 100 >= 85 * (a.size + b.size - shared)
+    }
 
     fun fingerprint(text: String): String = text.lowercase(Locale.ROOT).replace(trailingWhitespace, "")
 }

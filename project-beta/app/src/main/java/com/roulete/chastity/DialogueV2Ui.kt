@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
@@ -61,24 +62,29 @@ internal fun DialogueV2Screen(
     val localRole = remember(context) {
         DialogueRoleSession(DialogueRoleRepository(File(context.noBackupFilesDir, "dialogue-v2-role.json")))
     }
-    val session = remember(context, localRole) {
+    val historyStore = remember(context, provider, chatGptModel) {
+        DialogueV2History.forModel(File(context.noBackupFilesDir, "dialogue-v2-history"), provider, chatGptModel)
+    }
+    val session = remember(context, localRole, historyStore) {
         val feedbackStore = ExpressionFeedbackStore(context)
-        DialogueV2Session(localRole, feedbackStore::dialogueReference)
+        DialogueV2Session(localRole, historyStore, feedbackStore::dialogueReference)
     }
     val state by session.state.collectAsState()
     val roleState by localRole.state.collectAsState()
     val scope = rememberCoroutineScope()
     val scrolling = rememberLazyListState()
-    var draft by remember { mutableStateOf("") }
-    var useRecentContext by remember { mutableStateOf(false) }
-    var useExpressionReference by remember { mutableStateOf(false) }
-    var contextOptionsOpen by remember { mutableStateOf(false) }
-    var diagnosticsOpen by remember { mutableStateOf(false) }
+    var draft by remember(session) { mutableStateOf("") }
+    var useRecentContext by remember(session, endpoint) { mutableStateOf(false) }
+    var useExpressionReference by remember(session, endpoint) { mutableStateOf(false) }
+    var contextOptionsOpen by remember(session) { mutableStateOf(false) }
+    var diagnosticsOpen by remember(session) { mutableStateOf(false) }
+    var confirmClear by remember(session) { mutableStateOf(false) }
     var roleSettingsOpen by remember { mutableStateOf(false) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val reminderEnabled = roleState.local?.reminder?.enabled == true
-    val conversationIdle by rememberUpdatedState(!state.busy && draft.isBlank())
+    val conversationIdle by rememberUpdatedState(!state.busy && !confirmClear && draft.isBlank())
 
+    LaunchedEffect(session) { session.loadHistory() }
     LaunchedEffect(localRole, roleSettingsOpen) { localRole.load() }
     LaunchedEffect(localRole, lifecycle, reminderEnabled, roleSettingsOpen) {
         if (reminderEnabled && !roleSettingsOpen) {
@@ -98,8 +104,28 @@ internal fun DialogueV2Screen(
     }
 
     BackHandler(onBack = onBack)
-    LaunchedEffect(state.turns) {
+    val latest = state.turns.lastOrNull()
+    LaunchedEffect(session, state.turns.size, latest?.user, latest?.versions?.size) {
         if (state.turns.isNotEmpty()) scrolling.scrollToItem(state.turns.lastIndex)
+    }
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text("清理当前模型的对话？") },
+            text = { Text("将删除当前模型在本机保存的 V2 对话、候选和选中版本。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClear = false
+                    scope.launch {
+                        if (session.clearHistory()) {
+                            useRecentContext = false
+                            diagnosticsOpen = false
+                        }
+                    }
+                }) { Text("清理对话") }
+            },
+            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } },
+        )
     }
     Column(
         Modifier.fillMaxSize().padding(16.dp),
@@ -113,7 +139,13 @@ internal fun DialogueV2Screen(
             }) { Text("角色设置") }
             TextButton(onClick = onBack) { Text("返回 V1") }
         }
-        Text("会话仅在此页面保留。离开后清空。", style = MaterialTheme.typography.bodySmall)
+        if (historyStore != null) {
+            Text("本机对话 · $chatGptModel", style = MaterialTheme.typography.bodySmall, maxLines = 1)
+            Text("前文默认不随请求发送。", style = MaterialTheme.typography.bodySmall)
+            if (!state.historyReady && state.historyError == null) {
+                Text("正在读取本机对话…", style = MaterialTheme.typography.bodySmall)
+            }
+        }
         unavailable?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         roleState.notice?.let { notice ->
             Card(Modifier.fillMaxWidth()) {
@@ -129,10 +161,12 @@ internal fun DialogueV2Screen(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             itemsIndexed(state.turns) { index, turn ->
+                val isLatest = index == state.turns.lastIndex
+                var showVersions by remember(session, turn.user, isLatest, turn.versions.size) { mutableStateOf(isLatest) }
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("我：${turn.user}")
-                        if (index == state.turns.lastIndex && turn.versions.size > 1) {
+                        if (showVersions && turn.versions.size > 1) {
                             turn.versions.forEachIndexed { version, reply ->
                                 val title = if (version == 0) "原回复" else "候选 $version"
                                 Text(title, style = MaterialTheme.typography.titleSmall)
@@ -140,7 +174,9 @@ internal fun DialogueV2Screen(
                                 if (version == turn.selectedVersion) {
                                     Text("当前采用", style = MaterialTheme.typography.bodySmall)
                                 } else {
-                                    TextButton(enabled = !state.busy, onClick = { session.chooseLatestVersion(version) }) {
+                                    TextButton(enabled = !state.busy, onClick = {
+                                        scope.launch { session.chooseVersion(index, version) }
+                                    }) {
                                         Text("采用$title")
                                     }
                                 }
@@ -148,7 +184,12 @@ internal fun DialogueV2Screen(
                         } else {
                             Text("琉璃子：${turn.reply}")
                         }
-                        if (index == state.turns.lastIndex && turn.versions.size < DialogueV2VersionLimit) {
+                        if (turn.versions.size > 1 && !isLatest) {
+                            TextButton(onClick = { showVersions = !showVersions }) {
+                                Text(if (showVersions) "收起版本" else "查看并选择版本")
+                            }
+                        }
+                        if (isLatest && turn.versions.size < DialogueV2VersionLimit) {
                             TextButton(enabled = !state.busy && endpoint != null, onClick = {
                                 val options = DialogueV2Options(useRecentContext, useExpressionReference)
                                 scope.launch { session.regenerateLatest(options, endpoint) }
@@ -163,7 +204,7 @@ internal fun DialogueV2Screen(
         }
         if (contextOptionsOpen) {
             DialogueV2Option(
-                label = "随请求附上本页最近两轮摘录",
+                label = "随请求附上当前模型最近两轮摘录",
                 checked = useRecentContext,
                 enabled = !state.busy,
                 onChange = { useRecentContext = it },
@@ -174,6 +215,9 @@ internal fun DialogueV2Screen(
                 enabled = !state.busy,
                 onChange = { useExpressionReference = it },
             )
+            if (historyStore != null && (state.turns.isNotEmpty() || state.historyError != null)) {
+                TextButton(enabled = !state.busy, onClick = { confirmClear = true }) { Text("清理本机对话") }
+            }
         }
         state.diagnostics?.let { diagnostics ->
             TextButton(onClick = { diagnosticsOpen = !diagnosticsOpen }) {
@@ -183,7 +227,7 @@ internal fun DialogueV2Screen(
                 Text(
                     (if (diagnostics.candidate) "候选 · " else "") +
                         "${diagnostics.scene.label} · ${diagnostics.characters}/${diagnostics.characterLimit} 字符" +
-                        " · 前文 ${diagnostics.recentTurns} 轮",
+                        " · 约 ${diagnostics.estimatedTokens} tokens · 前文 ${diagnostics.recentTurns} 轮",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 if (diagnostics.hints.isNotEmpty()) {
@@ -200,9 +244,16 @@ internal fun DialogueV2Screen(
                     Text(
                         "本地评价 ${reference.relatedRecords}/${reference.eligibleRecords} 条相关 · " +
                             "候选正面 ${reference.positiveMatches}、负面 ${reference.negativeMatches}、改写 ${reference.correctionMatches}" +
-                            " · 已确认偏好 ${reference.approvedRules} 条",
+                            " · 有效偏好 ${reference.approvedRules} 条",
                         style = MaterialTheme.typography.bodySmall,
                     )
+                }
+                diagnostics.referenceUses.forEach { use ->
+                    val from = when (val source = use.source) {
+                        is DialogueReferenceSource.Rule -> "审批规则 ${source.rule.key} · 第 ${source.revision} 版"
+                        is DialogueReferenceSource.Sample -> "${source.kind.label}样本 ${source.localCode}"
+                    }
+                    Text("实际采用「${use.hint.label}」· $from", style = MaterialTheme.typography.bodySmall)
                 }
                 if (state.referenceUnavailable) {
                     Text("本次跳过了无法读取的本地表达参考。", style = MaterialTheme.typography.bodySmall)
@@ -213,6 +264,12 @@ internal fun DialogueV2Screen(
             }
         }
         state.status?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        state.historyError?.let {
+            Text(it, color = MaterialTheme.colorScheme.error)
+            if (!state.historyReady) {
+                TextButton(onClick = { scope.launch { session.loadHistory() } }) { Text("重试读取") }
+            }
+        }
         OutlinedTextField(
             value = draft,
             onValueChange = {
@@ -228,7 +285,7 @@ internal fun DialogueV2Screen(
             modifier = Modifier.fillMaxWidth(),
         )
         Button(
-            enabled = !state.busy && endpoint != null && draft.isNotBlank(),
+            enabled = !state.busy && state.historyReady && endpoint != null && draft.isNotBlank(),
             onClick = {
                 val submitted = draft
                 val options = DialogueV2Options(useRecentContext, useExpressionReference)

@@ -1,9 +1,6 @@
 package com.roulete.chastity
 
 import java.io.File
-import java.io.FileOutputStream
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.time.LocalDate
 import org.json.JSONArray
 import org.json.JSONObject
@@ -80,21 +77,7 @@ internal class DialogueRoleRepository(private val file: File) {
             .put("lastReminder", state.lastReminder?.let {
                 JSONObject().put("timestamp", it.timestamp).put("localDay", it.localDay.toString())
             } ?: JSONObject.NULL)
-            .toString()
-            .toByteArray(Charsets.UTF_8)
-        check(payload.size <= MaxFileBytes)
-        val directory = checkNotNull(file.parentFile)
-        check(directory.isDirectory || directory.mkdirs())
-        val temporary = Files.createTempFile(directory.toPath(), ".dialogue-role-", ".tmp")
-        try {
-            FileOutputStream(temporary.toFile()).use { stream ->
-                stream.write(payload)
-                stream.fd.sync()
-            }
-            Files.move(temporary, file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        } finally {
-            Files.deleteIfExists(temporary)
-        }
+        writeDialogueLocalFile(file, payload, MaxFileBytes)
     }
 
     private companion object {

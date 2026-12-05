@@ -77,7 +77,7 @@ class DialogueRoleTest {
 
         val afterSuccess = DialogueRoleRepository(file).read().mood
         assertTrue(restarted.regenerateLatest(DialogueV2Options(), endpoint))
-        restarted.chooseLatestVersion(1)
+        assertTrue(restarted.chooseVersion(0, 1))
         assertEquals(4, prompts.size)
         assertFalse(restarted.submit("普通闲聊", DialogueV2Options(), DialogueTextEndpoint { error("simulated offline") }))
         assertEquals(afterSuccess, DialogueRoleRepository(file).read().mood)

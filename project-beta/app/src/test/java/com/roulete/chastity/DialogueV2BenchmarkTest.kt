@@ -92,17 +92,17 @@ class DialogueV2BenchmarkTest {
             ExpressionPreferenceEntity("fewer-questions", "Approved", 1, """["one","two","missing"]""", 4, 300),
         )
         val reference = deriveDialogueReference("今天看云吗？", records, approvals, 1000)
-        assertEquals(1, reference.approvedRules)
+        assertEquals(1, reference.counts.approvedRules)
         assertTrue(DialogueStyleHint.Colloquial in reference.hints)
         assertFalse(DialogueStyleHint.FewerQuestions in reference.hints)
-        assertTrue(reference.positiveMatches > 0)
-        assertTrue(reference.negativeMatches > 0)
-        assertTrue(reference.correctionMatches > 0)
+        assertTrue(reference.counts.positiveMatches > 0)
+        assertTrue(reference.counts.negativeMatches > 0)
+        assertTrue(reference.counts.correctionMatches > 0)
         val prompt = DialoguePromptBuilder.build("今天看云吗？", emptyList(), false, reference).text
         listOf("PRIVATE_QUESTION", "PRIVATE_POSITIVE", "PRIVATE_REWRITE", "私人标识", "PRIVATE_NOTE", "PRIVATE_PREVIOUS")
             .forEach { assertFalse(it, prompt.contains(it)) }
         val invalidated = deriveDialogueReference("今天看云吗？", records.takeLast(3), approvals, 1000)
-        assertEquals(0, invalidated.approvedRules)
+        assertEquals(0, invalidated.counts.approvedRules)
     }
 
     @Test
@@ -230,7 +230,7 @@ class DialogueV2BenchmarkTest {
         assertFalse(session.regenerateLatest(defaults, endpoint))
         assertEquals(4, requests.size)
 
-        session.chooseLatestVersion(1)
+        assertTrue(session.chooseVersion(0, 1))
         assertEquals(4, requests.size)
         assertEquals("候选一可以采用。", session.state.value.turns.single().reply)
         assertTrue(session.submit("那后来呢？", DialogueV2Options(useRecentContext = true), endpoint))
