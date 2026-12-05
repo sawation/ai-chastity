@@ -1,0 +1,100 @@
+{
+  "version": "4.0",
+  "allow_combination": true,
+  "max_combined_items": 2,
+  "daily_physical_minutes_limit": 10,
+  "daily_physical_repetitions_limit": 15,
+  "physical_requires_opt_in": true,
+  "items": [
+    {
+      "id": "standing",
+      "name": "短时间罚站",
+      "category": "physical",
+      "enabled": false,
+      "min": 1,
+      "max": 3,
+      "unit": "分钟"
+    },
+    {
+      "id": "wall_reflection",
+      "name": "面壁反省",
+      "category": "physical",
+      "enabled": false,
+      "min": 1,
+      "max": 3,
+      "unit": "分钟"
+    },
+    {
+      "id": "squats",
+      "name": "轻度深蹲",
+      "category": "physical",
+      "enabled": false,
+      "min": 5,
+      "max": 10,
+      "unit": "次"
+    },
+    {
+      "id": "pushups",
+      "name": "轻度俯卧撑",
+      "category": "physical",
+      "enabled": false,
+      "min": 3,
+      "max": 5,
+      "unit": "次"
+    },
+    {
+      "id": "walking",
+      "name": "步行任务",
+      "category": "physical",
+      "enabled": false,
+      "min": 5,
+      "max": 15,
+      "unit": "分钟"
+    },
+    {
+      "id": "recite_rules",
+      "name": "复述规矩",
+      "category": "discipline",
+      "enabled": true,
+      "min": 1,
+      "max": 3,
+      "unit": "条"
+    },
+    {
+      "id": "corrections",
+      "name": "错题订正",
+      "category": "study",
+      "enabled": true,
+      "min": 1,
+      "max": 5,
+      "unit": "题"
+    },
+    {
+      "id": "vocabulary",
+      "name": "额外单词复习",
+      "category": "study",
+      "enabled": true,
+      "min": 5,
+      "max": 20,
+      "unit": "词"
+    },
+    {
+      "id": "points",
+      "name": "扣除虚拟积分",
+      "category": "virtual",
+      "enabled": true,
+      "min": 5,
+      "max": 20,
+      "unit": "分"
+    },
+    {
+      "id": "desk",
+      "name": "整理桌面",
+      "category": "activity",
+      "enabled": true,
+      "min": 1,
+      "max": 5,
+      "unit": "分钟"
+    }
+  ]
+}

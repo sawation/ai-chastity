@@ -18,9 +18,9 @@ Grok 在这一版里不能决定锁定时长，也不能开锁。
 
 工程里的正式包使用调试证书签名，这份也是。手机上如果已经装着以前的 Luna Control，直接覆盖会因签名不同被系统拒绝。先在应用里导出备份，再卸载旧包，然后安装这个文件。卸载会清掉手机上的本地记录。
 
-`public/project-beta.apk` 是 ProjectBeta / betalocker `0.1.0` 的调试包，包名 `com.roulete.chastity.debug`。它和正式包可以同时安装。界面是简体中文。未锁定时可以连接锁盒并看到已连接或没有连接；锁定期间不会连接蓝牙，到点后才能再连接打开。任务照片要看见今天的日期。ChatGPT 请求会带上账号编号。SHA256：
+`public/project-beta.apk` 是 ProjectBeta / betalocker `0.1.0` 的调试包，包名 `com.roulete.chastity.debug`。它和正式包可以同时安装。界面是简体中文。琉璃子 V4 是默认角色：核心人格每次都在，其他技能按话题加载。设置里可以改提示词和技能，导入导出，恢复默认，并配置处罚、奖励、规矩和 NovelAI。SHA256：
 
-`e646e43d3975d4f9d30f99ad1d30fbe85ee48cc23628d4aaccd21396fa9c302b`
+`08870a8f70c12f3c18d89549eeb9f235e4f1ef04ea0bbd560a5b1e914070c8ce`
 
 ## 本地运行
 

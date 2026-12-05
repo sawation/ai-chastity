@@ -143,7 +143,7 @@ export function TrialPanel() {
         <CardHeader>
           <CardTitle>下载 betalocker</CardTitle>
           <CardDescription>
-            这一版界面是简体中文。没锁定时可以连接锁盒，锁定期间不会连蓝牙，到点才能再连上打开。任务照片要带今天的日期。包名是 com.roulete.chastity.debug。如果签名不一致，先卸掉这个调试包再装。
+            这一版界面是简体中文。琉璃子按话题加载技能，设置里可以改提示词、处罚、奖励、规矩和 NovelAI。包名是 com.roulete.chastity.debug。如果签名不一致，先卸掉这个调试包再装。
           </CardDescription>
         </CardHeader>
         <CardContent>

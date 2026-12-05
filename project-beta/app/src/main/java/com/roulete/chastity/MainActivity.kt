@@ -599,6 +599,8 @@ private fun RouleteApp() {
     var proofBusy by remember { mutableStateOf(false) }
     var proofStatus by remember { mutableStateOf<String?>(null) }
     var chatBusy by remember { mutableStateOf(false) }
+    var showRuriko by remember { mutableStateOf(false) }
+    var pendingScene by remember { mutableStateOf<ScenePrompt?>(null) }
     var chatStatus by remember { mutableStateOf<String?>(null) }
     var missionValidationBusy by remember { mutableStateOf(false) }
     var missionValidationStatus by remember { mutableStateOf<String?>(null) }
@@ -1092,6 +1094,31 @@ private fun RouleteApp() {
                             state = state,
                             busy = chatBusy,
                             status = chatStatus,
+                            pendingCaption = pendingScene?.caption,
+                            onConfirmImage = {
+                                val scene = pendingScene ?: return@CompanionChatScreen
+                                pendingScene = null
+                                chatBusy = true
+                                chatStatus = "正在用 NovelAI 画。"
+                                scope.launch {
+                                    val result = runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            val bytes = NovelAi.generate(context, scene)
+                                            NovelAi.saveImage(context, bytes)
+                                        }
+                                    }
+                                    chatBusy = false
+                                    result.onSuccess { path ->
+                                        val caption = scene.caption.ifBlank { "画好了。" }
+                                        state = state.copy(messages = (state.messages + ChatLine("assistant", caption, imagePath = path)).takeLast(40))
+                                        chatStatus = null
+                                    }.onFailure { chatStatus = it.message ?: "没有画成。" }
+                                }
+                            },
+                            onCancelImage = {
+                                pendingScene = null
+                                chatStatus = "这张图取消了，没有消耗额度。"
+                            },
                             onSend = { text, images ->
                                 if (!state.canAskAi()) {
                                     chatStatus = state.aiMissingMessage()
@@ -1112,8 +1139,10 @@ private fun RouleteApp() {
                                     }
                                     chatBusy = false
                                     reply.onSuccess { raw ->
-                                        state = state.acceptReply(spoken, raw)
-                                        chatStatus = null
+                                        val effects = ReplyEffects()
+                                        state = state.acceptReply(context, spoken, raw, effects = effects)
+                                        pendingScene = effects.scene
+                                        chatStatus = if (effects.scene == null) null else "她想画一张。确认后才会用 NovelAI 额度。"
                                     }.onFailure {
                                         chatStatus = it.message ?: "没有送到。"
                                     }
@@ -1124,7 +1153,9 @@ private fun RouleteApp() {
                             grantUntil = state.vaultGrantUntil,
                             onGrantUsed = { state = state.copy(vaultGrantUntil = 0L) },
                         )
-                        Screen.Settings -> SettingsScreen(
+                        Screen.Settings -> if (showRuriko) {
+                            RurikoStudioScreen(onBack = { showRuriko = false })
+                        } else SettingsScreen(
                             state = state,
                             strictActive = strictActive,
                             tourActive = !state.tutorialComplete && tutorialPages[tutorialStep].target == TutorialTarget.GeminiSetup,
@@ -1166,6 +1197,7 @@ private fun RouleteApp() {
                             onResetLock = { if (!strictActive) state = state.resetLock() },
                             onReplayTutorial = { state = state.copy(tutorialComplete = false) },
                             onTourTargetBounds = { target, bounds -> tutorialBounds[target] = bounds },
+                            onOpenCharacter = { showRuriko = true },
                         )
                         Screen.History -> HistoryScreen(state.history)
                         Screen.Shop -> ShopScreen(
@@ -3414,6 +3446,7 @@ private fun SettingsScreen(
     onResetLock: () -> Unit,
     onReplayTutorial: () -> Unit,
     onTourTargetBounds: (TutorialTarget, Rect) -> Unit,
+    onOpenCharacter: () -> Unit,
 ) {
     var showApiDialog by remember { mutableStateOf(false) }
     var showResetLockDialog by remember { mutableStateOf(false) }
@@ -3433,6 +3466,15 @@ private fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item { Header("设置", "都存在这部手机上。") }
+        item {
+            SettingsRow(
+                title = "琉璃子",
+                subtitle = "改人格、技能、处罚、奖励、规矩和生图。",
+                trailing = {
+                    TextButton(onClick = onOpenCharacter) { Text("打开") }
+                },
+            )
+        }
         item {
             SettingsRow(
                 title = "低调模式",
@@ -5716,7 +5758,7 @@ private fun AppState.toLegacyJson(): String = JSONObject().apply {
     put("grokModel", grokModel)
     put("messages", JSONArray().apply {
         messages.takeLast(40).forEach { line ->
-            put(JSONObject().put("role", line.role).put("text", line.text).put("at", line.at))
+            put(JSONObject().put("role", line.role).put("text", line.text).put("at", line.at).put("imagePath", line.imagePath.orEmpty()))
         }
     })
     put("lastEmergencyAt", lastEmergencyAt)

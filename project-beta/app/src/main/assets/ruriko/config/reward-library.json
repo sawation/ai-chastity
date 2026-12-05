@@ -1,0 +1,34 @@
+{
+  "items": [
+    {
+      "id": "praise",
+      "enabled": true,
+      "name": "表扬"
+    },
+    {
+      "id": "points",
+      "enabled": true,
+      "name": "虚拟积分"
+    },
+    {
+      "id": "image",
+      "enabled": false,
+      "name": "角色图片"
+    },
+    {
+      "id": "vault",
+      "enabled": false,
+      "name": "收藏图片"
+    },
+    {
+      "id": "entertainment",
+      "enabled": false,
+      "name": "额外娱乐时间"
+    },
+    {
+      "id": "surprise",
+      "enabled": false,
+      "name": "神秘奖励"
+    }
+  ]
+}

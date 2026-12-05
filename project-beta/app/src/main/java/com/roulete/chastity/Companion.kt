@@ -12,7 +12,12 @@ internal data class ChatLine(
     val role: String,
     val text: String,
     val at: Long = System.currentTimeMillis(),
+    val imagePath: String? = null,
 )
+
+internal class ReplyEffects {
+    var scene: ScenePrompt? = null
+}
 
 private const val PerMessageMinutes = 360
 private const val DailyMinutes = 1440
@@ -80,16 +85,22 @@ internal fun AppState.beginLock(hours: Int, now: Long = System.currentTimeMillis
     )
 }
 
-internal fun AppState.acceptReply(userText: String, rawReply: String, now: Long = System.currentTimeMillis()): AppState {
+internal fun AppState.acceptReply(
+    context: Context,
+    userText: String,
+    rawReply: String,
+    now: Long = System.currentTimeMillis(),
+    effects: ReplyEffects = ReplyEffects(),
+): AppState {
     val (speech, actions) = splitSpeech(rawReply)
     val spoken = speech.ifBlank { "……" }
     val withTalk = copy(
         messages = (messages + ChatLine("user", userText.trim(), now) + ChatLine("assistant", spoken, now)).takeLast(40),
     )
-    return withTalk.applyActions(actions, now)
+    return withTalk.applyActions(context, actions, now, effects)
 }
 
-private fun AppState.applyActions(actions: JSONArray, now: Long): AppState {
+private fun AppState.applyActions(context: Context, actions: JSONArray, now: Long, effects: ReplyEffects): AppState {
     var next = this
     val notes = mutableListOf<String>()
     for (index in 0 until actions.length()) {
@@ -136,6 +147,79 @@ private fun AppState.applyActions(actions: JSONArray, now: Long): AppState {
             "grant_view" -> {
                 next = next.copy(vaultGrantUntil = now + VaultViewMillis)
                 notes += "她允许你看一张收藏，十分钟内有效，看过一次就收回。"
+            }
+            "remember" -> {
+                if (action.optString("scope") == "relationship") {
+                    RurikoStore.rememberRelationship(context, action.optString("text"))
+                    notes += "她记下了一件和你们有关的事。"
+                }
+            }
+            "upsert_rule" -> {
+                val name = action.optString("name").trim()
+                if (!RurikoLogic.ruleAllowed(name, action.optString("applies"))) {
+                    notes += "这条规矩碰到了基本生活需要，没有记下。"
+                } else if (name.isNotBlank()) {
+                    RurikoStore.upsertRule(context, action)
+                    notes += "规矩已记下：$name"
+                }
+            }
+            "revoke_rule" -> {
+                val name = action.optString("name").trim()
+                if (name.isNotBlank()) {
+                    RurikoStore.revokeRule(context, name)
+                    notes += "规矩已撤销：$name"
+                }
+            }
+            "assign_punishment" -> {
+                val items = action.optJSONArray("items") ?: JSONArray()
+                val choices = buildList {
+                    for (itemIndex in 0 until items.length()) {
+                        val item = items.optJSONObject(itemIndex) ?: continue
+                        val id = item.optString("id")
+                        if (id.isNotBlank()) add(PunishmentChoice(id, item.optInt("amount", 0)))
+                    }
+                }
+                val used = RurikoStore.physicalUsedToday(context, now)
+                val verdict = RurikoLogic.validatePunishment(
+                    RurikoStore.body(context, "config:punishment"),
+                    choices,
+                    used.first,
+                    used.second,
+                )
+                if (verdict.assigned.isNotEmpty()) RurikoStore.addPunishments(context, verdict.assigned)
+                notes += verdict.note
+            }
+            "grant_reward" -> {
+                val id = action.optString("id")
+                val library = runCatching { JSONObject(RurikoStore.body(context, "config:reward")) }.getOrNull()
+                val items = library?.optJSONArray("items") ?: JSONArray()
+                var enabled = false
+                var rewardName = id
+                for (itemIndex in 0 until items.length()) {
+                    val item = items.optJSONObject(itemIndex) ?: continue
+                    if (item.optString("id") == id && item.optBoolean("enabled")) {
+                        enabled = true
+                        rewardName = item.optString("name")
+                    }
+                }
+                if (!enabled) {
+                    notes += "这个奖励没有启用，没有发放。"
+                } else if (id == "points") {
+                    next = next.copy(betaTokens = next.betaTokens + 5)
+                    notes += "奖励了 5 Beta 点。"
+                } else if (id == "image") {
+                    notes += "图片奖励要等她给出画面，并且你确认之后才会画。"
+                } else {
+                    notes += "奖励已记下：$rewardName"
+                }
+            }
+            "generate_character_image" -> {
+                val scene = RurikoLogic.parseScene(action)
+                if (scene == null) notes += "生图参数没有通过，没有画。"
+                else {
+                    effects.scene = scene
+                    notes += "她想画一张图。确认后才会使用 NovelAI 额度。"
+                }
             }
         }
     }
@@ -186,7 +270,9 @@ private fun splitSpeech(raw: String): Pair<String, JSONArray> {
 }
 
 internal fun chatPrompt(context: Context, state: AppState, userText: String, imageCount: Int = 0, now: Long = System.currentTimeMillis()): String {
-    val persona = context.assets.open("ruriko.txt").bufferedReader().use { it.readText() }
+    val pack = RurikoStore.snapshot(context)
+    val routed = RurikoLogic.route(userText, state.tasks.count { !it.completed }, RurikoLogic.hasActivePunishment(pack.memoryTasks))
+    val persona = RurikoLogic.assemble(pack, routed)
     val remaining = max(0L, state.lockedUntilMillis - now) / 60_000L
     val openTasks = JSONArray().apply {
         state.tasks.filterNot { it.completed }.forEach { task ->
@@ -223,10 +309,7 @@ internal fun chatPrompt(context: Context, state: AppState, userText: String, ima
         收藏里的原图不会自动给你。你可以给一次观看资格。
         先写给波奇看的话。最后另起一行，只放一个 json 代码块，格式固定为 {"actions":[]}。
         动作只能是这些：
-        {"type":"assign_task","title":"简短任务","difficulty":"easy|medium|hard|hardcore"}
-        {"type":"cancel_task","id":"上面记录里的 id"}
-        {"type":"adjust_minutes","minutes":30,"reason":"短理由"}
-        {"type":"grant_view","reason":"短理由"}
+        ${RurikoLogic.actionGuide(routed)}
         没有动作时 actions 为空数组。不要向波奇解释这个代码块。
 
         当前记录：
@@ -412,8 +495,9 @@ internal fun chatLinesFrom(array: JSONArray?): List<ChatLine> {
         for (index in 0 until array.length()) {
             val item = array.optJSONObject(index) ?: continue
             val text = item.optString("text")
-            if (text.isBlank()) continue
-            add(ChatLine(item.optString("role", "user"), text, item.optLong("at", System.currentTimeMillis())))
+            val imagePath = item.optString("imagePath").ifBlank { null }
+            if (text.isBlank() && imagePath == null) continue
+            add(ChatLine(item.optString("role", "user"), text, item.optLong("at", System.currentTimeMillis()), imagePath))
         }
     }
 }

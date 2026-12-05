@@ -67,6 +67,9 @@ internal fun CompanionChatScreen(
     state: AppState,
     busy: Boolean,
     status: String?,
+    pendingCaption: String? = null,
+    onConfirmImage: () -> Unit = {},
+    onCancelImage: () -> Unit = {},
     onSend: (String, List<Bitmap>) -> Unit,
 ) {
     val context = LocalContext.current
@@ -75,6 +78,7 @@ internal fun CompanionChatScreen(
     var speakBack by remember { mutableStateOf(false) }
     var listening by remember { mutableStateOf(false) }
     var voiceNote by remember { mutableStateOf<String?>(null) }
+    var hidePunishment by remember { mutableStateOf(false) }
     val photos = remember { mutableStateListOf<Bitmap>() }
     val listState = rememberLazyListState()
     var spokenAt by remember { mutableLongStateOf(state.messages.lastOrNull { it.role == "assistant" }?.at ?: 0L) }
@@ -137,6 +141,7 @@ internal fun CompanionChatScreen(
         if (granted) camera.launch(null) else voiceNote = "没有相机权限。"
     }
     LaunchedEffect(state.messages.size) {
+        hidePunishment = false
         if (state.messages.isNotEmpty()) listState.animateScrollToItem(state.messages.lastIndex)
     }
     LaunchedEffect(state.messages.lastOrNull()?.at, speakBack) {
@@ -152,19 +157,49 @@ internal fun CompanionChatScreen(
             items(state.messages, key = { "${it.at}-${it.role}-${it.text.hashCode()}" }) { line ->
                 val mine = line.role == "user"
                 Card(colors = CardDefaults.cardColors(containerColor = if (mine) Color(0xFF12343A) else CardInk)) {
-                    Text(
-                        when (line.role) {
-                            "assistant" -> "琉璃子：${line.text}"
-                            "event" -> line.text
-                            else -> "我：${line.text}"
-                        },
-                        color = if (line.role == "event") Accent else Color.White,
-                        modifier = Modifier.padding(12.dp),
-                    )
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        line.imagePath?.let { path ->
+                            val bitmap = remember(path) { BitmapFactory.decodeFile(path) }
+                            if (bitmap != null) {
+                                Image(
+                                    bitmap = bitmap.asImageBitmap(),
+                                    contentDescription = "她画的图",
+                                    modifier = Modifier.fillMaxWidth().height(220.dp),
+                                    contentScale = ContentScale.Fit,
+                                )
+                            }
+                        }
+                        Text(
+                            when (line.role) {
+                                "assistant" -> "琉璃子：${line.text}"
+                                "event" -> line.text
+                                else -> "我：${line.text}"
+                            },
+                            color = if (line.role == "event") Accent else Color.White,
+                        )
+                    }
                 }
             }
         }
         status?.let { Text(it, color = Quiet, fontSize = 12.sp) }
+        if (pendingCaption != null) {
+            Text("她想画：${pendingCaption.ifBlank { "一张新的画面" }}", color = Color.White, fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onConfirmImage, enabled = !busy) { Text("确认生图") }
+                TextButton(onClick = onCancelImage, enabled = !busy) { Text("取消") }
+            }
+        }
+        if (!hidePunishment) {
+            RurikoStore.activePunishmentLabel(context)?.let { label ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("处罚进行中：$label", color = Quiet, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                    TextButton(onClick = {
+                        RurikoStore.stopActivePunishments(context)
+                        hidePunishment = true
+                    }) { Text("停止") }
+                }
+            }
+        }
         voiceNote?.let { Text(it, color = Quiet, fontSize = 12.sp) }
         if (photos.isNotEmpty()) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
