@@ -147,7 +147,7 @@ internal object ChatGptSubscription {
 
     fun models(context: Context): List<ChatModelChoice> {
         val response = get("$Resource/models", accessToken(context))
-        if (response.first !in 200..299) throw IllegalStateException(failure(response.first))
+        if (response.first !in 200..299) throw IllegalStateException(failure(response.first, response.second))
         val models = JSONObject(response.second).optJSONArray("models") ?: JSONArray()
         return buildList {
             for (index in 0 until models.length()) {
@@ -199,10 +199,10 @@ internal object ChatGptSubscription {
             .put("model", model)
             .put("store", false)
             .put("stream", false)
-            .put("input", input)
+            .put("input", asMessages(input))
         if (effort.isNotBlank()) body.put("reasoning", JSONObject().put("effort", effort))
         val response = postJson("$Resource/responses", body, accessToken(context))
-        if (response.first !in 200..299) throw IllegalStateException(failure(response.first))
+        if (response.first !in 200..299) throw IllegalStateException(failure(response.first, response.second))
         return extractReply(response.second).ifBlank { response.second }
     }
 
@@ -223,7 +223,7 @@ internal object ChatGptSubscription {
                 "resource" to Resource,
             ),
         )
-        if (response.first !in 200..299) throw IllegalStateException(failure(response.first))
+        if (response.first !in 200..299) throw IllegalStateException(failure(response.first, response.second))
         return saveSession(context, client, JSONObject(response.second), requireScope = false)
     }
 
@@ -290,11 +290,53 @@ internal object ChatGptSubscription {
         // subject is checked for presence; re-login may rotate the dynamic client.
     }
 
-    private fun failure(status: Int): String = when (status) {
-        401 -> "ChatGPT 授权过期了，请重新登录。"
-        402, 429 -> "ChatGPT 额度不可用，或请求太频繁。"
-        403 -> "这个 ChatGPT 账号没有允许这次调用。"
-        else -> "ChatGPT 返回 $status"
+    private fun asMessages(input: JSONArray): JSONArray {
+        val messages = JSONArray()
+        for (index in 0 until input.length()) {
+            val item = input.optJSONObject(index) ?: continue
+            val source = when (val content = item.opt("content")) {
+                is String -> JSONArray().put(JSONObject().put("type", "input_text").put("text", content))
+                is JSONArray -> content
+                else -> JSONArray().put(JSONObject().put("type", "input_text").put("text", content?.toString().orEmpty()))
+            }
+            val parts = JSONArray()
+            for (partIndex in 0 until source.length()) {
+                val part = source.optJSONObject(partIndex) ?: continue
+                if (part.optString("type") == "input_image" && part.opt("image_url") is String) {
+                    part.put("image_url", JSONObject().put("url", part.getString("image_url")))
+                }
+                parts.put(part)
+            }
+            messages.put(
+                JSONObject()
+                    .put("type", "message")
+                    .put("role", item.optString("role", "user"))
+                    .put("content", parts),
+            )
+        }
+        return messages
+    }
+
+    private fun accountId(access: String): String? {
+        val parts = access.split('.')
+        if (parts.size < 2) return null
+        val claims = runCatching { JSONObject(String(base64UrlDecode(parts[1]))) }.getOrNull() ?: return null
+        val auth = claims.optJSONObject("https://api.openai.com/auth")
+        return auth?.optString("chatgpt_account_id")?.takeIf { it.isNotBlank() }
+            ?: claims.optString("chatgpt_account_id").takeIf { it.isNotBlank() }
+    }
+
+    private fun failure(status: Int, body: String = ""): String {
+        val detail = runCatching { JSONObject(body).optJSONObject("error")?.optString("message") }.getOrNull().orEmpty()
+            .replace(Regex("[A-Za-z0-9_\\-]{24,}"), "")
+            .take(120)
+        val base = when (status) {
+            401 -> "ChatGPT 授权过期了，请重新登录。"
+            402, 429 -> "ChatGPT 额度不可用，或请求太频繁。"
+            403 -> "这个 ChatGPT 账号没有允许这次调用。"
+            else -> "ChatGPT 返回 $status"
+        }
+        return if (detail.isBlank()) base else "$base：$detail"
     }
 
     private fun extractReply(raw: String): String {
@@ -350,7 +392,10 @@ internal object ChatGptSubscription {
             readTimeout = 60_000
             setRequestProperty("Accept", "application/json")
             if (contentType != null) setRequestProperty("Content-Type", contentType)
-            if (access != null) setRequestProperty("Authorization", "Bearer $access")
+            if (access != null) {
+                setRequestProperty("Authorization", "Bearer $access")
+                accountId(access)?.let { setRequestProperty("ChatGPT-Account-ID", it) }
+            }
             if (body != null) doOutput = true
         }
         return try {

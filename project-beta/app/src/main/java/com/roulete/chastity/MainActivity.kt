@@ -114,6 +114,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -826,7 +827,7 @@ private fun RouleteApp() {
                         ) + state.history,
                     )
                 },
-                onStart = { lockHours ->
+                onStart = { _ ->
                     state = state.copy(
                         onboardingComplete = true,
                         lockedUntilMillis = System.currentTimeMillis(),
@@ -834,10 +835,6 @@ private fun RouleteApp() {
                         tasks = state.tasks.map { it.copy(completed = false) },
                         betaTokens = max(state.betaTokens, CaseCostTokens),
                     )
-                    lockShot = null
-                    lockNote = null
-                    pendingLockFromWelcome = true
-                    pendingLockHours = lockHours
                 },
             )
             return@RouleteTheme
@@ -957,12 +954,7 @@ private fun RouleteApp() {
                                     proofStatus = "紧急解锁已经生效。"
                                 }
                             },
-                            onBeginLock = { hours ->
-                                lockShot = null
-                                lockNote = null
-                                pendingLockFromWelcome = false
-                                pendingLockHours = hours
-                            },
+                            onBeginLock = { hours -> state = state.beginLock(hours) },
                             onVerifyProof = { bitmap ->
                                 val proof = state.proofCheck ?: return@DashboardScreen
                                 if (!state.canAskAi()) {
@@ -1585,7 +1577,7 @@ private fun OnboardingScreen(onStart: (Int) -> Unit, onEnter: () -> Unit) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("欢迎来到 betalocker", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
                         Text(
-                            "先选一段起始锁定。进去之后要先拍一张现在的锁盒或佩戴照片，通过才开始倒计时。",
+                            "进去之后在首页连接锁盒。打开、放入钥匙、关上，倒计时才开始。锁定期间不会再连蓝牙。",
                             color = Muted,
                             fontSize = 15.sp,
                         )
@@ -1616,7 +1608,7 @@ private fun OnboardingScreen(onStart: (Int) -> Unit, onEnter: () -> Unit) {
                     ) {
                         Icon(Icons.Filled.Lock, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("开始 ${formatHoursLabel(lockHours)}")
+                        Text("进入软件")
                     }
                     TextButton(onClick = onEnter, modifier = Modifier.fillMaxWidth()) {
                         Text("不绑定锁盒，先进入软件")
@@ -1783,34 +1775,76 @@ private fun LockControlCard(
     onEmergency: () -> Unit,
     onBeginLock: (Int) -> Unit,
 ) {
-    var hours by remember { mutableStateOf("1") }
     GlassCard(modifier = Modifier.fillMaxWidth(), tier = 1) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (locked) {
-                Text("紧急解锁三天一次。点下去立刻结束这次锁定，扣 20 Beta 点，下一次锁定加 24 小时。她会在聊天里看到。", color = Muted, fontSize = 13.sp)
+                Text("锁定还没到点，不会连接锁盒。到点之后这里才会出现连接和打开。", color = Color.White, fontWeight = FontWeight.Bold)
+                Text("紧急解锁三天一次。点下去立刻结束这次锁定，扣 20 Beta 点，下一次锁定加 24 小时。结束后才能连接锁盒取钥匙。", color = Muted, fontSize = 13.sp)
                 Button(onClick = onEmergency, enabled = emergencyReady, modifier = Modifier.fillMaxWidth()) {
                     Text(if (emergencyReady) "紧急解锁" else "紧急解锁冷却中")
                 }
             } else {
-                Text("现在没有锁定。开始前要先拍一张现在的照片，按设置里选的是锁盒还是佩戴。没通过不会计时。", color = Color.White, fontWeight = FontWeight.Bold)
-                if (extraMinutes > 0) {
-                    Text("下一次会额外加上 ${extraMinutes / 60} 小时。", color = Coral, fontSize = 13.sp)
-                }
-                OutlinedTextField(
-                    value = hours,
-                    onValueChange = { value -> hours = value.filter { it.isDigit() }.take(3) },
-                    label = { Text("小时") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Button(
-                    onClick = { onBeginLock((hours.toIntOrNull() ?: 1).coerceAtLeast(1)) },
-                    enabled = hours.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("拍摄并开始锁定") }
+                LockBoxPanel(extraMinutes = extraMinutes, onBeginLock = onBeginLock)
             }
         }
     }
+}
+
+@Composable
+private fun LockBoxPanel(extraMinutes: Int, onBeginLock: (Int) -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val session = remember { LockBoxSession(context) }
+    DisposableEffect(session) { onDispose { session.close() } }
+    var hours by remember { mutableStateOf("1") }
+    val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+        if (granted.values.all { it }) session.scan() else session.phase = "没有蓝牙权限。"
+    }
+    fun connectScan() {
+        val needed = if (android.os.Build.VERSION.SDK_INT >= 31) {
+            arrayOf(android.Manifest.permission.BLUETOOTH_SCAN, android.Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        val missing = needed.any {
+            context.checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+        if (missing) permissions.launch(needed) else session.scan()
+    }
+    Text("没有锁定。先连接锁盒，打开，放入钥匙，关上，再开始。到点之后也是先连接，再打开取钥匙。", color = Color.White, fontWeight = FontWeight.Bold)
+    Text(if (session.connected) "锁盒已连接" else "没有连接", color = if (session.connected) Cyan else Muted, fontWeight = FontWeight.Bold)
+    Text(session.phase, color = Muted, fontSize = 13.sp)
+    if (extraMinutes > 0) {
+        Text("下一次会额外加上 ${extraMinutes / 60} 小时。", color = Coral, fontSize = 13.sp)
+    }
+    if (session.savedName.isNotBlank()) {
+        OutlinedButton(onClick = { session.connectSaved() }, modifier = Modifier.fillMaxWidth()) {
+            Text("连接上次的锁盒：${session.savedName}")
+        }
+    }
+    OutlinedButton(onClick = { connectScan() }, modifier = Modifier.fillMaxWidth()) { Text("搜索锁盒") }
+    session.devices.forEach { device ->
+        TextButton(onClick = { session.connect(device) }, modifier = Modifier.fillMaxWidth()) {
+            Text(device.name)
+        }
+    }
+    Button(onClick = { session.requestOpen() }, enabled = session.connected, modifier = Modifier.fillMaxWidth()) {
+        Text("打开锁盒")
+    }
+    OutlinedTextField(
+        value = hours,
+        onValueChange = { value -> hours = value.filter { it.isDigit() }.take(3) },
+        label = { Text("小时") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Button(
+        onClick = {
+            onBeginLock((hours.toIntOrNull() ?: 1).coerceAtLeast(1))
+            session.markClosed()
+        },
+        enabled = session.opened && hours.isNotBlank(),
+        modifier = Modifier.fillMaxWidth(),
+    ) { Text("锁盒已关上，开始锁定") }
 }
 
 @Composable
