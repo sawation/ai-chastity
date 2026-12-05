@@ -79,6 +79,7 @@ internal fun ExpressionLibraryScreen(store: ExpressionFeedbackStore, onBack: () 
     var newLabel by remember { mutableStateOf<ExpressionTone?>(null) }
     var confirmReset by rememberSaveable { mutableStateOf(false) }
     var backupToImport by remember { mutableStateOf<ExpressionBackup?>(null) }
+    var editPreference by remember { mutableStateOf<ExpressionPreferenceEntity?>(null) }
 
     fun perform(errorMessage: String, operation: suspend () -> String?) {
         if (busy) return
@@ -124,6 +125,15 @@ internal fun ExpressionLibraryScreen(store: ExpressionFeedbackStore, onBack: () 
     }
     newLabel?.let { tone ->
         ExpressionLabelDialog(tone, store, onClose = { newLabel = null }) { newLabel = null }
+    }
+    editPreference?.let { preference ->
+        ExpressionPreferenceSceneDialog(preference, onDismiss = { editPreference = null }) { scene ->
+            editPreference = null
+            perform("偏好未保存，请重新打开偏好。") {
+                store.changePreferenceScene(preference.id, preference.revision, scene)
+                "已更新适用场景。"
+            }
+        }
     }
     deleteRecord?.let { turn ->
         ExpressionConfirmation(
@@ -258,9 +268,11 @@ internal fun ExpressionLibraryScreen(store: ExpressionFeedbackStore, onBack: () 
                     val reviewed = decision?.takeIf { it.status != ExpressionPreferenceStatus.Pending.name }
                     val sourceIds = reviewed?.reviewedSourceIds() ?: proposal?.sourceIds.orEmpty().toSet()
                     val sources = records.filter { it.entity.messageId in sourceIds }
-                    ExpressionPreferenceCard(spec, decision, proposal, sources, busy, onSource = {
-                        editor = it.entity.turn()
-                    }) { status ->
+                    ExpressionPreferenceCard(
+                        spec, decision, proposal, sources, busy,
+                        onSource = { editor = it.entity.turn() },
+                        onEditScene = { editPreference = it },
+                    ) { status ->
                         perform("审批未保存，请检查该偏好是否还有足够的依据。") {
                             store.reviewPreference(spec.id, status)
                             "已更新偏好审批。"
@@ -351,6 +363,7 @@ private fun ExpressionPreferenceCard(
     sources: List<ExpressionLibraryRecord>,
     busy: Boolean,
     onSource: (ExpressionLibraryRecord) -> Unit,
+    onEditScene: (ExpressionPreferenceEntity) -> Unit,
     onDecide: (ExpressionPreferenceStatus) -> Unit,
 ) {
     val status = decision?.let { ExpressionPreferenceStatus.valueOf(it.status) } ?: ExpressionPreferenceStatus.Pending
@@ -359,11 +372,17 @@ private fun ExpressionPreferenceCard(
         Column(Modifier.padding(12.dp)) {
             Text(spec.wording, style = MaterialTheme.typography.titleSmall)
             val revision = if (decision == null) "" else " · 第 ${decision.revision} 版"
-            Text("${status.label}$revision · 普通闲聊")
+            val scene = DialogueScene.entries.find { it.name == decision?.dialogueScene }
+            Text("${status.label}$revision · ${scene?.label ?: "全部适用的闲聊场景"}")
             if (proposal != null) {
                 Text("「${spec.tag}」· ${proposal.sourceIds.size} 条依据 · ${proposal.supportPercent}% 支持")
             } else {
                 Text("当前启用的评价不足三条。")
+            }
+            if (status == ExpressionPreferenceStatus.Approved && decision != null &&
+                proposal?.sourceIds.orEmpty().intersect(decision.reviewedSourceIds()).size < 3
+            ) {
+                Text("已确认的依据不足三条，当前不会使用这条偏好。")
             }
             if (sources.isNotEmpty()) {
                 TextButton(onClick = { showSources = !showSources }) {
@@ -383,11 +402,47 @@ private fun ExpressionPreferenceCard(
                     TextButton(enabled = !busy, onClick = { onDecide(ExpressionPreferenceStatus.Approved) }) { Text("确认偏好") }
                     TextButton(enabled = !busy, onClick = { onDecide(ExpressionPreferenceStatus.Rejected) }) { Text("忽略") }
                 } else if (status != ExpressionPreferenceStatus.Pending) {
+                    if (status == ExpressionPreferenceStatus.Approved && decision != null) {
+                        TextButton(enabled = !busy, onClick = { onEditScene(decision) }) { Text("编辑适用场景") }
+                    }
                     TextButton(enabled = !busy, onClick = { onDecide(ExpressionPreferenceStatus.Pending) }) { Text("撤销决定") }
                 }
             }
         }
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ExpressionPreferenceSceneDialog(
+    preference: ExpressionPreferenceEntity,
+    onDismiss: () -> Unit,
+    onSave: (DialogueScene?) -> Unit,
+) {
+    var sceneName by rememberSaveable(preference.id, preference.revision) { mutableStateOf(preference.dialogueScene) }
+    val eligible = DialogueScene.entries.filter { it.supportsExpressionReference }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("编辑适用场景") },
+        text = {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = sceneName == null, onClick = { sceneName = null }, label = { Text("全部适用") })
+                eligible.forEach { scene ->
+                    FilterChip(
+                        selected = sceneName == scene.name, onClick = { sceneName = scene.name },
+                        label = { Text(scene.label) },
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = sceneName != preference.dialogueScene,
+                onClick = { onSave(eligible.find { it.name == sceneName }) },
+            ) { Text("保存场景") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
 }
 
 @Composable

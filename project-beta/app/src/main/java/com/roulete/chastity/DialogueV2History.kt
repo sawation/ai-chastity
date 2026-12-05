@@ -65,10 +65,17 @@ internal class DialogueV2History private constructor(private val file: File) {
         private const val MaxBytes = 3 * 1024 * 1024L
         private val lock = Any()
 
-        fun forModel(directory: File, provider: String, model: String): DialogueV2History? {
-            if (provider != "chatgpt" || model.isBlank()) return null
-            val scope = dialogueFingerprint("$provider\u0000$model")
-            return DialogueV2History(File(directory, "$scope.json"))
+        fun forAccount(
+            directory: File,
+            provider: String,
+            model: String,
+            trustedAccountId: String?,
+        ): DialogueV2History? {
+            if (provider != "chatgpt" || model.isBlank() || trustedAccountId.isNullOrBlank()) return null
+            if (trustedAccountId.length > 256 || trustedAccountId.any(Char::isISOControl)) return null
+            val scope = dialogueFingerprint("$provider\u0000$trustedAccountId\u0000$model")
+            // Model-only archives have no verifiable owner. Never open or migrate them into this scope.
+            return DialogueV2History(File(directory, "account-$scope.json"))
         }
     }
 }

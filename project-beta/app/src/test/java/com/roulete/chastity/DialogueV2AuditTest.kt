@@ -70,6 +70,30 @@ class DialogueV2AuditTest {
     }
 
     @Test
+    fun editedPreferenceSceneOnlyAppliesWithinThatSceneAndKeepsTheReviewedEvidence() {
+        val ids = listOf("alpha", "beta", "gamma")
+        val records = ids.map { feedback(it, "普通的合成例句。") }
+        val original = approval(ids)
+        val edited = original.withDialogueScene(DialogueScene.DailyShare, 150)
+        assertEquals(original.reviewedSourceIds(), edited.reviewedSourceIds())
+        assertEquals(5, edited.revision)
+        assertEquals(150L, edited.updatedAt)
+        assertEquals(edited, edited.withDialogueScene(DialogueScene.DailyShare, 200))
+
+        fun usedRule(input: String, decision: ExpressionPreferenceEntity): Boolean {
+            val reference = deriveDialogueReference(input, records, listOf(decision), 1000)
+            val prompt = DialoguePromptBuilder.build(input, emptyList(), false, reference)
+            return prompt.diagnostics.referenceUses.any { it.source is DialogueReferenceSource.Rule }
+        }
+        assertTrue(usedRule(query, edited))
+        assertFalse(usedRule("随便聊聊铁观音吧。", edited))
+        assertTrue(usedRule("随便聊聊铁观音吧。", edited.withDialogueScene(null, 250)))
+        assertFalse(usedRule("SQL 索引原理是什么？", original))
+        assertFalse(usedRule(query, edited.copy(dialogueScene = "UNKNOWN_FROM_STORAGE")))
+        assertTrue(runCatching { edited.withDialogueScene(DialogueScene.Technical, 300) }.isFailure)
+    }
+
+    @Test
     fun technicalAnswersKeepTheirContentAndNearRepeatsAreOnlyFlaggedLocally() = runBlocking {
         val requests = mutableListOf<String>()
         val text = "河边的草地又冒出了一点新绿，路过的人顺手拍下了晚霞，远处还有桥洞的倒影。"

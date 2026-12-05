@@ -49,6 +49,13 @@ internal fun ExpressionPreferenceEntity.reviewedSourceIds(): Set<String> {
     return (0 until ids.length()).mapTo(mutableSetOf(), ids::getString)
 }
 
+internal fun ExpressionPreferenceEntity.withDialogueScene(scene: DialogueScene?, now: Long): ExpressionPreferenceEntity {
+    check(status == ExpressionPreferenceStatus.Approved.name)
+    require(scene == null || scene.supportsExpressionReference)
+    if (dialogueScene == scene?.name) return this
+    return copy(dialogueScene = scene?.name, revision = revision + 1, updatedAt = now)
+}
+
 internal data class ExpressionPreferenceSpec(
     val id: String,
     val wording: String,

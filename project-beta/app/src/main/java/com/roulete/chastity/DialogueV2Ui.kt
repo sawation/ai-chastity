@@ -62,11 +62,12 @@ internal fun DialogueV2Screen(
     val localRole = remember(context) {
         DialogueRoleSession(DialogueRoleRepository(File(context.noBackupFilesDir, "dialogue-v2-role.json")))
     }
-    val historyStore = remember(context, provider, chatGptModel) {
-        DialogueV2History.forModel(File(context.noBackupFilesDir, "dialogue-v2-history"), provider, chatGptModel)
-    }
-    val session = remember(context, localRole, historyStore) {
+    val session = remember(context, localRole, provider, chatGptLinked, chatGptModel, chatGptConfirmed) {
         val feedbackStore = ExpressionFeedbackStore(context)
+        // The existing settings expose link status but no independently available stable account ID.
+        val historyStore = DialogueV2History.forAccount(
+            File(context.noBackupFilesDir, "dialogue-v2-history"), provider, chatGptModel, trustedAccountId = null,
+        )
         DialogueV2Session(localRole, historyStore, feedbackStore::dialogueReference)
     }
     val state by session.state.collectAsState()
@@ -111,8 +112,8 @@ internal fun DialogueV2Screen(
     if (confirmClear) {
         AlertDialog(
             onDismissRequest = { confirmClear = false },
-            title = { Text("清理当前模型的对话？") },
-            text = { Text("将删除当前模型在本机保存的 V2 对话、候选和选中版本。") },
+            title = { Text("清理本页对话？") },
+            text = { Text("将清空本页的 V2 回复、候选和所选版本。") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmClear = false
@@ -139,13 +140,7 @@ internal fun DialogueV2Screen(
             }) { Text("角色设置") }
             TextButton(onClick = onBack) { Text("返回 V1") }
         }
-        if (historyStore != null) {
-            Text("本机对话 · $chatGptModel", style = MaterialTheme.typography.bodySmall, maxLines = 1)
-            Text("前文默认不随请求发送。", style = MaterialTheme.typography.bodySmall)
-            if (!state.historyReady && state.historyError == null) {
-                Text("正在读取本机对话…", style = MaterialTheme.typography.bodySmall)
-            }
-        }
+        Text("对话仅保留在本页。前文默认不随请求发送。", style = MaterialTheme.typography.bodySmall)
         unavailable?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         roleState.notice?.let { notice ->
             Card(Modifier.fillMaxWidth()) {
@@ -204,7 +199,7 @@ internal fun DialogueV2Screen(
         }
         if (contextOptionsOpen) {
             DialogueV2Option(
-                label = "随请求附上当前模型最近两轮摘录",
+                label = "随请求附上本页最近两轮摘录",
                 checked = useRecentContext,
                 enabled = !state.busy,
                 onChange = { useRecentContext = it },
@@ -215,8 +210,8 @@ internal fun DialogueV2Screen(
                 enabled = !state.busy,
                 onChange = { useExpressionReference = it },
             )
-            if (historyStore != null && (state.turns.isNotEmpty() || state.historyError != null)) {
-                TextButton(enabled = !state.busy, onClick = { confirmClear = true }) { Text("清理本机对话") }
+            if (state.turns.isNotEmpty()) {
+                TextButton(enabled = !state.busy, onClick = { confirmClear = true }) { Text("清理本页对话") }
             }
         }
         state.diagnostics?.let { diagnostics ->

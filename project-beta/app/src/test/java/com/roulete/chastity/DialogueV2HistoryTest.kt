@@ -75,13 +75,68 @@ class DialogueV2HistoryTest {
                 "一杯茶挺暖和。"
             },
         ))
-        assertNull(DialogueV2History.forModel(root, "grok", "model/A"))
-        assertNull(DialogueV2History.forModel(root, "gemini", "model/A"))
+        assertNull(DialogueV2History.forAccount(root, "grok", "model/A", "synthetic-account-a"))
+        assertNull(DialogueV2History.forAccount(root, "gemini", "model/A", "synthetic-account-a"))
         assertTrue(first.clearHistory())
         assertTrue(history(root, "model/A").load().turns.isEmpty())
         assertEquals("一杯茶挺暖和。", history(root, "model-B").load().turns.single().reply)
         assertEquals("synthetic unrelated data", v1.readText())
         assertFalse(root.listFiles().orEmpty().any { it.readText().contains(marker) })
+    }
+
+    @Test
+    fun differentSyntheticAccountsOnTheSameModelNeverOpenOrSendEachOthersTurns() = runBlocking {
+        val root = folder.newFolder()
+        val model = "same-model"
+        val first = DialogueV2Session(historyStore = history(root, model, "synthetic-account-a"))
+        val second = DialogueV2Session(historyStore = history(root, model, "synthetic-account-b"))
+        assertTrue(first.submit("今天散步看见云。", defaults, DialogueTextEndpoint { "PRIVATE_ACCOUNT_A" }))
+        second.loadHistory()
+        assertEquals(emptyList<DialogueV2Turn>(), second.state.value.turns)
+        var calls = 0
+        val share = DialogueV2Options(useRecentContext = true)
+        assertTrue(second.submit("换个话题喝茶。", share, DialogueTextEndpoint { prompt ->
+            calls++
+            assertFalse(prompt.contains("PRIVATE_ACCOUNT_A"))
+            assertFalse(prompt.contains("今天散步看见云"))
+            "PRIVATE_ACCOUNT_B"
+        }))
+        assertEquals(1, calls)
+        assertEquals("PRIVATE_ACCOUNT_A", history(root, model, "synthetic-account-a").load().turns.single().reply)
+        assertEquals("PRIVATE_ACCOUNT_B", history(root, model, "synthetic-account-b").load().turns.single().reply)
+        assertFalse(root.listFiles().orEmpty().any { file ->
+            file.name.contains("synthetic-account") || file.readText().contains("synthetic-account")
+        })
+    }
+
+    @Test
+    fun unverifiedAccountDoesNotReadLegacyArchiveOrRestoreAnEarlierPage() = runBlocking {
+        val root = folder.newFolder()
+        val model = "legacy-model"
+        val first = DialogueV2Session(historyStore = history(root, model))
+        assertTrue(first.submit("昨晚看了电影。", defaults, DialogueTextEndpoint { "PRIVATE_LEGACY" }))
+        val legacy = File(root, dialogueFingerprint("chatgpt\u0000$model") + ".json")
+        assertTrue(root.listFiles()!!.single().renameTo(legacy))
+        val snapshot = legacy.readText()
+        assertTrue(history(root, model).load().turns.isEmpty())
+
+        fun openPage(): DialogueV2Session {
+            val store = DialogueV2History.forAccount(root, "chatgpt", model, trustedAccountId = null)
+            assertNull(store)
+            return DialogueV2Session(historyStore = store)
+        }
+        val page = openPage()
+        assertTrue(page.submit("聊聊下雨吧。", DialogueV2Options(useRecentContext = true), DialogueTextEndpoint {
+            assertFalse(it.contains("PRIVATE_LEGACY"))
+            "PAGE_ONLY"
+        }))
+        val reopened = openPage()
+        reopened.loadHistory()
+        assertTrue(reopened.state.value.turns.isEmpty())
+        assertTrue(page.clearHistory())
+        assertTrue(page.state.value.turns.isEmpty())
+        assertEquals(snapshot, legacy.readText())
+        assertEquals(listOf(legacy), root.listFiles()!!.toList())
     }
 
     @Test
@@ -141,6 +196,6 @@ class DialogueV2HistoryTest {
         assertEquals("天气闲聊 2", stored.first().user)
     }
 
-    private fun history(root: File, model: String): DialogueV2History =
-        checkNotNull(DialogueV2History.forModel(root, "chatgpt", model))
+    private fun history(root: File, model: String, account: String = "synthetic-account-a"): DialogueV2History =
+        checkNotNull(DialogueV2History.forAccount(root, "chatgpt", model, account))
 }

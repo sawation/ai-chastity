@@ -78,10 +78,13 @@ internal fun deriveDialogueReference(
     decisions: List<ExpressionPreferenceEntity>,
     now: Long,
 ): DialogueReference {
+    val scene = DialoguePolicy.choose(query)
+    if (!scene.supportsExpressionReference) return DialogueReference()
     val approved = decisions.filter { it.status == ExpressionPreferenceStatus.Approved.name }.associateBy { it.id }
     val sources = linkedMapOf<DialogueStyleHint, DialogueReferenceSource>()
     expressionPreferenceProposals(records).forEach { proposal ->
         val decision = approved[proposal.spec.id] ?: return@forEach
+        if (decision.dialogueScene != null && decision.dialogueScene != scene.name) return@forEach
         val reviewed = decision.reviewedSourceIds()
         if (decision.revision <= 0 || proposal.sourceIds.count { it in reviewed } < 3) return@forEach
         val rule = DialogueApprovedRule.entries.firstOrNull { it.key == proposal.spec.id } ?: return@forEach
@@ -89,7 +92,6 @@ internal fun deriveDialogueReference(
     }
     val approvedCount = sources.size
     val result = retrieveExpressions(records.map { ExpressionLibraryRecord(it) }, query, now)
-    val scene = DialoguePolicy.choose(query)
     result.results.forEach { sample ->
         val hints = buildList {
             if (sample.kind == ExpressionSampleKind.Negative) {
@@ -273,10 +275,9 @@ internal class DialogueV2Session(
     suspend fun clearHistory(): Boolean {
         if (!lock.tryLock()) return false
         try {
-            val store = historyStore ?: return false
             localRole?.noteActivity()
-            savedHistory = withContext(Dispatchers.IO) { store.clear() }
-            data.value = DialogueV2State(status = "已清理当前模型的本机对话。")
+            savedHistory = historyStore?.let { store -> withContext(Dispatchers.IO) { store.clear() } }
+            data.value = DialogueV2State()
             return true
         } catch (cancelled: CancellationException) {
             throw cancelled

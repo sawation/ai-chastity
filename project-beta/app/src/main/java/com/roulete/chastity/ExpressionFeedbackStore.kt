@@ -51,6 +51,7 @@ data class ExpressionPreferenceEntity(
     val sourceIds: String,
     val evidenceTotal: Int,
     val updatedAt: Long,
+    val dialogueScene: String? = null,
 )
 
 @Dao
@@ -143,6 +144,12 @@ internal val addExpressionLibrary = object : Migration(5, 6) {
             "CREATE TABLE expression_preferences (id TEXT NOT NULL PRIMARY KEY, status TEXT NOT NULL, " +
                 "revision INTEGER NOT NULL, sourceIds TEXT NOT NULL, evidenceTotal INTEGER NOT NULL, updatedAt INTEGER NOT NULL)",
         )
+    }
+}
+
+internal val addExpressionPreferenceScene = object : Migration(6, 7) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE expression_preferences ADD COLUMN dialogueScene TEXT")
     }
 }
 
@@ -279,7 +286,17 @@ internal class ExpressionFeedbackStore(context: Context) {
                 sourceIds = proposal?.let { JSONArray(it.sourceIds).toString() } ?: checkNotNull(previous).sourceIds,
                 evidenceTotal = proposal?.evidenceTotal ?: checkNotNull(previous).evidenceTotal,
                 updatedAt = System.currentTimeMillis(),
+                dialogueScene = previous?.dialogueScene,
             ))
+        }
+    }
+
+    suspend fun changePreferenceScene(id: String, expectedRevision: Int, scene: DialogueScene?) {
+        database.withTransaction {
+            val previous = checkNotNull(dao.preference(id))
+            check(previous.revision == expectedRevision) { "偏好已经更新，请重开编辑。" }
+            val edited = previous.withDialogueScene(scene, System.currentTimeMillis())
+            if (edited != previous) dao.savePreference(edited)
         }
     }
 
