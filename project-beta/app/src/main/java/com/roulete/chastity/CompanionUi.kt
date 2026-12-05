@@ -44,7 +44,9 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -84,6 +86,7 @@ internal fun CompanionChatScreen(
     val photos = remember { mutableStateListOf<Bitmap>() }
     val listState = rememberLazyListState()
     val feedbackStore = remember(context) { ExpressionFeedbackStore(context.applicationContext) }
+    var showExpressionLibrary by rememberSaveable { mutableStateOf(false) }
     val expressionTurns = remember(state.messages) {
         state.messages.indices.map { expressionTurnAt(state.messages, it) }
     }
@@ -170,8 +173,15 @@ internal fun CompanionChatScreen(
         spokenAt = last.at
         speaker.speak(last.text, TextToSpeech.QUEUE_FLUSH, null, "ruriko")
     }
+    if (showExpressionLibrary) {
+        ExpressionLibraryScreen(feedbackStore, onBack = { showExpressionLibrary = false })
+        return
+    }
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("琉璃子", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("琉璃子", Modifier.weight(1f), color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
+            TextButton(onClick = { showExpressionLibrary = true }) { Text("表达库") }
+        }
         Text("可以打字、说话，也可以发最多四张照片。聊天里的照片不会直接把任务勾掉。她出声用的是这部手机的系统语音，换手机音色就会变，不是固定的人物声。", color = Quiet, fontSize = 13.sp)
         LazyColumn(state = listState, modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             itemsIndexed(state.messages, key = { _, line -> line.id }) { index, line ->

@@ -232,8 +232,10 @@ interface BetalockerDao {
         ChatMemoryEntity::class,
         ChatMemorySuggestionEntity::class,
         ExpressionFeedbackEntity::class,
+        ExpressionLabelEntity::class,
+        ExpressionPreferenceEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 abstract class BetalockerDatabase : RoomDatabase() {
@@ -270,7 +272,7 @@ abstract class BetalockerDatabase : RoomDatabase() {
                     BetalockerDatabase::class.java,
                     "betalocker.db",
                 )
-                    .addMigrations(addChatPoints, addChatMemory, addMemorySuggestions, addExpressionFeedback)
+                    .addMigrations(addChatPoints, addChatMemory, addMemorySuggestions, addExpressionFeedback, addExpressionLibrary)
                     .allowMainThreadQueries()
                     .build()
                     .also { instance = it }

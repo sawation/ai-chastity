@@ -49,7 +49,7 @@ class ExpressionFeedbackTest {
     }
 
     @Test
-    fun invalidOrOverlappingRangesAndUnrecognizedTagsAreRejected() {
+    fun invalidOrOverlappingRangesAndMalformedTagsAreRejected() {
         val withFirst = ExpressionFeedback().withFragment(
             ExpressionFragment(0, firstSentence.length, ExpressionTone.Positive), reply,
         )
@@ -60,7 +60,7 @@ class ExpressionFeedbackTest {
             ExpressionFeedback().withFragment(ExpressionFragment(1, 2, ExpressionTone.Positive), "🧋")
         }
         assertThrows(IllegalStateException::class.java) {
-            ExpressionFeedback(negativeTags = setOf("自然口语")).validatedFor(reply)
+            ExpressionFeedback(negativeTags = setOf("跨行\n标签")).validatedFor(reply)
         }
         assertThrows(IllegalStateException::class.java) {
             ExpressionFeedback(rating = 6).validatedFor(reply)

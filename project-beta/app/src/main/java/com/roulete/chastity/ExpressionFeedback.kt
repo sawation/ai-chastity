@@ -3,6 +3,7 @@ package com.roulete.chastity
 internal const val ExpressionTextLimit = 4000
 internal const val ExpressionExcerptLimit = 600
 internal const val ExpressionFragmentLimit = 12
+internal const val ExpressionLabelLimit = 24
 
 internal enum class ExpressionTone(val label: String) {
     Positive("正面"),
@@ -36,8 +37,8 @@ internal data class ExpressionFeedback(
 
     fun validatedFor(reply: String): ExpressionFeedback {
         check(rating == null || rating in 1..5) { "评分应为 1 到 5 星。" }
-        check(positiveTags.all { it in PositiveExpressionTags } && negativeTags.all { it in NegativeExpressionTags }) {
-            "存在无法识别的评价标签。"
+        check(listOf(positiveTags, negativeTags).all { tags -> tags.size <= 48 && tags.all(::isExpressionLabel) }) {
+            "评价标签的长度或数量超出限制。"
         }
         check(note.length <= ExpressionTextLimit && rewrite.length <= ExpressionTextLimit) {
             "评价和改写各最多 $ExpressionTextLimit 字符。"
@@ -100,3 +101,17 @@ internal val NegativeExpressionTags = listOf(
     "刻意撒娇", "过度讨好", "缺乏主见", "人设崩坏", "不会接梗", "强行反问", "表达重复", "情绪不连贯",
     "不合时宜地进行学习监督", "过度揣测用户心理", "不必要的免责声明", "像在扮演角色，而不像角色本人说话",
 )
+
+internal fun isExpressionLabel(label: String): Boolean =
+    label.isNotBlank() && label == label.trim() && label.length <= ExpressionLabelLimit &&
+        label.none(Char::isISOControl)
+
+internal fun ExpressionTone.builtInTags(): List<String> = when (this) {
+    ExpressionTone.Positive -> PositiveExpressionTags
+    ExpressionTone.Negative -> NegativeExpressionTags
+}
+
+internal fun ExpressionFeedback.tags(tone: ExpressionTone): Set<String> = when (tone) {
+    ExpressionTone.Positive -> positiveTags
+    ExpressionTone.Negative -> negativeTags
+}

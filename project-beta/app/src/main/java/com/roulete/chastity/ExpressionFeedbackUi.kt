@@ -17,6 +17,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,6 +38,7 @@ internal fun ExpressionFeedbackDialog(
     previousTurn: ExpressionTurn?,
     store: ExpressionFeedbackStore,
     onClose: () -> Unit,
+    existingOnly: Boolean = false,
 ) {
     var draft by remember(turn.messageId) { mutableStateOf<ExpressionFeedback?>(null) }
     var hasSavedFeedback by remember(turn.messageId) { mutableStateOf(false) }
@@ -45,6 +47,9 @@ internal fun ExpressionFeedbackDialog(
     var loadFailed by remember(turn.messageId) { mutableStateOf(false) }
     var error by remember(turn.messageId) { mutableStateOf<String?>(null) }
     var confirmWithdrawal by remember(turn.messageId) { mutableStateOf(false) }
+    var newLabelTone by remember(turn.messageId) { mutableStateOf<ExpressionTone?>(null) }
+    val labelFlow = remember(store) { store.observeLabels() }
+    val labels by labelFlow.collectAsState(initial = emptyList())
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(turn.messageId, store) {
@@ -69,7 +74,7 @@ internal fun ExpressionFeedbackDialog(
                 if (withdraw) {
                     store.withdraw(turn.messageId)
                 } else {
-                    store.save(turn, previousTurn, feedback)
+                    store.save(turn, previousTurn, feedback, existingOnly = existingOnly)
                 }
                 onClose()
             } catch (cancelled: CancellationException) {
@@ -98,6 +103,18 @@ internal fun ExpressionFeedbackDialog(
         return
     }
 
+    newLabelTone?.let { tone ->
+        ExpressionLabelDialog(tone, store, onClose = { newLabelTone = null }) { label ->
+            draft = draft?.let { feedback ->
+                when (tone) {
+                    ExpressionTone.Positive -> feedback.copy(positiveTags = feedback.positiveTags + label)
+                    ExpressionTone.Negative -> feedback.copy(negativeTags = feedback.negativeTags + label)
+                }
+            }
+            newLabelTone = null
+        }
+        return
+    }
     val feedback = draft
     AlertDialog(
         onDismissRequest = { if (!busy) onClose() },
@@ -136,11 +153,20 @@ internal fun ExpressionFeedbackDialog(
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    ExpressionTagChoices("正面标签", PositiveExpressionTags, feedback.positiveTags, !busy) {
-                        draft = feedback.copy(positiveTags = it)
-                    }
-                    ExpressionTagChoices("负面标签", NegativeExpressionTags, feedback.negativeTags, !busy) {
-                        draft = feedback.copy(negativeTags = it)
+                    ExpressionTone.entries.forEach { tone ->
+                        val selected = feedback.tags(tone)
+                        ExpressionTagChoices(
+                            "${tone.label}标签",
+                            (tone.builtInTags() + labels.forTone(tone) + selected).distinct(),
+                            selected,
+                            !busy,
+                            onAdd = { newLabelTone = tone },
+                        ) { tags ->
+                            draft = when (tone) {
+                                ExpressionTone.Positive -> feedback.copy(positiveTags = tags)
+                                ExpressionTone.Negative -> feedback.copy(negativeTags = tags)
+                            }
+                        }
                     }
                     OutlinedTextField(
                         value = selection,
@@ -234,6 +260,7 @@ private fun ExpressionTagChoices(
     tags: List<String>,
     selected: Set<String>,
     enabled: Boolean,
+    onAdd: () -> Unit,
     onChange: (Set<String>) -> Unit,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -250,6 +277,7 @@ private fun ExpressionTagChoices(
                     enabled = enabled,
                 )
             }
+            TextButton(enabled = enabled, onClick = onAdd) { Text("新增标签") }
         }
     }
 }
