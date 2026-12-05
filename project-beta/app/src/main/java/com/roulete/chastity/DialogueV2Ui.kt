@@ -24,12 +24,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -51,11 +58,15 @@ internal fun DialogueV2Screen(
             }
         }
     }
-    val session = remember(context) {
+    val localRole = remember(context) {
+        DialogueRoleSession(DialogueRoleRepository(File(context.noBackupFilesDir, "dialogue-v2-role.json")))
+    }
+    val session = remember(context, localRole) {
         val feedbackStore = ExpressionFeedbackStore(context)
-        DialogueV2Session(feedbackStore::dialogueReference)
+        DialogueV2Session(localRole, feedbackStore::dialogueReference)
     }
     val state by session.state.collectAsState()
+    val roleState by localRole.state.collectAsState()
     val scope = rememberCoroutineScope()
     val scrolling = rememberLazyListState()
     var draft by remember { mutableStateOf("") }
@@ -63,6 +74,28 @@ internal fun DialogueV2Screen(
     var useExpressionReference by remember { mutableStateOf(false) }
     var contextOptionsOpen by remember { mutableStateOf(false) }
     var diagnosticsOpen by remember { mutableStateOf(false) }
+    var roleSettingsOpen by remember { mutableStateOf(false) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val reminderEnabled = roleState.local?.reminder?.enabled == true
+    val conversationIdle by rememberUpdatedState(!state.busy && draft.isBlank())
+
+    LaunchedEffect(localRole, roleSettingsOpen) { localRole.load() }
+    LaunchedEffect(localRole, lifecycle, reminderEnabled, roleSettingsOpen) {
+        if (reminderEnabled && !roleSettingsOpen) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                localRole.noteActivity()
+                while (isActive) {
+                    localRole.tick(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED), conversationIdle)
+                    delay(15_000L)
+                }
+            }
+        }
+    }
+
+    if (roleSettingsOpen) {
+        DialogueRoleScreen(localRole, onBack = { roleSettingsOpen = false })
+        return
+    }
 
     BackHandler(onBack = onBack)
     LaunchedEffect(state.turns) {
@@ -74,10 +107,22 @@ internal fun DialogueV2Screen(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Text("纯文字对话 V2", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+            TextButton(enabled = !state.busy, onClick = {
+                localRole.noteActivity()
+                roleSettingsOpen = true
+            }) { Text("角色设置") }
             TextButton(onClick = onBack) { Text("返回 V1") }
         }
         Text("会话仅在此页面保留。离开后清空。", style = MaterialTheme.typography.bodySmall)
         unavailable?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        roleState.notice?.let { notice ->
+            Card(Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(notice.wording, modifier = Modifier.weight(1f))
+                    TextButton(onClick = localRole::dismissReminder) { Text("关闭提醒") }
+                }
+            }
+        }
         LazyColumn(
             state = scrolling,
             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -144,6 +189,13 @@ internal fun DialogueV2Screen(
                 if (diagnostics.hints.isNotEmpty()) {
                     Text("风格参考：${diagnostics.hints.joinToString("、") { it.label }}", style = MaterialTheme.typography.bodySmall)
                 }
+                diagnostics.roleTone?.let {
+                    Text("模拟语气：${it.label}", style = MaterialTheme.typography.bodySmall)
+                }
+                if (diagnostics.growthHints.isNotEmpty()) {
+                    Text("成长风格：${diagnostics.growthHints.joinToString("、") { it.label }}", style = MaterialTheme.typography.bodySmall)
+                }
+                roleState.error?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 diagnostics.reference?.let { reference ->
                     Text(
                         "本地评价 ${reference.relatedRecords}/${reference.eligibleRecords} 条相关 · " +
@@ -163,7 +215,12 @@ internal fun DialogueV2Screen(
         state.status?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         OutlinedTextField(
             value = draft,
-            onValueChange = { if (it.length <= DialogueV2InputLimit) draft = it },
+            onValueChange = {
+                if (it.length <= DialogueV2InputLimit) {
+                    draft = it
+                    localRole.noteActivity()
+                }
+            },
             label = { Text("文字消息") },
             supportingText = { Text("${draft.length}/$DialogueV2InputLimit") },
             maxLines = 3,

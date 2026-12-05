@@ -100,6 +100,8 @@ internal data class DialoguePromptDiagnostics(
     val hints: List<DialogueStyleHint>,
     val reference: DialogueReference?,
     val candidate: Boolean,
+    val roleTone: DialogueRoleTone?,
+    val growthHints: List<DialogueStyleHint>,
 )
 
 internal data class DialoguePrompt(val text: String, val diagnostics: DialoguePromptDiagnostics)
@@ -119,6 +121,7 @@ internal object DialoguePromptBuilder {
         reference: DialogueReference?,
         budget: Int = DialogueV2PromptLimit,
         candidate: Boolean = false,
+        role: DialogueRoleGuidance = DialogueRoleGuidance(),
     ): DialoguePrompt {
         val scene = DialoguePolicy.choose(input)
         val candidateGuidance = if (candidate) "\n请为当前话语给出一个可以独立使用的另一种文字回复。" else ""
@@ -126,9 +129,13 @@ internal object DialoguePromptBuilder {
         val current = "\n当前用户：${JSONObject.quote(input)}"
         require(required.length + current.length <= budget)
         var room = budget - required.length - current.length
+        val tone = role.tone?.takeIf { scene.concise && toneLine(it).length <= room }
+        if (tone != null) room -= toneLine(tone).length
+        val growth = if (scene.supportsExpressionReference) role.growth else emptyList()
         val hints = buildList {
             if (scene.supportsExpressionReference) {
-                reference?.hints.orEmpty().distinct().take(PromptHintLimit).forEach { hint ->
+                val limit = PromptHintLimit - if (tone == null) 0 else 1
+                (growth + reference?.hints.orEmpty()).distinct().take(limit).forEach { hint ->
                     val cost = hintLine(hint).length
                     if (cost <= room) {
                         room -= cost
@@ -159,14 +166,19 @@ internal object DialoguePromptBuilder {
         }
         val text = buildString {
             append(required)
+            if (tone != null) append(toneLine(tone))
             hints.forEach { append(hintLine(it)) }
             recent.asReversed().forEach(::append)
             append(current)
         }
-        return DialoguePrompt(text, DialoguePromptDiagnostics(scene, text.length, budget, recent.size, hints, reference, candidate))
+        return DialoguePrompt(
+            text,
+            DialoguePromptDiagnostics(scene, text.length, budget, recent.size, hints, reference, candidate, tone, hints.filter { it in growth }),
+        )
     }
 
     private fun hintLine(hint: DialogueStyleHint): String = "\n语气参考：${hint.guidance}"
+    private fun toneLine(tone: DialogueRoleTone): String = "\n当前表达：${tone.guidance}"
 
     private fun String.excerpt(): String {
         val end = if (getOrNull(HistoryLineLimit)?.isLowSurrogate() == true) HistoryLineLimit - 1 else HistoryLineLimit
@@ -195,6 +207,7 @@ internal data class DialogueV2State(
 )
 
 internal class DialogueV2Session(
+    private val localRole: DialogueRoleSession? = null,
     private val loadReference: suspend (String) -> DialogueReference = { DialogueReference() },
 ) {
     private val lock = Mutex()
@@ -215,6 +228,7 @@ internal class DialogueV2Session(
             if (index !in latest.versions.indices || index == latest.selectedVersion) return
             val earlier = current.turns.dropLast(1)
             val chosen = latest.copy(selectedVersion = index)
+            localRole?.noteActivity()
             data.value = current.copy(
                 turns = earlier + chosen,
                 styleFlags = styleFlags(chosen.reply, DialoguePolicy.choose(chosen.user), earlier),
@@ -227,6 +241,7 @@ internal class DialogueV2Session(
 
     private suspend fun request(text: String?, options: DialogueV2Options, endpoint: DialogueTextEndpoint?): Boolean {
         if (!lock.tryLock()) return false
+        var started = false
         try {
             val current = data.value
             val candidate = text == null
@@ -248,6 +263,8 @@ internal class DialogueV2Session(
             data.value = current.copy(
                 busy = true, status = null, diagnostics = null, styleFlags = emptySet(), referenceUnavailable = false,
             )
+            started = true
+            localRole?.noteActivity()
             val scene = DialoguePolicy.choose(input)
             val reference = if (options.useExpressionReference && scene.supportsExpressionReference) {
                 try {
@@ -260,7 +277,10 @@ internal class DialogueV2Session(
                 }
             } else null
             val history = if (candidate) current.turns.dropLast(1) else current.turns
-            val request = DialoguePromptBuilder.build(input, history, options.useRecentContext, reference, candidate = candidate)
+            val role = localRole?.guidance(scene) ?: DialogueRoleGuidance()
+            val request = DialoguePromptBuilder.build(
+                input, history, options.useRecentContext, reference, candidate = candidate, role = role,
+            )
             data.value = data.value.copy(diagnostics = request.diagnostics)
             val reply = checkNotNull(endpoint).completeText(request.text).trim()
             if (reply.length > DialogueV2ReplyLimit || !DialogueTextBoundary.acceptsReply(reply)) {
@@ -277,6 +297,7 @@ internal class DialogueV2Session(
                     styleFlags = styleFlags(latest.reply, scene, history),
                 )
             } else {
+                localRole?.recordCompletedTurn(scene)
                 data.value = data.value.copy(
                     turns = (current.turns + DialogueV2Turn(input, reply)).takeLast(MaxLocalTurns),
                     styleFlags = styleFlags(reply, scene, history),
@@ -289,6 +310,7 @@ internal class DialogueV2Session(
             data.value = data.value.copy(status = "V2 本次未完成，请检查模型设置后手动重试。")
             return false
         } finally {
+            if (started) localRole?.noteActivity()
             data.value = data.value.copy(busy = false)
             lock.unlock()
         }
