@@ -253,6 +253,7 @@ internal data class HistoryEntry(
     val kind: String,
     val rarity: String? = null,
     val timestampMillis: Long = System.currentTimeMillis(),
+    val pointsDelta: Int = 0,
 )
 
 internal data class ProofCheck(
@@ -375,6 +376,8 @@ internal data class AppState(
     val pendingExtensionMinutes: Int = 0,
     val timeBudgetDay: String = "",
     val timeBudgetUsed: Int = 0,
+    val chatPointsBudgetDay: String = "",
+    val chatPointsBudgetUsed: Int = 0,
     val vaultGrantUntil: Long = 0L,
 )
 
@@ -5512,6 +5515,19 @@ internal object AppStore {
     }
 
     fun save(context: Context, state: AppState) {
+        val database = BetalockerDatabase.get(context)
+        val dao = database.dao()
+        database.runInTransaction {
+            dao.insertMeta(state.toMetaEntity())
+            dao.clearMissions()
+            dao.insertMissions(state.tasks.map { it.toEntity() })
+            dao.clearHistory()
+            dao.insertHistory(state.history.take(150).map { it.toEntity() })
+            dao.clearProofLogs()
+            dao.insertProofLogs(state.proofHistory.take(80).map { it.toEntity() })
+            dao.clearTokenTransactions()
+            dao.insertTokenTransactions(tokenTransactionsFromHistory(state.history))
+        }
         context.getSharedPreferences(Prefs, Context.MODE_PRIVATE)
             .edit()
             .putString(GeminiApiKey, state.geminiApiKey)
@@ -5519,17 +5535,6 @@ internal object AppStore {
             .putString(ProofSubjectKey, state.proofSubject)
             .putString(StateKey, state.toLegacyJson())
             .apply()
-
-        val dao = BetalockerDatabase.get(context).dao()
-        dao.insertMeta(state.toMetaEntity())
-        dao.clearMissions()
-        dao.insertMissions(state.tasks.map { it.toEntity() })
-        dao.clearHistory()
-        dao.insertHistory(state.history.take(150).map { it.toEntity() })
-        dao.clearProofLogs()
-        dao.insertProofLogs(state.proofHistory.take(80).map { it.toEntity() })
-        dao.clearTokenTransactions()
-        dao.insertTokenTransactions(tokenTransactionsFromHistory(state.history))
     }
 
     private fun seedState(): AppState = AppState(
@@ -5582,6 +5587,8 @@ internal object AppStore {
             pendingExtensionMinutes = legacy?.optInt("pendingExtensionMinutes", 0) ?: 0,
             timeBudgetDay = legacy?.optString("timeBudgetDay", "") ?: "",
             timeBudgetUsed = legacy?.optInt("timeBudgetUsed", 0) ?: 0,
+            chatPointsBudgetDay = meta.chatPointsBudgetDay,
+            chatPointsBudgetUsed = meta.chatPointsBudgetUsed,
             vaultGrantUntil = legacy?.optLong("vaultGrantUntil", 0L) ?: 0L,
             proofChecksEnabled = meta.proofChecksEnabled,
             proofCheck = meta.proofCheckJson?.let(::proofCheckFromJson),
@@ -5636,6 +5643,7 @@ internal object AppStore {
                     kind = entry.getString("kind"),
                     rarity = entry.optString("rarity").ifBlank { null },
                     timestampMillis = entry.getLong("timestampMillis"),
+                    pointsDelta = entry.optInt("pointsDelta", 0),
                 )
             },
             discreetMode = root.optBoolean("discreetMode", false),
@@ -5653,6 +5661,8 @@ internal object AppStore {
             pendingExtensionMinutes = root.optInt("pendingExtensionMinutes", 0),
             timeBudgetDay = root.optString("timeBudgetDay", ""),
             timeBudgetUsed = root.optInt("timeBudgetUsed", 0),
+            chatPointsBudgetDay = root.optString("chatPointsBudgetDay", ""),
+            chatPointsBudgetUsed = root.optInt("chatPointsBudgetUsed", 0),
             vaultGrantUntil = root.optLong("vaultGrantUntil", 0L),
             proofChecksEnabled = root.optBoolean("proofChecksEnabled", false),
             proofChancePercentPerHour = root.optInt("proofChancePercentPerHour", 8).coerceIn(0, 100),
@@ -5719,6 +5729,7 @@ private fun AppState.toLegacyJson(): String = JSONObject().apply {
                     .put("minutesDelta", entry.minutesDelta)
                     .put("kind", entry.kind)
                     .put("timestampMillis", entry.timestampMillis)
+                    .put("pointsDelta", entry.pointsDelta)
                 entry.rarity?.let { entryJson.put("rarity", it) }
                 put(entryJson)
             }
@@ -5765,6 +5776,8 @@ private fun AppState.toLegacyJson(): String = JSONObject().apply {
     put("pendingExtensionMinutes", pendingExtensionMinutes)
     put("timeBudgetDay", timeBudgetDay)
     put("timeBudgetUsed", timeBudgetUsed)
+    put("chatPointsBudgetDay", chatPointsBudgetDay)
+    put("chatPointsBudgetUsed", chatPointsBudgetUsed)
     put("vaultGrantUntil", vaultGrantUntil)
     proofCheck?.let { put("proofCheck", JSONObject(it.toJsonString())) }
 }.toString()
@@ -5792,6 +5805,8 @@ private fun AppState.toMetaEntity(): AppMetaEntity =
         null,
         2,
         0,
+        chatPointsBudgetDay,
+        chatPointsBudgetUsed,
     )
 
 private fun DailyTask.toEntity(): MissionEntity =
@@ -5829,6 +5844,7 @@ private fun HistoryEntry.toEntity(): HistoryEntity =
         kind = kind,
         rarity = rarity,
         timestampMillis = timestampMillis,
+        pointsDelta = pointsDelta,
     )
 
 private fun HistoryEntity.toHistoryEntry(): HistoryEntry =
@@ -5840,6 +5856,7 @@ private fun HistoryEntity.toHistoryEntry(): HistoryEntry =
         kind = kind,
         rarity = rarity,
         timestampMillis = timestampMillis,
+        pointsDelta = pointsDelta,
     )
 
 private fun ProofLog.toEntity(): ProofLogEntity =
@@ -5894,6 +5911,7 @@ private fun tokenTransactionsFromHistory(history: List<HistoryEntry>): List<Toke
             ?.drop(1)
             ?.firstNotNullOfOrNull { it.toIntOrNull() }
         val delta = when {
+            entry.pointsDelta != 0 -> entry.pointsDelta
             earned != null -> earned
             spent != null -> -spent
             else -> null

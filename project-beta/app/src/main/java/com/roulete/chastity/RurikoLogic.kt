@@ -112,6 +112,7 @@ internal object RurikoLogic {
             """{"type":"assign_task","title":"简短任务","difficulty":"easy|medium|hard|hardcore"}""",
             """{"type":"cancel_task","id":"记录里的 id"}""",
             """{"type":"adjust_minutes","minutes":30,"reason":"短理由"}""",
+            """{"type":"adjust_points","delta":3,"reason":"具体表现和理由"}""",
             """{"type":"grant_view","reason":"短理由"}""",
         )
         if ("relationship" in routed) lines += """{"type":"remember","scope":"relationship","text":"一句相关的事"}"""

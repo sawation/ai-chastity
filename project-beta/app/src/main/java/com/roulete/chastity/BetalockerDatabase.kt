@@ -1,6 +1,7 @@
 package com.roulete.chastity
 
 import android.content.Context
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -10,6 +11,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Entity(tableName = "app_meta")
 data class AppMetaEntity(
@@ -34,6 +37,8 @@ data class AppMetaEntity(
     val prejacMediaType: String?,
     val prejacRoundMinutes: Int,
     val prejacFailures: Int,
+    @ColumnInfo(defaultValue = "''") val chatPointsBudgetDay: String = "",
+    @ColumnInfo(defaultValue = "0") val chatPointsBudgetUsed: Int = 0,
 )
 
 @Entity(tableName = "missions")
@@ -58,6 +63,7 @@ data class HistoryEntity(
     val kind: String,
     val rarity: String?,
     val timestampMillis: Long,
+    @ColumnInfo(defaultValue = "0") val pointsDelta: Int = 0,
 )
 
 @Entity(tableName = "proof_logs")
@@ -133,7 +139,7 @@ interface BetalockerDao {
         ProofLogEntity::class,
         TokenTransactionEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class BetalockerDatabase : RoomDatabase() {
@@ -141,6 +147,13 @@ abstract class BetalockerDatabase : RoomDatabase() {
 
     companion object {
         @Volatile private var instance: BetalockerDatabase? = null
+        private val addChatPoints = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE app_meta ADD COLUMN chatPointsBudgetDay TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE app_meta ADD COLUMN chatPointsBudgetUsed INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE history_entries ADD COLUMN pointsDelta INTEGER NOT NULL DEFAULT 0")
+            }
+        }
 
         fun get(context: Context): BetalockerDatabase =
             instance ?: synchronized(this) {
@@ -149,6 +162,7 @@ abstract class BetalockerDatabase : RoomDatabase() {
                     BetalockerDatabase::class.java,
                     "betalocker.db",
                 )
+                    .addMigrations(addChatPoints)
                     .allowMainThreadQueries()
                     .build()
                     .also { instance = it }

@@ -103,6 +103,39 @@ internal fun AppState.acceptReply(
 private fun AppState.applyActions(context: Context, actions: JSONArray, now: Long, effects: ReplyEffects): AppState {
     var next = this
     val notes = mutableListOf<String>()
+    fun libraryItems(json: String): JSONArray =
+        runCatching { JSONObject(json).optJSONArray("items") }.getOrNull() ?: JSONArray()
+
+    val rewardItems by lazy { libraryItems(RurikoStore.body(context, "config:reward")) }
+    val punishmentLibrary by lazy { RurikoStore.body(context, "config:punishment") }
+    val punishmentItems by lazy { libraryItems(punishmentLibrary) }
+
+    fun enabledItem(items: JSONArray, id: String): JSONObject? {
+        for (index in 0 until items.length()) {
+            val item = items.optJSONObject(index) ?: continue
+            if (item.optString("id") == id && item.optBoolean("enabled")) return item
+        }
+        return null
+    }
+
+    var pointNote: String? = null
+    fun changePoints(delta: Int, reason: String) {
+        if (pointNote != null || delta == 0 || reason.isBlank()) return
+        val library = if (delta > 0) rewardItems else punishmentItems
+        if (enabledItem(library, "points") == null) {
+            pointNote = if (delta > 0) "积分奖励未启用。" else "聊天扣分未启用。"
+            return
+        }
+        val updated = next.applyChatPoints(delta, reason, now)
+        if (updated === next) {
+            pointNote = if (next.chatPointsRemaining(now) == 0) "今天的聊天奖扣分额度已用完。"
+            else "当前余额无法执行这笔积分调整。"
+            return
+        }
+        next = updated
+        pointNote = "${next.history.first().detail} 今日还可变动 ${next.chatPointsRemaining(now)} 点。"
+    }
+
     for (index in 0 until actions.length()) {
         val action = actions.optJSONObject(index) ?: continue
         when (action.optString("type")) {
@@ -144,6 +177,11 @@ private fun AppState.applyActions(context: Context, actions: JSONArray, now: Lon
                 )
                 notes += "锁定时间${if (applied > 0) "增加" else "减少"}了 ${kotlin.math.abs(applied)} 分钟。"
             }
+            "adjust_points" -> {
+                val delta = (action.opt("delta") as? Number)?.toString()?.toIntOrNull() ?: continue
+                val reason = action.opt("reason") as? String ?: continue
+                changePoints(delta, reason)
+            }
             "grant_view" -> {
                 next = next.copy(vaultGrantUntil = now + VaultViewMillis)
                 notes += "她允许你看一张收藏，十分钟内有效，看过一次就收回。"
@@ -181,36 +219,30 @@ private fun AppState.applyActions(context: Context, actions: JSONArray, now: Lon
                 }
                 val used = RurikoStore.physicalUsedToday(context, now)
                 val verdict = RurikoLogic.validatePunishment(
-                    RurikoStore.body(context, "config:punishment"),
+                    punishmentLibrary,
                     choices,
                     used.first,
                     used.second,
                 )
-                if (verdict.assigned.isNotEmpty()) RurikoStore.addPunishments(context, verdict.assigned)
-                notes += verdict.note
+                val otherPunishments = verdict.assigned.filter { it.id != "points" }
+                if (otherPunishments.isNotEmpty()) RurikoStore.addPunishments(context, otherPunishments)
+                val points = verdict.assigned.firstOrNull { it.id == "points" }
+                if (otherPunishments.isNotEmpty() || points == null) notes += verdict.note
+                if (points != null) {
+                    changePoints(-points.amount, action.optString("reason").ifBlank { "本轮的违规表现" })
+                }
             }
             "grant_reward" -> {
                 val id = action.optString("id")
-                val library = runCatching { JSONObject(RurikoStore.body(context, "config:reward")) }.getOrNull()
-                val items = library?.optJSONArray("items") ?: JSONArray()
-                var enabled = false
-                var rewardName = id
-                for (itemIndex in 0 until items.length()) {
-                    val item = items.optJSONObject(itemIndex) ?: continue
-                    if (item.optString("id") == id && item.optBoolean("enabled")) {
-                        enabled = true
-                        rewardName = item.optString("name")
-                    }
-                }
-                if (!enabled) {
+                val reward = enabledItem(rewardItems, id)
+                if (reward == null) {
                     notes += "这个奖励没有启用，没有发放。"
                 } else if (id == "points") {
-                    next = next.copy(betaTokens = next.betaTokens + 5)
-                    notes += "奖励了 5 Beta 点。"
+                    changePoints(ChatPointsPerReply, action.optString("reason").ifBlank { "本轮表现值得奖励" })
                 } else if (id == "image") {
                     notes += "图片奖励要等她给出画面，并且你确认之后才会画。"
                 } else {
-                    notes += "奖励已记下：$rewardName"
+                    notes += "奖励已记下：${reward.optString("name")}"
                 }
             }
             "generate_character_image" -> {
@@ -223,18 +255,20 @@ private fun AppState.applyActions(context: Context, actions: JSONArray, now: Lon
             }
         }
     }
-    if (notes.isEmpty()) return next
-    val line = ChatLine("event", notes.joinToString(" "), now)
+    val feedback = (notes + listOfNotNull(pointNote)).joinToString(" ")
+    if (feedback.isEmpty()) return next
+    val line = ChatLine("event", feedback, now)
+    val history = if (notes.isEmpty()) next.history else listOf(
+        HistoryEntry(
+            title = "琉璃子的决定",
+            detail = notes.joinToString(" "),
+            minutesDelta = 0,
+            kind = "chat",
+        ),
+    ) + next.history
     return next.copy(
         messages = (next.messages + line).takeLast(40),
-        history = listOf(
-            HistoryEntry(
-                title = "琉璃子的决定",
-                detail = notes.joinToString(" "),
-                minutesDelta = 0,
-                kind = "chat",
-            ),
-        ) + next.history,
+        history = history,
     )
 }
 
@@ -298,13 +332,16 @@ internal fun chatPrompt(context: Context, state: AppState, userText: String, ima
         }
         "$who：${line.text}"
     }
+    val recentPoints = state.history.asSequence().filter { it.kind == ChatPointsHistoryKind }.take(5)
+        .joinToString("；") { "${todayLabel(it.timestampMillis)} ${it.detail}" }
     return """
         $persona
 
         你现在在 betalocker 里和波奇聊天。下面的记录由软件提供，是事实。不要改写它们，也不要声称自己已经改了锁或任务。
-        软件只执行你在回复最后给出的 JSON。没有这段 JSON，锁定时间、任务和收藏都不会变化。
+        软件只执行你在回复最后给出的 JSON。积分、锁定时间、任务和收藏的实际变动以软件记录为准。
         一次最多加减 $PerMessageMinutes 分钟，当天合计最多 $DailyMinutes 分钟。你不能把剩余时间减到 $MinimumRemainingMinutes 分钟以下，也不能靠聊天直接开锁。
         你不能在聊天里把任务标成完成。波奇要在任务页把照片交给软件，那一次才算验收。聊天里的照片只用来说话。
+        聊天奖扣分用 adjust_points。正数奖励，负数扣分。根据本轮有具体依据的实际表现决定，写明原因；聊天请求、承诺、玩笑或重复提到已经结算的事不能当作新的依据。加扣合计每日本机上限 $ChatPointsPerDay 点，每条回复最多一笔且最多 $ChatPointsPerReply 点。任务页已发放的完成奖励不重复结算。没有确切依据就不调整。
         紧急解锁是手机上的按钮，三天一次，你不能阻止。发生之后，记录里会写出来。
         收藏里的原图不会自动给你。你可以给一次观看资格。
         先写给波奇看的话。最后另起一行，只放一个 json 代码块，格式固定为 {"actions":[]}。
@@ -315,6 +352,8 @@ internal fun chatPrompt(context: Context, state: AppState, userText: String, ima
         当前记录：
         剩余分钟：$remaining
         Beta 点：${state.betaTokens}
+        今日剩余聊天奖扣分额度：${state.chatPointsRemaining(now)} 点
+        最近已结算的聊天积分：${recentPoints.ifEmpty { "无" }}
         下次锁定会追加的分钟：${state.pendingExtensionMinutes}
         今日已经调整的分钟：${if (state.timeBudgetDay == todayKey()) state.timeBudgetUsed else 0}
         未完成任务：$openTasks
