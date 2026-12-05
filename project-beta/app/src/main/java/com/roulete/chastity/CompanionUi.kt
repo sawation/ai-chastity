@@ -427,7 +427,7 @@ internal fun ChatGptLoginPanel(
     var confirmed by remember { mutableStateOf(ChatGptSubscription.confirmed(context)) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(status, color = Quiet, fontSize = 13.sp)
-        Text("登录会打开浏览器。批准后手机会自己收回授权，不需要电脑开着。", color = Quiet, fontSize = 12.sp)
+        Text("在浏览器批准授权后，按返回键回到 Project Beta。", color = Quiet, fontSize = 12.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(enabled = !busy, onClick = {
                 busy = true

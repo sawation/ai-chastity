@@ -5,6 +5,8 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+val siwcPreview = providers.gradleProperty("siwcPreview").map(String::toBoolean).orElse(false)
+
 android {
     namespace = "com.roulete.chastity"
     compileSdk = 35
@@ -15,6 +17,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        manifestPlaceholders["launcherLabel"] = "@string/app_name"
         buildConfigField("boolean", "ENABLE_DEBUG_TOOLS", "false")
     }
 
@@ -28,7 +31,8 @@ android {
     buildTypes {
         debug {
             buildConfigField("boolean", "ENABLE_DEBUG_TOOLS", "true")
-            applicationIdSuffix = ".debug"
+            applicationIdSuffix = if (siwcPreview.get()) ".siwcpreview" else ".debug"
+            if (siwcPreview.get()) manifestPlaceholders["launcherLabel"] = "Project Beta SIWC"
         }
         release {
             buildConfigField("boolean", "ENABLE_DEBUG_TOOLS", "false")
@@ -62,6 +66,7 @@ dependencies {
 
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.browser:browser:1.8.0")
     implementation("androidx.compose.animation:animation")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material:material-icons-extended")

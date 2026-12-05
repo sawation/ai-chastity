@@ -1,17 +1,23 @@
 package com.roulete.chastity
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Base64
+import androidx.browser.customtabs.CustomTabsClient
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.math.BigInteger
 import java.net.HttpURLConnection
-import java.net.ServerSocket
 import java.net.URL
 import java.net.URLEncoder
 import java.security.KeyFactory
@@ -32,7 +38,6 @@ internal object ChatGptSubscription {
     private const val Refresh = "refresh"
     private const val Access = "access"
     private const val ExpiresAt = "expires_at"
-    private const val Subject = "subject"
     private const val Host = "host"
     private const val Model = "model"
     private const val Effort = "effort"
@@ -72,7 +77,7 @@ internal object ChatGptSubscription {
         if (host != null) store.edit().putString(Host, host).apply()
     }
 
-    fun signIn(context: Context) {
+    suspend fun signIn(context: Context) {
         val store = prefs(context)
         val host = store.getString(Host, null) ?: "urn:uuid:${UUID.randomUUID()}".also {
             store.edit().putString(Host, it).apply()
@@ -82,9 +87,49 @@ internal object ChatGptSubscription {
         val verifier = nonce()
         val challenge = base64Url(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII)))
         val knownClient = store.getString(ClientId, null)?.takeIf { clientPattern.matches(it) }
-        val server = ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
-        server.soTimeout = 4 * 60 * 1000
-        val redirect = "http://127.0.0.1:${server.localPort}/auth/callback"
+        val (redirect, callback) = SiwcLoopback().use { listener ->
+            withContext(Dispatchers.Main) {
+                openSignInPage(context, authorizationUrl(listener.redirectUri, knownClient, host, state, nonce, challenge))
+            }
+            listener.redirectUri to listener.await(state)
+        }
+        if (callback.error != null) throw IllegalStateException("ChatGPT 授权未完成，请返回设置后重试。")
+        val code = callback.code
+        val client = callback.clientId ?: knownClient.orEmpty()
+        if (code.isNullOrBlank() || code.length > 4096 || !clientPattern.matches(client)) {
+            throw IllegalStateException("ChatGPT 没有返回完整的授权码。")
+        }
+        if (knownClient != null && client != knownClient) {
+            throw IllegalStateException("ChatGPT 返回的客户端与本次授权不一致。")
+        }
+        val token = postForm(
+            "$Issuer/api/accounts/oauth/token",
+            mapOf(
+                "grant_type" to "authorization_code",
+                "client_id" to client,
+                "code" to code,
+                "code_verifier" to verifier,
+                "redirect_uri" to redirect,
+                "resource" to Resource,
+            ),
+        )
+        if (token.first !in 200..299) {
+            throw IllegalStateException("ChatGPT 换票失败（${failure(token.first, token.second)}）")
+        }
+        val json = JSONObject(token.second)
+        val identity = json.optString("id_token")
+        verifyIdentity(identity, nonce, client)
+        saveSession(context, client, json, requireScope = true)
+    }
+
+    private fun authorizationUrl(
+        redirect: String,
+        knownClient: String?,
+        host: String,
+        state: String,
+        nonce: String,
+        challenge: String,
+    ): String {
         val query = linkedMapOf(
             "client_id" to (knownClient ?: "dynamic_agent_client"),
             "response_type" to "code",
@@ -98,51 +143,27 @@ internal object ChatGptSubscription {
             "ext_agent_host_id" to host,
         )
         if (knownClient == null) query["agent_name_hint"] = "betalocker"
-        val url = "$Issuer/api/accounts/authorize?" + query.entries.joinToString("&") { (key, value) ->
+        return "$Issuer/api/accounts/authorize?" + query.entries.joinToString("&") { (key, value) ->
             "${URLEncoder.encode(key, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}"
         }
-        android.os.Handler(android.os.Looper.getMainLooper()).post {
-            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    private fun openSignInPage(context: Context, url: String) {
+        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+        val browsers = context.packageManager.queryIntentActivities(browserIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            .map { it.activityInfo.packageName }
+        val browser = CustomTabsClient.getPackageName(context, browsers)
+            ?: throw IllegalStateException("请启用支持自定义标签页的浏览器，然后重新登录 ChatGPT。")
+        val tab = CustomTabsIntent.Builder()
+            .setSendToExternalDefaultHandlerEnabled(false)
+            .build()
+        tab.intent.setPackage(browser)
+        try {
+            tab.launchUrl(context, Uri.parse(url))
+        } catch (_: ActivityNotFoundException) {
+            throw IllegalStateException("无法打开登录浏览器，请检查浏览器设置后重试。")
         }
-        val callback = try {
-            server.accept().use { socket ->
-                val request = socket.getInputStream().bufferedReader().readLine().orEmpty()
-                val path = request.substringAfter(' ').substringBefore(' ')
-                val response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n可以回到 betalocker 了。"
-                socket.getOutputStream().write(response.toByteArray())
-                path
-            }
-        } finally {
-            server.close()
-        }
-        val parsed = Uri.parse("http://127.0.0.1$callback")
-        if (parsed.getQueryParameter("state") != state || parsed.path != "/auth/callback") {
-            throw IllegalStateException("ChatGPT 授权回调对不上。")
-        }
-        if (!parsed.getQueryParameter("error").isNullOrBlank()) {
-            throw IllegalStateException("ChatGPT 授权被拒绝。")
-        }
-        val code = parsed.getQueryParameter("code").orEmpty()
-        val client = parsed.getQueryParameter("client_id") ?: knownClient.orEmpty()
-        if (code.isBlank() || code.length > 4096 || !clientPattern.matches(client)) {
-            throw IllegalStateException("ChatGPT 没有返回完整的授权码。")
-        }
-        val token = postForm(
-            "$Issuer/api/accounts/oauth/token",
-            mapOf(
-                "grant_type" to "authorization_code",
-                "client_id" to client,
-                "code" to code,
-                "code_verifier" to verifier,
-                "redirect_uri" to redirect,
-                "resource" to Resource,
-            ),
-        )
-        if (token.first !in 200..299) throw IllegalStateException("ChatGPT 换票失败（${token.first}）")
-        val json = JSONObject(token.second)
-        val identity = json.optString("id_token")
-        verifyIdentity(identity, nonce, client)
-        saveSession(context, client, json, requireScope = true)
     }
 
     fun models(context: Context): List<ChatModelChoice> {
@@ -175,35 +196,32 @@ internal object ChatGptSubscription {
     }
 
     fun completeText(context: Context, prompt: String, model: String, effort: String): String =
-        complete(context, model, effort, JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
+        complete(context, model, effort, JSONArray().put(SiwcResponses.text(prompt)))
 
     fun completeImage(context: Context, prompt: String, bitmap: Bitmap, model: String, effort: String): String =
         completeImages(context, prompt, listOf(bitmap), model, effort)
 
     fun completeImages(context: Context, prompt: String, bitmaps: List<Bitmap>, model: String, effort: String): String {
-        val content = JSONArray().put(JSONObject().put("type", "input_text").put("text", prompt))
+        val content = JSONArray().put(SiwcResponses.text(prompt))
         bitmaps.forEach { bitmap ->
-            content.put(JSONObject().put("type", "input_image").put("image_url", "data:image/jpeg;base64,${bitmap.scaledForUpload().toJpegBase64()}"))
+            content.put(SiwcResponses.image("data:image/jpeg;base64,${bitmap.scaledForUpload().toJpegBase64()}"))
         }
-        val input = JSONArray().put(JSONObject().put("role", "user").put("content", content))
-        return complete(context, model, effort, input)
+        return complete(context, model, effort, content)
     }
 
     fun verifyImage(context: Context, prompt: String, bitmap: Bitmap, model: String, effort: String): ProofVerdict =
         parseProofVerdict(completeImage(context, prompt, bitmap, model, effort))
 
-    private fun complete(context: Context, model: String, effort: String, input: JSONArray): String {
+    private fun complete(context: Context, model: String, effort: String, content: JSONArray): String {
         if (!confirmed(context)) throw IllegalStateException("先在设置里确认会使用 ChatGPT 订阅额度。")
         if (model.isBlank()) throw IllegalStateException("先在设置里选择 ChatGPT 模型。")
-        val body = JSONObject()
-            .put("model", model)
-            .put("store", false)
-            .put("stream", false)
-            .put("input", asMessages(input))
-        if (effort.isNotBlank()) body.put("reasoning", JSONObject().put("effort", effort))
-        val response = postJson("$Resource/responses", body, accessToken(context))
+        val body = SiwcResponses.request(model, effort, content)
+        val response = send(
+            "$Resource/responses", "POST", body.toString().toByteArray(Charsets.UTF_8),
+            "application/json", accessToken(context), "text/event-stream", SiwcResponses::read,
+        )
         if (response.first !in 200..299) throw IllegalStateException(failure(response.first, response.second))
-        return extractReply(response.second).ifBlank { response.second }
+        return response.second
     }
 
     private fun accessToken(context: Context): String {
@@ -290,69 +308,8 @@ internal object ChatGptSubscription {
         // subject is checked for presence; re-login may rotate the dynamic client.
     }
 
-    private fun asMessages(input: JSONArray): JSONArray {
-        val messages = JSONArray()
-        for (index in 0 until input.length()) {
-            val item = input.optJSONObject(index) ?: continue
-            val source = when (val content = item.opt("content")) {
-                is String -> JSONArray().put(JSONObject().put("type", "input_text").put("text", content))
-                is JSONArray -> content
-                else -> JSONArray().put(JSONObject().put("type", "input_text").put("text", content?.toString().orEmpty()))
-            }
-            val parts = JSONArray()
-            for (partIndex in 0 until source.length()) {
-                val part = source.optJSONObject(partIndex) ?: continue
-                if (part.optString("type") == "input_image" && part.opt("image_url") is String) {
-                    part.put("image_url", JSONObject().put("url", part.getString("image_url")))
-                }
-                parts.put(part)
-            }
-            messages.put(
-                JSONObject()
-                    .put("type", "message")
-                    .put("role", item.optString("role", "user"))
-                    .put("content", parts),
-            )
-        }
-        return messages
-    }
-
-    private fun accountId(access: String): String? {
-        val parts = access.split('.')
-        if (parts.size < 2) return null
-        val claims = runCatching { JSONObject(String(base64UrlDecode(parts[1]))) }.getOrNull() ?: return null
-        val auth = claims.optJSONObject("https://api.openai.com/auth")
-        return auth?.optString("chatgpt_account_id")?.takeIf { it.isNotBlank() }
-            ?: claims.optString("chatgpt_account_id").takeIf { it.isNotBlank() }
-    }
-
-    private fun failure(status: Int, body: String = ""): String {
-        val detail = runCatching { JSONObject(body).optJSONObject("error")?.optString("message") }.getOrNull().orEmpty()
-            .replace(Regex("[A-Za-z0-9_\\-]{24,}"), "")
-            .take(120)
-        val base = when (status) {
-            401 -> "ChatGPT 授权过期了，请重新登录。"
-            402, 429 -> "ChatGPT 额度不可用，或请求太频繁。"
-            403 -> "这个 ChatGPT 账号没有允许这次调用。"
-            else -> "ChatGPT 返回 $status"
-        }
-        return if (detail.isBlank()) base else "$base：$detail"
-    }
-
-    private fun extractReply(raw: String): String {
-        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return ""
-        root.optString("output_text").takeIf { it.isNotBlank() }?.let { return it }
-        val output = root.optJSONArray("output") ?: return ""
-        val texts = mutableListOf<String>()
-        for (index in 0 until output.length()) {
-            val content = output.optJSONObject(index)?.optJSONArray("content") ?: continue
-            for (part in 0 until content.length()) {
-                val text = content.optJSONObject(part)?.optString("text").orEmpty()
-                if (text.isNotBlank()) texts += text
-            }
-        }
-        return texts.joinToString("")
-    }
+    private fun failure(status: Int, body: String): String =
+        SiwcResponses.failure(status, runCatching { JSONObject(body) }.getOrNull())
 
     private fun prefs(context: Context) = EncryptedSharedPreferences.create(
         context.applicationContext,
@@ -379,30 +336,38 @@ internal object ChatGptSubscription {
         return send(url, "POST", body.toByteArray(), "application/x-www-form-urlencoded", null)
     }
 
-    private fun postJson(url: String, body: JSONObject, access: String): Pair<Int, String> =
-        send(url, "POST", body.toString().toByteArray(Charsets.UTF_8), "application/json", access)
-
     private fun get(url: String, access: String? = null): Pair<Int, String> = send(url, "GET", null, null, access)
 
-    private fun send(url: String, method: String, body: ByteArray?, contentType: String?, access: String?): Pair<Int, String> {
+    private fun send(
+        url: String,
+        method: String,
+        body: ByteArray?,
+        contentType: String?,
+        access: String?,
+        accept: String = "application/json",
+        readSuccess: (BufferedReader) -> String = { it.readText() },
+    ): Pair<Int, String> {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             instanceFollowRedirects = false
             connectTimeout = 20_000
-            readTimeout = 60_000
-            setRequestProperty("Accept", "application/json")
+            readTimeout = if (accept == "text/event-stream") 120_000 else 60_000
+            setRequestProperty("Accept", accept)
             if (contentType != null) setRequestProperty("Content-Type", contentType)
             if (access != null) {
                 setRequestProperty("Authorization", "Bearer $access")
-                accountId(access)?.let { setRequestProperty("ChatGPT-Account-ID", it) }
             }
             if (body != null) doOutput = true
         }
         return try {
             if (body != null) connection.outputStream.use { it.write(body) }
             val status = connection.responseCode
-            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-            status to stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            val response = if (status in 200..299) {
+                connection.inputStream.bufferedReader().use(readSuccess)
+            } else {
+                connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            }
+            status to response
         } finally {
             connection.disconnect()
         }
