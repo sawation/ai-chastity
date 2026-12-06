@@ -1100,6 +1100,11 @@ private fun RouleteApp() {
                                 model = state.chatGptModel,
                                 effort = state.chatGptEffort,
                                 confirmed = state.chatGptConfirmed,
+                                configuredModel = when (state.aiProvider) {
+                                    "chatgpt" -> state.chatGptModel
+                                    "grok" -> state.grokModel
+                                    else -> ""
+                                },
                                 onSaveOrdinary = { lines ->
                                     state = state.copy(messages = (state.messages + lines).takeLast(ChatHistoryWindow))
                                 },

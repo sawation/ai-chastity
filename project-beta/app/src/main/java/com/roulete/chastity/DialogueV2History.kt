@@ -16,6 +16,7 @@ internal const val DialogueV2HistoryLimit = 30
 
 internal data class ArchiveImportSource(val archiveId: String)
 internal enum class ArchiveImportResult { Imported, AlreadyImported, NameTaken }
+internal data class ArchiveReplyTarget(val revision: UUID, val turnIndex: Int)
 
 internal data class DialogueHistorySnapshot(
     val revision: UUID? = null,
@@ -41,6 +42,20 @@ internal class DialogueV2History private constructor(
     fun save(expectedRevision: UUID?, turns: List<DialogueV2Turn>): DialogueHistorySnapshot? = synchronized(lock) {
         if (read().revision != expectedRevision) return@synchronized null
         write(turns)
+    }
+
+    fun readTurn(target: ArchiveReplyTarget): DialogueV2Turn? = synchronized(lock) {
+        val snapshot = read()
+        snapshot.turns.getOrNull(target.turnIndex).takeIf { snapshot.revision == target.revision }
+    }
+
+    fun updateTurn(target: ArchiveReplyTarget, change: (DialogueV2Turn) -> DialogueV2Turn?): Boolean = synchronized(lock) {
+        val snapshot = read()
+        if (snapshot.revision != target.revision) return@synchronized false
+        val current = snapshot.turns.getOrNull(target.turnIndex) ?: return@synchronized false
+        val updated = change(current) ?: return@synchronized false
+        if (updated != current) write(snapshot.turns.toMutableList().apply { set(target.turnIndex, updated) })
+        true
     }
 
     // An empty snapshot retains a new revision, so a request opened before clearing cannot restore old text.
@@ -105,6 +120,7 @@ internal class DialogueV2History private constructor(
                 user = row.get("user") as String,
                 versions = List(replies.length()) { replies.get(it) as String },
                 selectedVersion = row.getInt("selectedVersion"),
+                feedback = row.optJSONArray("feedback").readArchiveFeedback(),
             ).also(::validateTurn)
         }
         val source = root.optString("importSource").takeIf { it.isNotEmpty() }?.let { id ->
@@ -139,6 +155,7 @@ internal class DialogueV2History private constructor(
             JSONObject().put("user", turn.user)
                 .put("versions", JSONArray(turn.versions))
                 .put("selectedVersion", turn.selectedVersion)
+                .apply { if (turn.feedback.isNotEmpty()) put("feedback", turn.feedback.encodeArchiveFeedback()) }
         }
         val json = JSONObject().put("format", 1).put("revision", snapshot.revision.toString()).put("turns", JSONArray(rows))
         snapshot.importSource?.let { json.put("importSource", it.archiveId) }
@@ -186,6 +203,10 @@ internal class DialogueV2History private constructor(
         check(turn.versions.size in 1..DialogueV2VersionLimit && turn.selectedVersion in turn.versions.indices)
         check(turn.versions.all { it.length <= DialogueV2ReplyLimit && DialogueTextBoundary.acceptsReply(it) })
         check(turn.versions.distinctBy(DialogueAntiSlop::fingerprint).size == turn.versions.size)
+        turn.feedback.forEach { (index, feedback) ->
+            check(index in turn.versions.indices && !feedback.includePreviousTurn)
+            feedback.validatedFor(turn.versions[index])
+        }
     }
 
     companion object {

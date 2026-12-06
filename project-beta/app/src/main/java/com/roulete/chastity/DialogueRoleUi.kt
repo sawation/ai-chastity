@@ -33,7 +33,7 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun DialogueRoleScreen(session: DialogueRoleSession, onBack: () -> Unit) {
+internal fun DialogueRoleScreen(session: DialogueRoleSession, onBack: () -> Unit, showReminders: Boolean = true) {
     val state by session.state.collectAsState()
     val local = state.local
     val scope = rememberCoroutineScope()
@@ -59,7 +59,7 @@ internal fun DialogueRoleScreen(session: DialogueRoleSession, onBack: () -> Unit
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
-            TextButton(onClick = onBack) { Text("返回纯文字对话") }
+            TextButton(onClick = onBack) { Text("返回聊天") }
             Text("本地角色设置", style = MaterialTheme.typography.headlineSmall)
             state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             saved?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
@@ -67,7 +67,7 @@ internal fun DialogueRoleScreen(session: DialogueRoleSession, onBack: () -> Unit
         if (local != null) {
             item {
                 Text("情绪连续性", style = MaterialTheme.typography.titleMedium)
-                RoleCheckbox("在 V2 中使用模拟语气", local.moodEnabled, !writing) { enabled ->
+                    RoleCheckbox("聊天时使用模拟语气", local.moodEnabled, !writing) { enabled ->
                     save("已保存模拟语气设置。") { session.setMoodEnabled(enabled) }
                 }
                 Text("这些是本机模拟参数，闲置时会逐渐恢复到基线。", style = MaterialTheme.typography.bodySmall)
@@ -89,7 +89,7 @@ internal fun DialogueRoleScreen(session: DialogueRoleSession, onBack: () -> Unit
                     onRestore = { id -> save("已创建恢复版本。") { session.restoreGrowth(id) } },
                 )
             }
-            item {
+            if (showReminders) item {
                 ReminderSettings(local.reminder, enabled = !writing) { settings ->
                     save("已保存提醒设置。") { session.configureReminder(settings) }
                 }

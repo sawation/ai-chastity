@@ -16,6 +16,7 @@ internal data class ChatLine(
     val id: String = UUID.randomUUID().toString(),
     val expressionProvider: String? = null,
     val expressionModel: String? = null,
+    val replyVersions: String? = null,
 )
 
 internal class ReplyEffects {

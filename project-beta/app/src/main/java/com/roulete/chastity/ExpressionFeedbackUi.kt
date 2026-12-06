@@ -36,7 +36,7 @@ import kotlinx.coroutines.launch
 internal fun ExpressionFeedbackDialog(
     turn: ExpressionTurn,
     previousTurn: ExpressionTurn?,
-    store: ExpressionFeedbackStore,
+    store: ExpressionFeedbackEditor,
     onClose: () -> Unit,
     existingOnly: Boolean = false,
 ) {
@@ -103,8 +103,9 @@ internal fun ExpressionFeedbackDialog(
         return
     }
 
-    newLabelTone?.let { tone ->
-        ExpressionLabelDialog(tone, store, onClose = { newLabelTone = null }) { label ->
+    val labelStore = store as? ExpressionFeedbackStore
+    newLabelTone?.takeIf { labelStore != null }?.let { tone ->
+        ExpressionLabelDialog(tone, checkNotNull(labelStore), onClose = { newLabelTone = null }) { label ->
             draft = draft?.let { feedback ->
                 when (tone) {
                     ExpressionTone.Positive -> feedback.copy(positiveTags = feedback.positiveTags + label)
@@ -124,7 +125,7 @@ internal fun ExpressionFeedbackDialog(
                 Text(if (loadFailed) "评价暂时无法读取，请关闭后重试。" else "正在读取本地评价…")
             } else {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("仅用于普通文字对话的表达评价，保存在本机。")
+                    Text(if (labelStore == null) "评价仅保存在当前加密档案。" else "表达评价保存在本机。")
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         for (rating in 1..5) {
                             FilterChip(
@@ -160,7 +161,7 @@ internal fun ExpressionFeedbackDialog(
                             (tone.builtInTags() + labels.forTone(tone) + selected).distinct(),
                             selected,
                             !busy,
-                            onAdd = { newLabelTone = tone },
+                            onAdd = if (labelStore == null) null else { { newLabelTone = tone } },
                         ) { tags ->
                             draft = when (tone) {
                                 ExpressionTone.Positive -> feedback.copy(positiveTags = tags)
@@ -260,7 +261,7 @@ private fun ExpressionTagChoices(
     tags: List<String>,
     selected: Set<String>,
     enabled: Boolean,
-    onAdd: () -> Unit,
+    onAdd: (() -> Unit)?,
     onChange: (Set<String>) -> Unit,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -277,7 +278,7 @@ private fun ExpressionTagChoices(
                     enabled = enabled,
                 )
             }
-            TextButton(enabled = enabled, onClick = onAdd) { Text("新增标签") }
+            if (onAdd != null) TextButton(enabled = enabled, onClick = onAdd) { Text("新增标签") }
         }
     }
 }

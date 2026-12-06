@@ -169,28 +169,31 @@ internal fun expressionTurnAt(messages: List<ChatLine>, index: Int): ExpressionT
     // Existing history stores attached photos as a marker on the user line.
     if (user.text.endsWith(" 张照片）") &&
         (user.text.startsWith("（发了 ") || user.text.contains("\n（附了 "))) return null
-    return ExpressionTurn(reply.id, user.text, reply.text, reply.expressionProvider, reply.expressionModel)
+    val selected = reply.versions().selected
+    val chosen = reply.chosenReply()
+    val feedbackId = if (selected == 0) reply.id else "${reply.id}:candidate:$selected"
+    return ExpressionTurn(feedbackId, user.text, chosen.text, chosen.provider, chosen.model)
 }
 
-internal class ExpressionFeedbackStore(context: Context) {
+internal class ExpressionFeedbackStore(context: Context) : ExpressionFeedbackEditor {
     private val database = BetalockerDatabase.get(context)
     private val dao = database.expressionFeedback()
 
     fun observeRatedIds(messageIds: List<String>): Flow<List<String>> = dao.observeRatedIds(messageIds)
     fun observeLibrary(): Flow<List<ExpressionFeedbackEntity>> = dao.observeLibrary()
-    fun observeLabels(): Flow<List<ExpressionLabelEntity>> = dao.observeLabels()
+    override fun observeLabels(): Flow<List<ExpressionLabelEntity>> = dao.observeLabels()
     fun observePreferences(): Flow<List<ExpressionPreferenceEntity>> = dao.observePreferences()
 
-    suspend fun load(turn: ExpressionTurn): ExpressionFeedback? = dao.find(turn.messageId)?.let { record ->
+    override suspend fun load(turn: ExpressionTurn): ExpressionFeedback? = dao.find(turn.messageId)?.let { record ->
         check(record.originalReply == turn.reply)
         record.feedback().validatedFor(turn.reply)
     }
 
-    suspend fun save(
+    override suspend fun save(
         turn: ExpressionTurn,
         previousTurn: ExpressionTurn?,
         draft: ExpressionFeedback,
-        existingOnly: Boolean = false,
+        existingOnly: Boolean,
     ) {
         val feedback = draft.validatedFor(turn.reply)
         check(feedback.hasFeedback()) { "请填写至少一项评价。" }
@@ -250,7 +253,7 @@ internal class ExpressionFeedbackStore(context: Context) {
         }
     }
 
-    suspend fun withdraw(messageId: String) = dao.withdraw(messageId)
+    override suspend fun withdraw(messageId: String) = dao.withdraw(messageId)
 
     suspend fun addLabel(tone: ExpressionTone, name: String) {
         val label = ExpressionLabelEntity(tone.name, name.trim())

@@ -99,6 +99,7 @@ data class ChatMessageEntity(
     val expressionProvider: String? = null,
     val expressionModel: String? = null,
     val legacyOriginalId: String? = null,
+    val replyVersions: String? = null,
 )
 
 @Entity(tableName = "chat_memory")
@@ -143,6 +144,12 @@ interface BetalockerDao {
 
     @Query("SELECT messageId FROM chat_messages ORDER BY sequence DESC LIMIT 1")
     fun getLatestChatId(): String?
+
+    @Query("SELECT * FROM chat_messages WHERE messageId = :id AND role = 'assistant'")
+    fun findChatReply(id: String): ChatMessageEntity?
+
+    @Query("UPDATE chat_messages SET replyVersions = :next WHERE messageId = :id AND role = 'assistant' AND replyVersions IS :expected")
+    fun setChatReplyVersions(id: String, expected: String?, next: String): Int
 
     @Query("""
         SELECT * FROM chat_messages WHERE sequence > :after AND
@@ -239,7 +246,7 @@ interface BetalockerDao {
         ExpressionLabelEntity::class,
         ExpressionPreferenceEntity::class,
     ],
-    version = 8,
+    version = 9,
     exportSchema = false,
 )
 abstract class BetalockerDatabase : RoomDatabase() {
@@ -280,6 +287,7 @@ abstract class BetalockerDatabase : RoomDatabase() {
                         addChatPoints, addChatMemory, addMemorySuggestions, addExpressionFeedback,
                         addExpressionLibrary, addExpressionPreferenceScene,
                         addOriginalLegacyMessageId,
+                        addChatReplyVersions,
                     )
                     .allowMainThreadQueries()
                     .build()

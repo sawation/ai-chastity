@@ -1,6 +1,7 @@
 package com.roulete.chastity
 
 import kotlinx.coroutines.CancellationException
+import java.io.File
 
 internal enum class UnifiedConversationMode { Ordinary, Temporary, Archive }
 
@@ -14,6 +15,14 @@ internal data class UnifiedChatReply(
 internal sealed interface UnifiedChatResult {
     data class Sent(val reply: UnifiedChatReply) : UnifiedChatResult
     data class Rejected(val message: String) : UnifiedChatResult
+}
+
+internal fun localChatAttachment(filesDir: File, reference: String): File? = try {
+    val media = File(filesDir, "ruriko-images").canonicalFile
+    val image = File(reference).canonicalFile
+    image.takeIf { it.parentFile == media && it.extension.lowercase() in setOf("png", "jpg", "jpeg", "webp") && it.isFile }
+} catch (_: java.io.IOException) {
+    null
 }
 
 internal fun visibleUnifiedChatLines(
@@ -41,6 +50,7 @@ private fun ConversationSnapshot.chatLines(selectedVersionsOnly: Boolean = false
             id = message.legacyRowId ?: message.id,
             expressionProvider = message.provider,
             expressionModel = message.model,
+            replyVersions = message.replyVersions,
         )
     }
 
@@ -58,6 +68,8 @@ internal class UnifiedChat(
         endpoint: DialogueTextEndpoint?,
         at: Long = System.currentTimeMillis(),
         archive: DialogueV2History? = null,
+        role: DialogueRoleGuidance = DialogueRoleGuidance(),
+        candidate: Boolean = false,
     ): UnifiedChatResult {
         val text = input.trim()
         if (endpoint == null) return UnifiedChatResult.Rejected("当前模型没有已确认的对话入口。")
@@ -69,6 +81,9 @@ internal class UnifiedChat(
         }
         if ((mode == UnifiedConversationMode.Archive) != (archive != null)) {
             return UnifiedChatResult.Rejected("请先解锁要使用的对话档案。")
+        }
+        if (candidate && (mode != UnifiedConversationMode.Temporary || attachmentCount != 0)) {
+            return UnifiedChatResult.Rejected("候选回复仅支持重发当前原问题。")
         }
         if (text.length > DialogueV2InputLimit || (text.isNotEmpty() && !DialogueTextBoundary.acceptsUserText(text)) ||
             (text.isEmpty() && attachmentCount == 0)
@@ -93,8 +108,10 @@ internal class UnifiedChat(
                 useRecentContext = false,
                 reference = reference,
                 memoryFacts = facts,
+                role = if (useLocalReferences) role else DialogueRoleGuidance(),
                 useCuratedRuriko = true,
                 attachmentCount = attachmentCount,
+                candidate = candidate,
             )
         } catch (_: IllegalArgumentException) {
             return UnifiedChatResult.Rejected("本次文字超过对话长度限制。")
@@ -118,6 +135,47 @@ internal class UnifiedChat(
         val marker = if (text.isBlank()) "（发了 $attachmentCount 张照片）" else "（附了 $attachmentCount 张照片）"
         val displayText = if (attachmentCount == 0) text else listOf(text, marker).filter(String::isNotEmpty).joinToString("\n")
         return UnifiedChatResult.Sent(UnifiedChatReply(displayText, reply, at, prompt.diagnostics))
+    }
+
+    suspend fun generateCandidate(
+        originalQuestion: String,
+        endpoint: DialogueTextEndpoint,
+    ): UnifiedChatResult = send(
+        UnifiedConversationMode.Temporary,
+        originalQuestion, 0, false, false, null, endpoint, candidate = true,
+    )
+
+    fun chooseArchiveVersion(archive: DialogueV2History, target: ArchiveReplyTarget, version: Int): Boolean =
+        archive.updateTurn(target) { turn ->
+            if (version in turn.versions.indices) turn.copy(selectedVersion = version) else null
+        }
+
+    suspend fun generateArchiveCandidate(
+        archive: DialogueV2History,
+        target: ArchiveReplyTarget,
+        publicPrompt: String,
+        endpoint: DialogueTextEndpoint,
+    ): UnifiedChatResult {
+        val turn = localOrNull { archive.readTurn(target) }
+            ?: return UnifiedChatResult.Rejected("这个档案已更新，请重新打开回复版本。")
+        if (turn.versions.size >= DialogueV2VersionLimit) {
+            return UnifiedChatResult.Rejected("这个问题已有两条候选回复。")
+        }
+        val supplied = publicPrompt.trim()
+        val normalized = DialogueAntiSlop.fingerprint(supplied)
+        if (supplied.isEmpty() || (listOf(turn.user) + turn.versions).any {
+            val stored = DialogueAntiSlop.fingerprint(it)
+            stored.isNotEmpty() && normalized.contains(stored)
+        }) {
+            return UnifiedChatResult.Rejected("请另写一段可发送的提示，勿复制档案原文。")
+        }
+        val result = generateCandidate(supplied, endpoint)
+        if (result !is UnifiedChatResult.Sent) return result
+        val added = archiveVersionList(turn).added(turn.versions.first(), ChatReplyVersion(result.reply.text, null, null))
+            ?: return UnifiedChatResult.Rejected("新回复和已有版本相同。")
+        return if (localOrNull {
+            archive.updateTurn(target) { it.copy(versions = listOf(turn.versions.first()) + added.alternatives.map(ChatReplyVersion::text)) }
+        } == true) result else UnifiedChatResult.Rejected("未能保存候选，请重新打开档案。")
     }
 
     private suspend fun <T> localOrNull(read: suspend () -> T): T? = try {

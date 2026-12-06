@@ -1,9 +1,11 @@
 package com.roulete.chastity
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.provider.MediaStore
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -44,7 +46,6 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,6 +77,8 @@ internal fun CompanionChatScreen(
     feedbackEnabled: Boolean,
     latestSpokenReplyId: String?,
     toolbar: @Composable () -> Unit,
+    onReplyVersions: (ChatLine) -> Unit,
+    onArchiveFeedback: ((ChatLine) -> Unit)?,
     onSend: (String, List<Bitmap>) -> Unit,
 ) {
     val context = LocalContext.current
@@ -90,10 +93,7 @@ internal fun CompanionChatScreen(
     val feedbackStore = remember(context, feedbackEnabled) {
         if (feedbackEnabled) ExpressionFeedbackStore(context.applicationContext) else null
     }
-    var showExpressionLibrary by rememberSaveable { mutableStateOf(false) }
-    val expressionTurns = remember(messages, feedbackEnabled) {
-        if (feedbackEnabled) messages.indices.map { expressionTurnAt(messages, it) } else emptyList()
-    }
+    val expressionTurns = remember(messages) { messages.indices.map { expressionTurnAt(messages, it) } }
     val feedbackIds = remember(expressionTurns, feedbackStore) {
         feedbackStore?.observeRatedIds(expressionTurns.mapNotNull { it?.messageId })
     }
@@ -116,11 +116,12 @@ internal fun CompanionChatScreen(
             null
         }
     }
+    var ttsReady by remember { mutableStateOf(false) }
     val speaker = remember {
         lateinit var engine: TextToSpeech
         engine = TextToSpeech(context) { ready ->
             if (ready == TextToSpeech.SUCCESS) {
-                engine.language = Locale.SIMPLIFIED_CHINESE
+                ttsReady = engine.setLanguage(Locale.SIMPLIFIED_CHINESE) >= TextToSpeech.LANG_AVAILABLE
                 val voices = runCatching { engine.voices.orEmpty() }.getOrDefault(emptySet())
                 val voice = voices.firstOrNull { candidate ->
                     candidate.locale.language == "zh" && candidate.name.contains("female", ignoreCase = true)
@@ -151,11 +152,21 @@ internal fun CompanionChatScreen(
             voiceNote = "没有麦克风权限。"
         }
     }
+    val galleryAvailable = remember(context) {
+        Intent(Intent.ACTION_GET_CONTENT).setType("image/*").resolveActivity(context.packageManager) != null
+    }
+    val cameraAvailable = remember(context) {
+        context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) &&
+            Intent(MediaStore.ACTION_IMAGE_CAPTURE).resolveActivity(context.packageManager) != null
+    }
     val gallery = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        val selected = uris.take((4 - photos.size).coerceAtLeast(0))
         scope.launch {
             val decoded = withContext(Dispatchers.IO) {
-                uris.mapNotNull { uri -> context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } }
+                selected.mapNotNull { uri ->
+                    runCatching { context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } }.getOrNull()
+                }
             }
             addChatPhotos(photos, decoded)
             if (photos.size >= 4) voiceNote = "一次最多四张。"
@@ -174,17 +185,9 @@ internal fun CompanionChatScreen(
         val last = messages.lastOrNull() ?: return@LaunchedEffect
         if (!speakBack || last.role != "assistant" || last.id != latestSpokenReplyId || last.id == spokenId) return@LaunchedEffect
         spokenId = last.id
-        speaker.speak(last.text, TextToSpeech.QUEUE_FLUSH, null, "ruriko")
+        speaker.speak(last.chosenReply().text, TextToSpeech.QUEUE_FLUSH, null, "ruriko")
     }
-    if (showExpressionLibrary && feedbackStore != null) {
-        ExpressionLibraryScreen(feedbackStore, onBack = { showExpressionLibrary = false })
-        return
-    }
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("琉璃子", Modifier.weight(1f), color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
-            if (feedbackStore != null) TextButton(onClick = { showExpressionLibrary = true }) { Text("表达库") }
-        }
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         toolbar()
         LazyColumn(state = listState, modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             itemsIndexed(messages, key = { _, line -> line.id }) { index, line ->
@@ -192,27 +195,36 @@ internal fun CompanionChatScreen(
                 Card(colors = CardDefaults.cardColors(containerColor = if (mine) Color(0xFF12343A) else CardInk)) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         line.imagePath?.let { path ->
-                            val bitmap = remember(path) { BitmapFactory.decodeFile(path) }
+                            val bitmap = remember(path) {
+                                localChatAttachment(context.filesDir, path)?.let { BitmapFactory.decodeFile(it.path) }
+                            }
                             if (bitmap != null) {
                                 Image(
                                     bitmap = bitmap.asImageBitmap(),
-                                    contentDescription = "她画的图",
+                                    contentDescription = "聊天附件",
                                     modifier = Modifier.fillMaxWidth().height(220.dp),
                                     contentScale = ContentScale.Fit,
                                 )
-                            }
+                            } else Text("本机附件不可用", color = Quiet, fontSize = 12.sp)
                         }
                         Text(
                             when (line.role) {
-                                "assistant" -> "琉璃子：${line.text}"
+                                "assistant" -> line.chosenReply().text
                                 "event" -> line.text
-                                else -> "我：${line.text}"
+                                else -> line.text
                             },
                             color = if (line.role == "event") Accent else Color.White,
                         )
                         if (expressionTurns[index] != null) {
-                            TextButton(onClick = { feedbackMessageId = line.id }) {
-                                Text(if (line.id in ratedIds) "编辑表达评价" else "评价表达")
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(enabled = !busy, onClick = { onReplyVersions(line) }) { Text("版本") }
+                                if (feedbackStore != null) {
+                                    TextButton(enabled = !busy, onClick = { feedbackMessageId = expressionTurns[index]?.messageId }) {
+                                        Text(if (expressionTurns[index]?.messageId in ratedIds) "编辑评价" else "评价")
+                                    }
+                                } else if (onArchiveFeedback != null) {
+                                    TextButton(enabled = !busy, onClick = { onArchiveFeedback(line) }) { Text("评价") }
+                                }
                             }
                         }
                     }
@@ -234,19 +246,12 @@ internal fun CompanionChatScreen(
             }
             TextButton(onClick = { photos.clear() }) { Text("清掉照片") }
         }
-        OutlinedTextField(
-            value = draft,
-            onValueChange = { draft = it },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text(if (listening) "正在听…" else "跟她说") },
-            minLines = 2,
-        )
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
         ) {
-            TextButton(onClick = { gallery.launch("image/*") }, enabled = !busy && attachmentsAllowed) { Text("相册") }
-            TextButton(
+            if (attachmentsAllowed && galleryAvailable) TextButton(onClick = { gallery.launch("image/*") }, enabled = !busy) { Text("相册") }
+            if (attachmentsAllowed && cameraAvailable) TextButton(
                 onClick = {
                     if (context.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
                         camera.launch(null)
@@ -254,17 +259,13 @@ internal fun CompanionChatScreen(
                         cameraPermission.launch(android.Manifest.permission.CAMERA)
                     }
                 },
-                enabled = !busy && attachmentsAllowed,
+                enabled = !busy,
             ) { Text("拍照") }
-            TextButton(
+            if (recognizer != null) TextButton(
                 onClick = {
                     if (listening) {
                         recognizer?.stopListening()
                         listening = false
-                        return@TextButton
-                    }
-                    if (recognizer == null) {
-                        voiceNote = "这部手机没有语音识别。"
                         return@TextButton
                     }
                     if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -282,7 +283,7 @@ internal fun CompanionChatScreen(
                 },
                 enabled = !busy,
             ) { Text(if (listening) "停止" else "说话") }
-            FilterChip(selected = speakBack, onClick = {
+            if (ttsReady) FilterChip(selected = speakBack, onClick = {
                 speakBack = !speakBack
                 if (!speakBack) speaker.stop()
             }, label = { Text("她出声") })
@@ -308,11 +309,19 @@ internal fun CompanionChatScreen(
                 dismissButton = { TextButton(onClick = { confirmPhotoSend = false }) { Text("取消") } },
             )
         }
-        Button(
-            onClick = { if (photos.isNotEmpty()) confirmPhotoSend = true else submit() },
-            enabled = !busy && sendAvailable && (draft.isNotBlank() || photos.isNotEmpty()),
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text(if (busy) "她在看…" else "发送") }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { if (it.length <= DialogueV2InputLimit) draft = it },
+                modifier = Modifier.weight(1f),
+                label = { Text(if (listening) "正在听…" else "消息") },
+                maxLines = 4,
+            )
+            Button(
+                onClick = { if (photos.isNotEmpty()) confirmPhotoSend = true else submit() },
+                enabled = !busy && sendAvailable && (draft.isNotBlank() || photos.isNotEmpty()),
+            ) { Text(if (busy) "发送中" else "发送") }
+        }
     }
 }
 

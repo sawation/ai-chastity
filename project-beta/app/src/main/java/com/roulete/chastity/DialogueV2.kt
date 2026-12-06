@@ -27,6 +27,7 @@ internal data class DialogueV2Turn(
     val user: String,
     val versions: List<String>,
     val selectedVersion: Int = 0,
+    val feedback: Map<Int, ExpressionFeedback> = emptyMap(),
 ) {
     constructor(user: String, reply: String) : this(user, listOf(reply))
 

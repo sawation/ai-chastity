@@ -32,9 +32,10 @@ internal data class ConversationMessage(
     val provider: String? = null,
     val model: String? = null,
     val legacyRowId: String? = null,
+    val replyVersions: String? = null,
 )
 
-internal data class ConversationSnapshot(val id: String, val messages: List<ConversationMessage>)
+internal data class ConversationSnapshot(val id: String, val messages: List<ConversationMessage>, val revision: java.util.UUID? = null)
 
 internal sealed interface ConversationHistorySource {
     data class Ordinary(val messages: MessageRepository, val limit: Int, val ratedIds: Set<String> = emptySet()) : ConversationHistorySource
@@ -92,6 +93,12 @@ internal class MessageRepository(private val legacy: BetalockerDao) {
             legacy.getRecentChat(limit).asReversed().flatMap { it.asConversationMessages(ratedMessageIds) },
         )
 
+    fun hasReply(id: String, expectedVersions: String?): Boolean =
+        legacy.findChatReply(id)?.let { it.replyVersions == expectedVersions } == true
+
+    fun updateReplyVersions(id: String, expectedVersions: String?, updated: ChatReplyVersions): Boolean =
+        legacy.setChatReplyVersions(id, expectedVersions, updated.encode()) == 1
+
     companion object {
         const val LegacyConversationId = "legacy-chat"
     }
@@ -143,6 +150,7 @@ internal fun ChatMessageEntity.asConversationMessages(ratedMessageIds: Set<Strin
         internalId, if (messageId.startsWith(PreferenceIdPrefix)) legacyOriginalId else messageId,
         sequence, at, dialogueRole, kind,
         text = text, attachmentRef = imagePath, provider = expressionProvider, model = expressionModel, legacyRowId = messageId,
+        replyVersions = replyVersions,
     )
     return if (messageId in ratedMessageIds) listOf(
         message,
@@ -169,5 +177,5 @@ private fun DialogueHistorySnapshot.asConversation(snapshotId: String, rowScope:
             )
         }
     }
-    return ConversationSnapshot(snapshotId, messages)
+    return ConversationSnapshot(snapshotId, messages, revision)
 }
