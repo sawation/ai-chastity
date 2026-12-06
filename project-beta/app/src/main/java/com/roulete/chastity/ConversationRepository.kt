@@ -31,6 +31,7 @@ internal data class ConversationMessage(
     val selected: Boolean = false,
     val provider: String? = null,
     val model: String? = null,
+    val legacyRowId: String? = null,
 )
 
 internal data class ConversationSnapshot(val id: String, val messages: List<ConversationMessage>)
@@ -141,7 +142,7 @@ internal fun ChatMessageEntity.asConversationMessages(ratedMessageIds: Set<Strin
     val message = ConversationMessage(
         internalId, if (messageId.startsWith(PreferenceIdPrefix)) legacyOriginalId else messageId,
         sequence, at, dialogueRole, kind,
-        text = text, attachmentRef = imagePath, provider = expressionProvider, model = expressionModel,
+        text = text, attachmentRef = imagePath, provider = expressionProvider, model = expressionModel, legacyRowId = messageId,
     )
     return if (messageId in ratedMessageIds) listOf(
         message,

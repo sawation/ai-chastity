@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -39,7 +40,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,12 +68,14 @@ private val Accent = Color(0xFF78F5FF)
 
 @Composable
 internal fun CompanionChatScreen(
-    state: AppState,
+    messages: List<ChatLine>,
     busy: Boolean,
     status: String?,
-    pendingCaption: String? = null,
-    onConfirmImage: () -> Unit = {},
-    onCancelImage: () -> Unit = {},
+    sendAvailable: Boolean,
+    attachmentsAllowed: Boolean,
+    feedbackEnabled: Boolean,
+    latestSpokenReplyId: String?,
+    toolbar: @Composable () -> Unit,
     onSend: (String, List<Bitmap>) -> Unit,
 ) {
     val context = LocalContext.current
@@ -82,29 +84,31 @@ internal fun CompanionChatScreen(
     var speakBack by remember { mutableStateOf(false) }
     var listening by remember { mutableStateOf(false) }
     var voiceNote by remember { mutableStateOf<String?>(null) }
-    var hidePunishment by remember { mutableStateOf(false) }
+    var confirmPhotoSend by remember { mutableStateOf(false) }
     val photos = remember { mutableStateListOf<Bitmap>() }
     val listState = rememberLazyListState()
-    val feedbackStore = remember(context) { ExpressionFeedbackStore(context.applicationContext) }
+    val feedbackStore = remember(context, feedbackEnabled) {
+        if (feedbackEnabled) ExpressionFeedbackStore(context.applicationContext) else null
+    }
     var showExpressionLibrary by rememberSaveable { mutableStateOf(false) }
-    val expressionTurns = remember(state.messages) {
-        state.messages.indices.map { expressionTurnAt(state.messages, it) }
+    val expressionTurns = remember(messages, feedbackEnabled) {
+        if (feedbackEnabled) messages.indices.map { expressionTurnAt(messages, it) } else emptyList()
     }
     val feedbackIds = remember(expressionTurns, feedbackStore) {
-        feedbackStore.observeRatedIds(expressionTurns.mapNotNull { it?.messageId })
+        feedbackStore?.observeRatedIds(expressionTurns.mapNotNull { it?.messageId })
     }
-    val ratedIds by feedbackIds.collectAsState(initial = emptyList())
+    val ratedIds = if (feedbackIds == null) emptySet() else feedbackIds.collectAsState(initial = emptyList()).value
     var feedbackMessageId by remember { mutableStateOf<String?>(null) }
     val feedbackIndex = feedbackMessageId?.let { id -> expressionTurns.indexOfFirst { it?.messageId == id } } ?: -1
-    expressionTurns.getOrNull(feedbackIndex)?.let { turn ->
+    expressionTurns.getOrNull(feedbackIndex)?.takeIf { feedbackStore != null }?.let { turn ->
         ExpressionFeedbackDialog(
             turn = turn,
             previousTurn = expressionTurns.getOrNull(feedbackIndex - 2),
-            store = feedbackStore,
+            store = checkNotNull(feedbackStore),
             onClose = { feedbackMessageId = null },
         )
     }
-    var spokenAt by remember { mutableLongStateOf(state.messages.lastOrNull { it.role == "assistant" }?.at ?: 0L) }
+    var spokenId by remember { mutableStateOf(messages.lastOrNull { it.role == "assistant" }?.id) }
     val recognizer = remember {
         if (SpeechRecognizer.isRecognitionAvailable(context)) {
             runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
@@ -163,28 +167,27 @@ internal fun CompanionChatScreen(
     val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) camera.launch(null) else voiceNote = "没有相机权限。"
     }
-    LaunchedEffect(state.messages.lastOrNull()?.id) {
-        hidePunishment = false
-        if (state.messages.isNotEmpty()) listState.animateScrollToItem(state.messages.lastIndex)
+    LaunchedEffect(messages.lastOrNull()?.id) {
+        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
     }
-    LaunchedEffect(state.messages.lastOrNull()?.at, speakBack) {
-        val last = state.messages.lastOrNull() ?: return@LaunchedEffect
-        if (!speakBack || last.role != "assistant" || last.at == spokenAt) return@LaunchedEffect
-        spokenAt = last.at
+    LaunchedEffect(latestSpokenReplyId, speakBack) {
+        val last = messages.lastOrNull() ?: return@LaunchedEffect
+        if (!speakBack || last.role != "assistant" || last.id != latestSpokenReplyId || last.id == spokenId) return@LaunchedEffect
+        spokenId = last.id
         speaker.speak(last.text, TextToSpeech.QUEUE_FLUSH, null, "ruriko")
     }
-    if (showExpressionLibrary) {
+    if (showExpressionLibrary && feedbackStore != null) {
         ExpressionLibraryScreen(feedbackStore, onBack = { showExpressionLibrary = false })
         return
     }
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("琉璃子", Modifier.weight(1f), color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Black)
-            TextButton(onClick = { showExpressionLibrary = true }) { Text("表达库") }
+            if (feedbackStore != null) TextButton(onClick = { showExpressionLibrary = true }) { Text("表达库") }
         }
-        Text("可以打字、说话，也可以发最多四张照片。聊天里的照片不会直接把任务勾掉。她出声用的是这部手机的系统语音，换手机音色就会变，不是固定的人物声。", color = Quiet, fontSize = 13.sp)
+        toolbar()
         LazyColumn(state = listState, modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            itemsIndexed(state.messages, key = { _, line -> line.id }) { index, line ->
+            itemsIndexed(messages, key = { _, line -> line.id }) { index, line ->
                 val mine = line.role == "user"
                 Card(colors = CardDefaults.cardColors(containerColor = if (mine) Color(0xFF12343A) else CardInk)) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -217,24 +220,6 @@ internal fun CompanionChatScreen(
             }
         }
         status?.let { Text(it, color = Quiet, fontSize = 12.sp) }
-        if (pendingCaption != null) {
-            Text("她想画：${pendingCaption.ifBlank { "一张新的画面" }}", color = Color.White, fontSize = 13.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onConfirmImage, enabled = !busy) { Text("确认生图") }
-                TextButton(onClick = onCancelImage, enabled = !busy) { Text("取消") }
-            }
-        }
-        if (!hidePunishment) {
-            RurikoStore.activePunishmentLabel(context)?.let { label ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("处罚进行中：$label", color = Quiet, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                    TextButton(onClick = {
-                        RurikoStore.stopActivePunishments(context)
-                        hidePunishment = true
-                    }) { Text("停止") }
-                }
-            }
-        }
         voiceNote?.let { Text(it, color = Quiet, fontSize = 12.sp) }
         if (photos.isNotEmpty()) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -260,7 +245,7 @@ internal fun CompanionChatScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
         ) {
-            TextButton(onClick = { gallery.launch("image/*") }, enabled = !busy) { Text("相册") }
+            TextButton(onClick = { gallery.launch("image/*") }, enabled = !busy && attachmentsAllowed) { Text("相册") }
             TextButton(
                 onClick = {
                     if (context.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -269,7 +254,7 @@ internal fun CompanionChatScreen(
                         cameraPermission.launch(android.Manifest.permission.CAMERA)
                     }
                 },
-                enabled = !busy,
+                enabled = !busy && attachmentsAllowed,
             ) { Text("拍照") }
             TextButton(
                 onClick = {
@@ -302,18 +287,30 @@ internal fun CompanionChatScreen(
                 if (!speakBack) speaker.stop()
             }, label = { Text("她出声") })
         }
+        fun submit() {
+            val text = draft.trim()
+            if (!sendAvailable || busy || (text.isBlank() && photos.isEmpty())) return
+            val sending = photos.toList()
+            draft = ""
+            photos.clear()
+            recognizer?.stopListening()
+            listening = false
+            onSend(text, sending)
+        }
+        if (confirmPhotoSend) {
+            AlertDialog(
+                onDismissRequest = { confirmPhotoSend = false },
+                title = { Text("发送所选普通图片？") },
+                text = { Text("本次会将所选图片和文字发给当前 ChatGPT 模型。请只发送普通图片。") },
+                confirmButton = {
+                    TextButton(onClick = { confirmPhotoSend = false; submit() }) { Text("确认发送") }
+                },
+                dismissButton = { TextButton(onClick = { confirmPhotoSend = false }) { Text("取消") } },
+            )
+        }
         Button(
-            onClick = {
-                val text = draft.trim()
-                if (text.isBlank() && photos.isEmpty()) return@Button
-                val sending = photos.toList()
-                draft = ""
-                photos.clear()
-                recognizer?.stopListening()
-                listening = false
-                onSend(text, sending)
-            },
-            enabled = !busy && (draft.isNotBlank() || photos.isNotEmpty()) && state.canAskAi(),
+            onClick = { if (photos.isNotEmpty()) confirmPhotoSend = true else submit() },
+            enabled = !busy && sendAvailable && (draft.isNotBlank() || photos.isNotEmpty()),
             modifier = Modifier.fillMaxWidth(),
         ) { Text(if (busy) "她在看…" else "发送") }
     }

@@ -137,6 +137,9 @@ internal data class DialoguePromptDiagnostics(
     val candidate: Boolean,
     val roleTone: DialogueRoleTone?,
     val growthHints: List<DialogueStyleHint>,
+    val curatedModules: List<RurikoV4TextModule> = emptyList(),
+    val approvedMemoryCount: Int = 0,
+    val attachmentCount: Int = 0,
 )
 
 internal data class DialoguePrompt(val text: String, val diagnostics: DialoguePromptDiagnostics)
@@ -158,13 +161,27 @@ internal object DialoguePromptBuilder {
         candidate: Boolean = false,
         role: DialogueRoleGuidance = DialogueRoleGuidance(),
         memoryFacts: List<RoleMemoryFact> = emptyList(),
+        useCuratedRuriko: Boolean = false,
+        attachmentCount: Int = 0,
     ): DialoguePrompt {
         val scene = DialoguePolicy.choose(input)
         val candidateGuidance = if (candidate) "\n请为当前话语给出一个可以独立使用的另一种文字回复。" else ""
-        val required = "$base\n场景：${scene.label}。 ${scene.guidance}$candidateGuidance"
+        val imageGuidance = if (attachmentCount > 0) {
+            "\n用户明确选择了 $attachmentCount 张普通图片。只就可见内容和当前问题用文字回答；不核验身份、凭证或行动结果。"
+        } else ""
+        val required = "$base\n场景：${scene.label}。 ${scene.guidance}$candidateGuidance$imageGuidance"
         val current = "\n当前用户：${JSONObject.quote(input)}"
         require(required.length + current.length <= budget)
         var room = budget - required.length - current.length
+        val modules = buildList {
+            if (useCuratedRuriko) for (module in curatedRurikoV4(scene)) {
+                val cost = moduleLine(module).length
+                if (cost <= room) {
+                    add(module)
+                    room -= cost
+                }
+            }
+        }
         val tone = role.tone?.takeIf { scene.concise && toneLine(it).length <= room }
         if (tone != null) room -= toneLine(tone).length
         val growth = if (scene.supportsExpressionReference) role.growth else emptyList()
@@ -213,6 +230,7 @@ internal object DialoguePromptBuilder {
         }
         val text = buildString {
             append(required)
+            modules.forEach { append(moduleLine(it)) }
             if (tone != null) append(toneLine(tone))
             hints.forEach { append(hintLine(it)) }
             memory.forEach(::append)
@@ -227,11 +245,13 @@ internal object DialoguePromptBuilder {
             DialoguePromptDiagnostics(
                 scene, text.length, budget, estimateDialogueTokens(text), recent.size, hints,
                 reference?.counts, uses, candidate, tone, hints.filter { it in growth },
+                modules, memory.size, attachmentCount,
             ),
         )
     }
 
     private fun hintLine(hint: DialogueStyleHint): String = "\n语气参考：${hint.guidance}"
+    private fun moduleLine(module: RurikoV4TextModule): String = "\n${module.label}：${module.guidance}"
     private fun toneLine(tone: DialogueRoleTone): String = "\n当前表达：${tone.guidance}"
 
     private fun String.excerpt(): String {

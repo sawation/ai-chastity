@@ -117,6 +117,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateListOf
@@ -602,12 +603,8 @@ private fun RouleteApp() {
     var finishJob by remember { mutableStateOf<Job?>(null) }
     var proofBusy by remember { mutableStateOf(false) }
     var proofStatus by remember { mutableStateOf<String?>(null) }
-    var chatBusy by remember { mutableStateOf(false) }
-    var showDialogueV2 by remember { mutableStateOf(false) }
     var showRuriko by remember { mutableStateOf(false) }
     var showChatMemory by remember { mutableStateOf(false) }
-    var pendingScene by remember { mutableStateOf<ScenePrompt?>(null) }
-    var chatStatus by remember { mutableStateOf<String?>(null) }
     var missionValidationBusy by remember { mutableStateOf(false) }
     var missionValidationStatus by remember { mutableStateOf<String?>(null) }
     var pendingLockHours by remember { mutableStateOf<Int?>(null) }
@@ -883,9 +880,6 @@ private fun RouleteApp() {
                             }
                         },
                         actions = {
-                            if (selected == Screen.Chat && !showDialogueV2) {
-                                TextButton(enabled = !chatBusy, onClick = { showDialogueV2 = true }) { Text("纯文字 V2") }
-                            }
                             BetaTokenChip(count = state.betaTokens, modifier = Modifier.padding(end = 12.dp))
                         },
                         colors = TopAppBarDefaults.topAppBarColors(
@@ -1099,98 +1093,18 @@ private fun RouleteApp() {
                             onTourTargetBounds = { target, bounds -> tutorialBounds[target] = bounds },
                         )
 
-                        Screen.Chat -> if (showDialogueV2) {
-                            DialogueV2Screen(
+                        Screen.Chat -> key(state.aiProvider, state.chatGptLinked, state.chatGptModel, state.chatGptEffort, state.chatGptConfirmed) {
+                            UnifiedChatScreen(
                                 provider = state.aiProvider,
-                                chatGptLinked = state.chatGptLinked,
-                                chatGptModel = state.chatGptModel,
-                                chatGptEffort = state.chatGptEffort,
-                                chatGptConfirmed = state.chatGptConfirmed,
-                                onBack = { showDialogueV2 = false },
+                                linked = state.chatGptLinked,
+                                model = state.chatGptModel,
+                                effort = state.chatGptEffort,
+                                confirmed = state.chatGptConfirmed,
+                                onSaveOrdinary = { lines ->
+                                    state = state.copy(messages = (state.messages + lines).takeLast(ChatHistoryWindow))
+                                },
                             )
-                        } else CompanionChatScreen(
-                            state = state,
-                            busy = chatBusy,
-                            status = chatStatus,
-                            pendingCaption = pendingScene?.caption,
-                            onConfirmImage = {
-                                val scene = pendingScene ?: return@CompanionChatScreen
-                                pendingScene = null
-                                chatBusy = true
-                                chatStatus = "正在用 NovelAI 画。"
-                                scope.launch {
-                                    val result = runCatching {
-                                        withContext(Dispatchers.IO) {
-                                            val bytes = NovelAi.generate(context, scene)
-                                            NovelAi.saveImage(context, bytes)
-                                        }
-                                    }
-                                    chatBusy = false
-                                    result.onSuccess { path ->
-                                        val caption = scene.caption.ifBlank { "画好了。" }
-                                        state = state.copy(messages = (state.messages + ChatLine("assistant", caption, imagePath = path)).takeLast(ChatHistoryWindow))
-                                        chatStatus = null
-                                    }.onFailure { chatStatus = it.message ?: "没有画成。" }
-                                }
-                            },
-                            onCancelImage = {
-                                pendingScene = null
-                                chatStatus = "这张图取消了，没有消耗额度。"
-                            },
-                            onSend = { text, images ->
-                                if (!state.canAskAi()) {
-                                    chatStatus = state.aiMissingMessage()
-                                    return@CompanionChatScreen
-                                }
-                                val spoken = when {
-                                    text.isNotBlank() && images.isNotEmpty() -> "$text\n（附了 ${images.size} 张照片）"
-                                    text.isNotBlank() -> text
-                                    else -> "（发了 ${images.size} 张照片）"
-                                }
-                                chatBusy = true
-                                chatStatus = if (images.isEmpty()) "正在发给她。" else "正在把照片发给她。"
-                                val chatState = state
-                                val sentAt = System.currentTimeMillis()
-                                scope.launch {
-                                    val reply = runCatching {
-                                        withContext(Dispatchers.IO) {
-                                            val earliestRecent = chatState.messages.takeLast(RecentChatContext).firstOrNull()?.id
-                                            val memory = ChatMemoryStore.prepare(context, earliestRecent)
-                                            val prompt = chatPrompt(context, chatState, spoken, memory, images.size)
-                                            val response = decodeCompanionReply(AiChannel.complete(context, chatState, prompt, images))
-                                            val memoryResult = runCatching {
-                                                ChatMemoryStore.recordReply(context, memory, response, spoken, sentAt)
-                                            }
-                                            response to memoryResult
-                                        }
-                                    }
-                                    chatBusy = false
-                                    reply.onSuccess { (response, memoryResult) ->
-                                        val effects = ReplyEffects()
-                                        val provider = chatState.aiProvider.takeIf { images.isEmpty() }
-                                        val model = when (provider) {
-                                            "chatgpt" -> chatState.chatGptModel
-                                            "grok" -> chatState.grokModel.takeIf { it in GrokModels } ?: GrokModels.first()
-                                            else -> null // Gemini's fallback path does not expose the responding model.
-                                        }
-                                        state = state.acceptReply(
-                                            context, spoken, response, effects = effects,
-                                            expressionProvider = provider, expressionModel = model,
-                                        )
-                                        pendingScene = effects.scene
-                                        val pendingCount = memoryResult.getOrDefault(0)
-                                        chatStatus = when {
-                                            effects.scene != null -> "她想画一张。确认后才会用 NovelAI 额度。"
-                                            memoryResult.isFailure -> "本次聊天的记忆更新未能保存。"
-                                            pendingCount > 0 -> "新增 $pendingCount 条记忆建议，可去「设置 → 聊天记忆」核对。"
-                                            else -> null
-                                        }
-                                    }.onFailure {
-                                        chatStatus = it.message ?: "没有送到。"
-                                    }
-                                }
-                            },
-                        )
+                        }
                         Screen.Vault -> VaultScreen(
                             grantUntil = state.vaultGrantUntil,
                             onGrantUsed = { state = state.copy(vaultGrantUntil = 0L) },

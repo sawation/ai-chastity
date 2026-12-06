@@ -428,12 +428,12 @@ internal fun DialogueV2Screen(
     }
 }
 
-private data class OpenDialogueArchive(val name: String, val history: DialogueV2History)
+internal data class OpenDialogueArchive(val name: String, val history: DialogueV2History)
 
 private enum class DialogueArchiveAction { Open, Create, Imported }
 
 @Composable
-private fun DialogueArchiveDialog(
+internal fun DialogueArchiveDialog(
     conversations: ConversationRepository,
     onDismiss: () -> Unit,
     onOpened: (OpenDialogueArchive) -> Unit,

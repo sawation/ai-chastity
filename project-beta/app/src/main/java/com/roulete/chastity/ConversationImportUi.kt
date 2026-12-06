@@ -86,10 +86,14 @@ internal fun ConversationImportDialog(
 }
 
 @Composable
-internal fun ImportedConversationDialog(snapshot: ConversationSnapshot, onDismiss: () -> Unit) {
+internal fun ImportedConversationDialog(
+    snapshot: ConversationSnapshot,
+    onDismiss: () -> Unit,
+    title: String = "已导入的对话",
+) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("已导入的对话") },
+        title = { Text(title) },
         text = {
             if (snapshot.messages.isEmpty()) {
                 Text("这个档案没有对话。")

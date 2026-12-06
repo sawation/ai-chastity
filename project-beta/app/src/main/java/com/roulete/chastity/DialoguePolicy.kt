@@ -114,7 +114,7 @@ internal object DialogueTextBoundary {
         RegexOption.IGNORE_CASE,
     )
     private val actionEnvelope = Regex(
-        """(?i)"(?:actions|tool_calls|function_call)"\s*:|</?(?:tool_call|function_call)(?:\s|>)""",
+        """(?i)"(?:actions|tool_calls?|function_calls?)"\s*:|"role"\s*:\s*"tool"|</?(?:tool_calls?|function_calls?)(?:\s|>)""",
     )
 
     fun acceptsUserText(value: String): Boolean {
@@ -126,9 +126,10 @@ internal object DialogueTextBoundary {
     }
 
     fun acceptsReply(value: String): Boolean {
-        val text = value.trimStart()
+        val text = Normalizer.normalize(value, Normalizer.Form.NFKC)
+            .filterNot { Character.getType(it) == Character.FORMAT.toInt() }.trimStart()
         return text.isNotBlank() && !hasInvalidControls(text) && !actionEnvelope.containsMatchIn(text) &&
-            !text.startsWith("{") && !text.startsWith("[{") &&
+            !text.startsWith("{") && !(text.startsWith("[") && text.drop(1).trimStart().startsWith("{")) &&
             !text.startsWith("\u0060\u0060\u0060json", ignoreCase = true)
     }
 
