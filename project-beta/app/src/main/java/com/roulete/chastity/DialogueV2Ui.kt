@@ -76,8 +76,9 @@ internal fun DialogueV2Screen(
     }
     var pageReset by remember { mutableStateOf(0) }
     val session = remember(context, localRole, provider, chatGptLinked, chatGptModel, chatGptConfirmed, archive, pageReset) {
-        val feedbackStore = ExpressionFeedbackStore(context)
-        DialogueV2Session(localRole, archive?.history, feedbackStore::dialogueReference)
+        val store = archive?.history
+        if (store == null) DialogueV2Session()
+        else DialogueV2Session(localRole, store, ExpressionFeedbackStore(context)::dialogueReference)
     }
     val state by session.state.collectAsState()
     val roleState by localRole.state.collectAsState()
@@ -92,17 +93,24 @@ internal fun DialogueV2Screen(
     var confirmDelete by remember(session) { mutableStateOf(false) }
     var archiveDialog by remember(session) { mutableStateOf(false) }
     var importDialog by remember(session) { mutableStateOf(false) }
-    var roleSettingsOpen by remember { mutableStateOf(false) }
+    var memoryDialog by remember(session) { mutableStateOf(false) }
+    var openedMemory by remember(session) { mutableStateOf<MemoryRepository?>(null) }
+    var useRoleMemory by remember(session, endpoint, openedMemory) { mutableStateOf(false) }
+    var roleSettingsOpen by remember(session) { mutableStateOf(false) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val reminderEnabled = roleState.local?.reminder?.enabled == true
     val conversationIdle by rememberUpdatedState(
-        !state.busy && !confirmClear && !confirmDelete && !archiveDialog && !importDialog && draft.isBlank(),
+        !state.busy && !confirmClear && !confirmDelete && !archiveDialog && !importDialog && !memoryDialog && draft.isBlank(),
     )
+    val memoryHandle = openedMemory
+    DisposableEffect(memoryHandle) { onDispose { memoryHandle?.close() } }
 
     DisposableEffect(session, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 archive?.history?.close()
+                openedMemory?.close()
+                openedMemory = null
                 session.close()
                 archive = null
                 pageReset++
@@ -115,9 +123,11 @@ internal fun DialogueV2Screen(
         }
     }
     LaunchedEffect(session) { session.loadHistory() }
-    LaunchedEffect(localRole, roleSettingsOpen) { localRole.load() }
-    LaunchedEffect(localRole, lifecycle, reminderEnabled, roleSettingsOpen) {
-        if (reminderEnabled && !roleSettingsOpen) {
+    LaunchedEffect(localRole, roleSettingsOpen, archive != null) {
+        if (archive != null) localRole.load()
+    }
+    LaunchedEffect(localRole, lifecycle, reminderEnabled, roleSettingsOpen, archive != null) {
+        if (archive != null && reminderEnabled && !roleSettingsOpen) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 localRole.noteActivity()
                 while (isActive) {
@@ -135,6 +145,8 @@ internal fun DialogueV2Screen(
 
     fun leavePage() {
         session.close()
+        openedMemory?.close()
+        openedMemory = null
         archive?.history?.close()
         archive = null
         onBack()
@@ -196,16 +208,32 @@ internal fun DialogueV2Screen(
             }
         }
     }
+    if (memoryDialog && archive != null) {
+        RoleMemoryDialog(
+            repository = openedMemory,
+            onOpen = { opened ->
+                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) openedMemory = opened
+                else opened.close()
+            },
+            onLock = {
+                openedMemory?.close()
+                openedMemory = null
+            },
+            onDismiss = { memoryDialog = false },
+        )
+    }
     Column(
         Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Text("纯文字对话 V2", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-            TextButton(enabled = !state.busy, onClick = {
-                localRole.noteActivity()
-                roleSettingsOpen = true
-            }) { Text("角色设置") }
+            if (archive != null) {
+                TextButton(enabled = !state.busy, onClick = {
+                    localRole.noteActivity()
+                    roleSettingsOpen = true
+                }) { Text("角色设置") }
+            }
             TextButton(onClick = { leavePage() }) { Text("返回 V1") }
         }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -225,7 +253,7 @@ internal fun DialogueV2Screen(
             }
         }
         unavailable?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        roleState.notice?.let { notice ->
+        roleState.notice?.takeIf { archive != null }?.let { notice ->
             Card(Modifier.fillMaxWidth()) {
                 Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(notice.wording, modifier = Modifier.weight(1f))
@@ -269,7 +297,9 @@ internal fun DialogueV2Screen(
                         }
                         if (isLatest && turn.versions.size < DialogueV2VersionLimit) {
                             TextButton(enabled = !state.busy && endpoint != null, onClick = {
-                                val options = DialogueV2Options(useRecentContext, useExpressionReference)
+                                val options = DialogueV2Options(
+                                    useRecentContext, useExpressionReference, openedMemory.takeIf { useRoleMemory },
+                                )
                                 scope.launch { session.regenerateLatest(options, endpoint) }
                             }) { Text(if (archive == null) "生成另一版" else "重发本轮文字生成另一版") }
                         }
@@ -291,12 +321,23 @@ internal fun DialogueV2Screen(
             } else {
                 Text("档案前文留在本机。", style = MaterialTheme.typography.bodySmall)
             }
-            DialogueV2Option(
-                label = "参考本地归纳的表达风格",
-                checked = useExpressionReference,
-                enabled = !state.busy,
-                onChange = { useExpressionReference = it },
-            )
+            if (archive != null) {
+                DialogueV2Option(
+                    label = "参考本地归纳的表达风格",
+                    checked = useExpressionReference,
+                    enabled = !state.busy,
+                    onChange = { useExpressionReference = it },
+                )
+                TextButton(enabled = !state.busy, onClick = { memoryDialog = true }) { Text("角色记忆") }
+                if (openedMemory != null) {
+                    DialogueV2Option(
+                        label = "本页发送时可引用相关的已确认摘要",
+                        checked = useRoleMemory,
+                        enabled = !state.busy,
+                        onChange = { useRoleMemory = it },
+                    )
+                }
+            }
             if (state.turns.isNotEmpty()) {
                 TextButton(enabled = !state.busy, onClick = { confirmClear = true }) {
                     Text(if (archive == null) "清理本页对话" else "清空档案对话")
@@ -327,7 +368,7 @@ internal fun DialogueV2Screen(
                 if (diagnostics.growthHints.isNotEmpty()) {
                     Text("成长风格：${diagnostics.growthHints.joinToString("、") { it.label }}", style = MaterialTheme.typography.bodySmall)
                 }
-                roleState.error?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                roleState.error?.takeIf { archive != null }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 diagnostics.reference?.let { reference ->
                     Text(
                         "本地评价 ${reference.relatedRecords}/${reference.eligibleRecords} 条相关 · " +
@@ -363,7 +404,7 @@ internal fun DialogueV2Screen(
             onValueChange = {
                 if (it.length <= DialogueV2InputLimit) {
                     draft = it
-                    localRole.noteActivity()
+                    if (archive != null) localRole.noteActivity()
                 }
             },
             label = { Text("文字消息") },
@@ -376,7 +417,9 @@ internal fun DialogueV2Screen(
             enabled = !state.busy && state.historyReady && endpoint != null && draft.isNotBlank(),
             onClick = {
                 val submitted = draft
-                val options = DialogueV2Options(useRecentContext, useExpressionReference)
+                val options = DialogueV2Options(
+                    useRecentContext, useExpressionReference, openedMemory.takeIf { useRoleMemory },
+                )
                 scope.launch {
                     if (session.submit(submitted, options, endpoint) && draft == submitted) draft = ""
                 }

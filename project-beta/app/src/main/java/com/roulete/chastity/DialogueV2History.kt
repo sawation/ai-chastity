@@ -33,6 +33,11 @@ internal class DialogueV2History private constructor(
 
     fun load(): DialogueHistorySnapshot = synchronized(lock) { read() }
 
+    fun conversationId(): String = synchronized(keyLock) {
+        check(!closed)
+        "archive:" + dialogueFingerprint(file.name.toByteArray(Charsets.US_ASCII) + salt)
+    }
+
     fun save(expectedRevision: UUID?, turns: List<DialogueV2Turn>): DialogueHistorySnapshot? = synchronized(lock) {
         if (read().revision != expectedRevision) return@synchronized null
         write(turns)
@@ -88,16 +93,7 @@ internal class DialogueV2History private constructor(
     }
 
     private fun read(envelope: ByteArray = readEnvelope(file)): DialogueHistorySnapshot {
-        check(envelope.copyOfRange(Magic.size, HeaderSize).contentEquals(salt))
-        val nonce = envelope.copyOfRange(HeaderSize, HeaderSize + NonceSize)
-        val plaintext = cipher(Cipher.DECRYPT_MODE, nonce).doFinal(
-            envelope, HeaderSize + NonceSize, envelope.size - HeaderSize - NonceSize,
-        )
-        val root = try {
-            JSONObject(plaintext.toString(Charsets.UTF_8))
-        } finally {
-            plaintext.fill(0)
-        }
+        val root = decryptObject(envelope)
         check(root.getInt("format") == 1)
         val rows = root.getJSONArray("turns")
         check(rows.length() <= DialogueV2HistoryLimit)
@@ -118,6 +114,19 @@ internal class DialogueV2History private constructor(
         return DialogueHistorySnapshot(UUID.fromString(root.getString("revision")), turns, source)
     }
 
+    private fun decryptObject(envelope: ByteArray = readEnvelope(file)): JSONObject {
+        check(envelope.copyOfRange(Magic.size, HeaderSize).contentEquals(salt))
+        val nonce = envelope.copyOfRange(HeaderSize, HeaderSize + NonceSize)
+        val plaintext = cipher(Cipher.DECRYPT_MODE, nonce).doFinal(
+            envelope, HeaderSize + NonceSize, envelope.size - HeaderSize - NonceSize,
+        )
+        return try {
+            JSONObject(plaintext.toString(Charsets.UTF_8))
+        } finally {
+            plaintext.fill(0)
+        }
+    }
+
     private fun write(turns: List<DialogueV2Turn>): DialogueHistorySnapshot {
         return DialogueHistorySnapshot(UUID.randomUUID(), turns).also(::writeSnapshot)
     }
@@ -133,6 +142,10 @@ internal class DialogueV2History private constructor(
         }
         val json = JSONObject().put("format", 1).put("revision", snapshot.revision.toString()).put("turns", JSONArray(rows))
         snapshot.importSource?.let { json.put("importSource", it.archiveId) }
+        encryptObject(json)
+    }
+
+    private fun encryptObject(json: JSONObject) {
         val plaintext = json.toString().toByteArray(Charsets.UTF_8)
         val nonce = randomBytes(NonceSize)
         val encrypted = try {
@@ -141,6 +154,18 @@ internal class DialogueV2History private constructor(
             plaintext.fill(0)
         }
         writeDialogueLocalFile(file, Magic + salt + nonce + encrypted, MaxBytes)
+    }
+
+    /** An independently named, authenticated local document using the archive envelope. */
+    internal class SealedDocument internal constructor(private val handle: DialogueV2History) : AutoCloseable {
+        fun <T> read(convert: (JSONObject) -> T): T = synchronized(lock) { convert(handle.decryptObject()) }
+
+        fun update(change: (JSONObject) -> Boolean) = synchronized(lock) {
+            val root = handle.decryptObject()
+            if (change(root)) handle.encryptObject(root)
+        }
+
+        override fun close() = handle.close()
     }
 
     private fun cipher(mode: Int, nonce: ByteArray): Cipher {
@@ -177,19 +202,45 @@ internal class DialogueV2History private constructor(
 
         fun create(directory: File, name: String, passphrase: CharArray): DialogueV2History {
             val file = archiveFile(directory, name)
+            return createSealed(file, passphrase) { it.write(emptyList()) }
+        }
+
+        private fun createSealed(file: File, passphrase: CharArray, initial: (DialogueV2History) -> Unit): DialogueV2History {
             val salt = randomBytes(SaltSize)
             val archive = DialogueV2History(file, salt, deriveKey(passphrase, salt))
             return archive.initialize {
                 check(!file.exists())
-                archive.write(emptyList())
+                initial(archive)
             }
         }
 
         fun unlock(directory: File, name: String, passphrase: CharArray): DialogueV2History {
             val file = archiveFile(directory, name)
+            return unlockSealed(file, passphrase) { it.read() }
+        }
+
+        private fun unlockSealed(file: File, passphrase: CharArray, validate: (DialogueV2History) -> Unit): DialogueV2History {
             val salt = synchronized(lock) { readEnvelope(file).copyOfRange(Magic.size, HeaderSize) }
             val archive = DialogueV2History(file, salt, deriveKey(passphrase, salt))
-            return archive.initialize { archive.read() }
+            return archive.initialize { validate(archive) }
+        }
+
+        fun openMemoryDocument(
+            directory: File,
+            roleId: String,
+            name: String,
+            passphrase: CharArray,
+            create: Boolean,
+        ): SealedDocument {
+            require(validName(name) && roleId.matches(Regex("[a-z0-9-]{1,48}")))
+            val id = dialogueFingerprint("role-memory-v1:$roleId:${name.trim()}")
+            val file = File(directory, "$id.vault")
+            val handle = if (create) createSealed(file, passphrase) {
+                it.encryptObject(JSONObject().put("format", "role-memory-v1").put("entries", JSONArray()))
+            } else unlockSealed(file, passphrase) {
+                check(it.decryptObject().getString("format") == "role-memory-v1")
+            }
+            return SealedDocument(handle)
         }
 
         fun validName(name: String): Boolean = name.trim().let { trimmed ->

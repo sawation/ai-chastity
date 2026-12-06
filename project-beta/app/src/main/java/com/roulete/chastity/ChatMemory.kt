@@ -59,6 +59,15 @@ internal data class ChatMemoryContext(
 }
 
 internal object ChatMemoryStore {
+    /** Matches user-supplied wording only. This path never lists a legacy installation's notes. */
+    fun findReviewedOrigin(context: Context, wording: String): ReviewedMemoryOrigin? {
+        val db = BetalockerDatabase.get(context)
+        return db.runInTransaction(Callable {
+            val dao = db.dao()
+            reviewedLegacyOrigin(dao.getChatMemory(), dao.findAcceptedMemoryWording(wording), wording)
+        })
+    }
+
     fun prepare(context: Context, beforeId: String?): ChatMemoryContext {
         val dao = BetalockerDatabase.get(context).dao()
         val saved = dao.getChatMemory() ?: ChatMemoryEntity()

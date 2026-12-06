@@ -185,6 +185,9 @@ interface BetalockerDao {
     @Query("SELECT * FROM chat_memory_suggestions WHERE `key` = :key AND status = 'pending'")
     fun getPendingMemorySuggestion(key: String): ChatMemorySuggestionEntity?
 
+    @Query("SELECT * FROM chat_memory_suggestions WHERE status = 'accepted' AND text = :wording ORDER BY createdAt, `key` LIMIT 1")
+    fun findAcceptedMemoryWording(wording: String): ChatMemorySuggestionEntity?
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     fun insertMemorySuggestions(suggestions: List<ChatMemorySuggestionEntity>): List<Long>
 

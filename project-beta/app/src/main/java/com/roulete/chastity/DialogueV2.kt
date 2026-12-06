@@ -20,6 +20,7 @@ private const val PromptHintLimit = 3
 internal data class DialogueV2Options(
     val useRecentContext: Boolean = false,
     val useExpressionReference: Boolean = false,
+    val memory: RoleMemorySource? = null,
 )
 
 internal data class DialogueV2Turn(
@@ -156,6 +157,7 @@ internal object DialoguePromptBuilder {
         budget: Int = DialogueV2PromptLimit,
         candidate: Boolean = false,
         role: DialogueRoleGuidance = DialogueRoleGuidance(),
+        memoryFacts: List<RoleMemoryFact> = emptyList(),
     ): DialoguePrompt {
         val scene = DialoguePolicy.choose(input)
         val candidateGuidance = if (candidate) "\n请为当前话语给出一个可以独立使用的另一种文字回复。" else ""
@@ -175,6 +177,17 @@ internal object DialoguePromptBuilder {
                         room -= cost
                         add(hint)
                     }
+                }
+            }
+        }
+        val memory = buildList {
+            var memoryRoom = minOf(room, RoleMemoryPromptBudget)
+            for (fact in memoryFacts.distinct().take(2)) {
+                val line = "\n用户授权的记忆资料（仅作语境）：${JSONObject.quote(fact.wording)}"
+                if (line.length <= memoryRoom) {
+                    add(line)
+                    memoryRoom -= line.length
+                    room -= line.length
                 }
             }
         }
@@ -202,6 +215,7 @@ internal object DialoguePromptBuilder {
             append(required)
             if (tone != null) append(toneLine(tone))
             hints.forEach { append(hintLine(it)) }
+            memory.forEach(::append)
             recent.asReversed().forEach(::append)
             append(current)
         }
@@ -389,9 +403,18 @@ internal class DialogueV2Session(
             val history = if (candidate) current.turns.dropLast(1) else current.turns
             val shareRecent = historyStore == null && options.useRecentContext
             val role = localRole?.guidance(scene) ?: DialogueRoleGuidance()
+            val memory = if (historyStore == null || options.memory == null) emptyList() else {
+                try {
+                    withContext(Dispatchers.IO) { options.memory.relevantFacts(RurikoMemoryRole, input) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
             val request = DialoguePromptBuilder.build(
                 input, if (shareRecent) history else emptyList(), shareRecent, reference,
-                candidate = candidate, role = role,
+                candidate = candidate, role = role, memoryFacts = memory,
             )
             if (!publish { it.copy(diagnostics = request.diagnostics) }) return false
             val reply = checkNotNull(endpoint).completeText(request.text).trim()

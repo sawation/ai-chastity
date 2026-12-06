@@ -35,6 +35,11 @@ internal data class ConversationMessage(
 
 internal data class ConversationSnapshot(val id: String, val messages: List<ConversationMessage>)
 
+internal sealed interface ConversationHistorySource {
+    data class Ordinary(val messages: MessageRepository, val limit: Int, val ratedIds: Set<String> = emptySet()) : ConversationHistorySource
+    data class UnlockedArchive(val history: DialogueV2History) : ConversationHistorySource
+}
+
 internal class MessageRepository(private val legacy: BetalockerDao) {
     fun recentLegacy(limit: Int): List<ChatLine> = legacy.getRecentChat(limit).asReversed().map { it.toChatLine() }
 
@@ -105,8 +110,19 @@ internal class ConversationRepository(private val root: File) {
 
     fun openImportedArchive(name: String, passphrase: CharArray): ConversationSnapshot =
         DialogueV2History.unlock(importedArchives, name, passphrase).use { archive ->
-            archive.load().asImportedConversation()
+            val snapshot = archive.load()
+            val provenance = checkNotNull(snapshot.importSource)
+            snapshot.asConversation("import:${provenance.archiveId}:${snapshot.revision}")
         }
+
+    fun loadHistory(source: ConversationHistorySource): ConversationSnapshot = when (source) {
+        is ConversationHistorySource.Ordinary -> source.messages.legacyConversation(source.limit, source.ratedIds)
+        is ConversationHistorySource.UnlockedArchive -> {
+            val snapshot = source.history.load()
+            val id = source.history.conversationId()
+            snapshot.asConversation(id, "$id:${snapshot.revision}")
+        }
+    }
 }
 
 internal fun ChatMessageEntity.asConversationMessages(ratedMessageIds: Set<String>): List<ConversationMessage> {
@@ -136,11 +152,9 @@ internal fun ChatMessageEntity.asConversationMessages(ratedMessageIds: Set<Strin
     ) else listOf(message)
 }
 
-private fun DialogueHistorySnapshot.asImportedConversation(): ConversationSnapshot {
-    val provenance = checkNotNull(importSource)
-    val snapshotId = "import:${provenance.archiveId}:$revision"
+private fun DialogueHistorySnapshot.asConversation(snapshotId: String, rowScope: String = snapshotId): ConversationSnapshot {
     val messages = turns.flatMapIndexed { index, turn ->
-        val prefix = "$snapshotId:$index"
+        val prefix = "$rowScope:$index"
         val prompt = ConversationMessage(
             "$prefix:user", null, index.toLong(), null, ConversationRole.User,
             ConversationMessageKind.Text, text = turn.user,
