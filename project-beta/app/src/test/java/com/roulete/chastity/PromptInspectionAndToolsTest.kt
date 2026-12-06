@@ -23,7 +23,7 @@ class PromptInspectionAndToolsTest {
             DialogueReference(hints = listOf(DialogueStyleHint.Continuity)),
             memoryFacts = listOf(approved, approved),
             studyPractice = StudyPractice.ShortReading,
-            useCuratedRuriko = true,
+            persona = testRurikoPersona(),
         )
         val records = built.diagnostics.inspectedSections
         assertEquals(built.text.length, records.sumOf { it.characters })
@@ -48,7 +48,6 @@ class PromptInspectionAndToolsTest {
             budget = baseline.text.length,
             memoryFacts = listOf(RoleMemoryFact.ConversationPractice),
             studyPractice = StudyPractice.OneSentence,
-            useCuratedRuriko = true,
         )
         assertEquals(baseline.text, tight.text)
         assertEquals(baseline.diagnostics.inspectedSections, tight.diagnostics.inspectedSections)
@@ -62,7 +61,7 @@ class PromptInspectionAndToolsTest {
     @Test
     fun ordinaryRequestCanUseOneLocalExerciseButTemporaryAndCandidateRequestsNeverInheritIt() = runBlocking {
         val sent = mutableListOf<String>()
-        val result = UnifiedChat().send(
+        val result = UnifiedChat(testRurikoPersona()).send(
             UnifiedConversationMode.Ordinary, "想学日语", 0, false, false, null,
             DialogueTextEndpoint { sent += it; error("SYNTHETIC_REMOTE_ERROR_CREDENTIAL") },
             studyPractice = ChatLocalTools(UnifiedConversationMode.Ordinary) { 0L }.allowedPractice(StudyPractice.OneSentence),
@@ -76,13 +75,13 @@ class PromptInspectionAndToolsTest {
         assertEquals(sent.last().length, failed.diagnostics.inspectedSections.sumOf { it.characters })
 
         val fakeEndpoint = DialogueTextEndpoint { sent += it; "来练习吧。" }
-        val temporary = UnifiedChat().send(
+        val temporary = UnifiedChat(testRurikoPersona()).send(
             UnifiedConversationMode.Temporary, "想学日语", 0, false, true, null, fakeEndpoint,
             studyPractice = StudyPractice.ShortReading,
         ) as UnifiedChatResult.Sent
         assertFalse(sent.last().contains(StudyPractice.ShortReading.promptText))
         assertFalse(temporary.reply.diagnostics.inspectedSections.any { it.kind == PromptSectionKind.StudyTask })
-        val candidate = UnifiedChat().generateCandidate("给一个例句", fakeEndpoint) as UnifiedChatResult.Sent
+        val candidate = UnifiedChat(testRurikoPersona()).generateCandidate("给一个例句", fakeEndpoint) as UnifiedChatResult.Sent
         assertTrue(candidate.reply.diagnostics.inspectedSections.any { it.kind == PromptSectionKind.Candidate })
         assertFalse(candidate.reply.diagnostics.inspectedSections.any { it.kind == PromptSectionKind.StudyTask })
         assertEquals(3, sent.size)

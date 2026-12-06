@@ -64,7 +64,10 @@ internal fun UnifiedChatScreen(
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val conversations = remember(context) { ConversationRepository(context.noBackupFilesDir) }
-    val send = remember(context) { UnifiedChat { text -> ExpressionFeedbackStore(context).dialogueReference(text) } }
+    val send = remember(context) {
+        val persona = RurikoSkillRouter { path -> context.assets.open(path).bufferedReader().use { it.readText() } }
+        UnifiedChat(persona) { text -> ExpressionFeedbackStore(context).dialogueReference(text) }
+    }
     val localRole = remember(context) {
         DialogueRoleSession(DialogueRoleRepository(File(context.noBackupFilesDir, "dialogue-v2-role.json")))
     }
@@ -88,6 +91,7 @@ internal fun UnifiedChatScreen(
     var pageRows by remember(mode) { mutableStateOf(emptyList<ChatLine>()) }
     var useMemory by remember(mode, openedMemory) { mutableStateOf(false) }
     var useExpressions by remember(mode) { mutableStateOf(false) }
+    var shareRecentOnce by remember(mode, selectedNamed?.info?.id) { mutableStateOf(false) }
     var showOptions by remember { mutableStateOf(false) }
     var showArchives by remember { mutableStateOf(false) }
     var showNamed by remember { mutableStateOf(false) }
@@ -124,6 +128,7 @@ internal fun UnifiedChatScreen(
     }
     val onStop by rememberUpdatedState {
         visibilityVersion++
+        shareRecentOnce = false
         diagnostics = null
         showTools = false
         showArchives = false
@@ -368,9 +373,8 @@ internal fun UnifiedChatScreen(
             scope.launch {
                 try {
                     val result = withContext(Dispatchers.IO) {
-                        val endpoint = DialogueTextEndpoint { prompt ->
+                        val endpoint = ChatGptSubscription.dialogueEndpoint(context, model, effort) {
                             check(withContext(Dispatchers.Main.immediate) { visibilityVersion == epoch && mode == selectedMode })
-                            ChatGptSubscription.completeText(context, prompt, model, effort)
                         }
                         val target = sheet.archiveTarget
                         if (encryptedHistory != null && target != null) {
@@ -512,6 +516,12 @@ internal fun UnifiedChatScreen(
                                     onClick = { useMemory = !useMemory; showOptions = false },
                                 )
                             }
+                            if (!showingOldHistory && mode in setOf(UnifiedConversationMode.Ordinary, UnifiedConversationMode.NamedOrdinary)) {
+                                DropdownMenuItem(
+                                    text = { Text(if (shareRecentOnce) "取消发送相关近轮" else "仅下次发送随附相关近轮") },
+                                    onClick = { shareRecentOnce = !shareRecentOnce; showOptions = false },
+                                )
+                            }
                             if (mode == UnifiedConversationMode.Ordinary) {
                                 DropdownMenuItem(text = { Text("表达库") }, onClick = { showOptions = false; showExpressions = true })
                                 DropdownMenuItem(
@@ -566,6 +576,8 @@ internal fun UnifiedChatScreen(
                     val selectedHistory = encryptedHistory
                     val selectedMemory = openedMemory.takeIf { useMemory && selectedMode != UnifiedConversationMode.Temporary }
                     val allowExpressions = useExpressions
+                    val recent = if (shareRecentOnce) DialogueContextBuilder.turns(lines) else emptyList()
+                    shareRecentOnce = false
                     val selectedPractice = tools.allowedPractice(studyPractice)
                     studyPractice = null
                     val requestedVersion = visibilityVersion
@@ -576,15 +588,13 @@ internal fun UnifiedChatScreen(
                             val result = withContext(Dispatchers.IO) {
                                 val answer = send.send(
                                     selectedMode, input, photos.size, photos.isNotEmpty(), allowExpressions,
-                                    selectedMemory, DialogueTextEndpoint { prompt ->
+                                    selectedMemory, ChatGptSubscription.dialogueEndpoint(context, model, effort, photos) {
                                         check(withContext(Dispatchers.Main.immediate) { visibilityVersion == requestedVersion })
-                                        if (photos.isEmpty()) ChatGptSubscription.completeText(context, prompt, model, effort)
-                                        else ChatGptSubscription.completeImages(context, prompt, photos, model, effort)
                                     },
                                     archive = selectedHistory,
                                     role = if (selectedMode == UnifiedConversationMode.Temporary) DialogueRoleGuidance()
                                     else localRole.guidance(DialoguePolicy.choose(input)),
-                                    studyPractice = selectedPractice,
+                                    studyPractice = selectedPractice, approvedRecentTurns = recent,
                                 )
                                 if (answer is UnifiedChatResult.Sent && selectedMode != UnifiedConversationMode.Temporary) {
                                     localRole.recordCompletedTurn(answer.reply.diagnostics.scene)
@@ -638,7 +648,8 @@ private fun UnifiedPromptInspector(diagnostics: DialoguePromptDiagnostics, onClo
         title = { Text("最近请求检查") },
         text = {
             Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("${diagnostics.characters} 字符 · 实际 Token 用量：接口未提供")
+                Text("${diagnostics.characters} / ${diagnostics.characterLimit} 字符 · 约 ${diagnostics.estimatedTokens} Tokens")
+                Text("适配器未提供实际 Token 用量。")
                 Text("本地工具不会由模型调用。")
                 diagnostics.inspectedSections.forEach { section ->
                     Column {
@@ -653,6 +664,7 @@ private fun UnifiedPromptInspector(diagnostics: DialoguePromptDiagnostics, onClo
                 val absent = listOf(PromptSectionKind.Skill, PromptSectionKind.Memory, PromptSectionKind.Expression,
                     PromptSectionKind.History, PromptSectionKind.StudyTask).filterNot { it in present }
                 if (absent.isNotEmpty()) Text("本次未发送：${absent.joinToString("、") { it.label }}")
+                diagnostics.skippedSections.forEach { skip -> Text("${skip.name} · ${skip.reason}") }
             }
         },
         confirmButton = { TextButton(onClick = onClose) { Text("关闭") } },

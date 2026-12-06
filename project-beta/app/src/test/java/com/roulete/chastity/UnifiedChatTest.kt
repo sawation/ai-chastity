@@ -39,7 +39,7 @@ class UnifiedChatTest {
     fun ordinarySendDefaultsToOneCuratedV2RequestAndPlainReply() = runBlocking {
         var calls = 0
         var referenceReads = 0
-        val flow = UnifiedChat { referenceReads++; error("unexpected reference lookup") }
+        val flow = UnifiedChat(testRurikoPersona()) { referenceReads++; error("unexpected reference lookup") }
         val input = "想学日语，怎么学比较顺？"
         val result = flow.send(
             UnifiedConversationMode.Ordinary, input, 0, false, false, null,
@@ -47,9 +47,9 @@ class UnifiedChatTest {
                 calls++
                 assertTrue(it.contains(input))
                 assertTrue(it.contains(DialogueScene.Study.guidance))
-                assertEquals(1, it.split(RurikoV4TextModule.Core.guidance).size - 1)
-                assertEquals(1, it.split(RurikoV4TextModule.Learning.guidance).size - 1)
-                assertFalse(it.contains(RurikoV4TextModule.Relationship.guidance))
+                assertEquals(1, it.split("人格：").size - 1)
+                assertEquals(1, it.split("一般学习：").size - 1)
+                assertEquals(1, it.split("关系定位：").size - 1)
                 assertFalse(it.contains("近轮用户"))
                 "可以先挑三条例句。"
             }, at = 47,
@@ -60,7 +60,7 @@ class UnifiedChatTest {
         assertEquals("可以先挑三条例句。", reply.text)
         assertEquals(input, reply.userText)
         assertEquals(47L, reply.at)
-        assertEquals(listOf(RurikoV4TextModule.Core, RurikoV4TextModule.Learning), reply.diagnostics.curatedModules)
+        assertEquals(RurikoSkillRouter.requiredModules + RurikoV4TextModule.Learning, reply.diagnostics.curatedModules)
         assertEquals(0, reply.diagnostics.approvedMemoryCount)
     }
 
@@ -70,7 +70,7 @@ class UnifiedChatTest {
         var expressionReads = 0
         val sampleCode = "001122334455"
         val hint = DialogueStyleHint.Colloquial
-        val pipeline = UnifiedChat {
+        val pipeline = UnifiedChat(testRurikoPersona()) {
             expressionReads++
             DialogueReference(
                 hints = listOf(hint),
@@ -116,7 +116,7 @@ class UnifiedChatTest {
             assertTrue(prompt.contains("明确选择了 1 张普通图片"))
             "看上去是天边的云。"
         }
-        val flow = UnifiedChat()
+        val flow = UnifiedChat(testRurikoPersona())
         assertTrue(flow.send(UnifiedConversationMode.Ordinary, "", 1, false, false, null, endpoint) is UnifiedChatResult.Rejected)
         assertTrue(flow.send(UnifiedConversationMode.Archive, "", 1, true, false, null, endpoint) is UnifiedChatResult.Rejected)
         assertTrue(flow.send(UnifiedConversationMode.Ordinary, "", 5, true, false, null, endpoint) is UnifiedChatResult.Rejected)
@@ -130,7 +130,7 @@ class UnifiedChatTest {
 
     @Test
     fun unsupportedOrBlockedRequestsMakeNoCallAndMalformedRepliesNeverRetry() = runBlocking {
-        val flow = UnifiedChat()
+        val flow = UnifiedChat(testRurikoPersona())
         var calls = 0
         val endpoint = DialogueTextEndpoint { calls++; error("SYNTHETIC_PRIVATE_FAILURE_MARKER") }
         assertTrue(dialogueV2Unavailable("grok", true, "synthetic", true) != null)
@@ -161,7 +161,7 @@ class UnifiedChatTest {
         archive.use { open ->
             val start = open.load()
             open.save(start.revision, listOf(DialogueV2Turn("PRIVATE_ARCHIVE_SENTINEL", listOf("旧原回复。", "旧候选。"), 1)))
-            val flow = UnifiedChat()
+            val flow = UnifiedChat(testRurikoPersona())
             var calls = 0
             val first = flow.send(
                 UnifiedConversationMode.Archive, "那后来呢？", 0, false, false, null,

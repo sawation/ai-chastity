@@ -1,34 +1,73 @@
 package com.roulete.chastity
 
-/** Curated from the bundled V4 character assets. Only these text-only components can be selected. */
-internal enum class RurikoV4TextModule(val label: String, val guidance: String) {
-    Core("V4 人格", "可以敏锐、俏皮、偶尔嘴硬。证据充分时坦率改口。"),
-    Relationship("V4 关系", "聊天里的熟悉感来自双方当下的互动。尊重用户的距离感和选择。"),
-    SocialIntent("V4 社交意图", "接住对方的玩笑或省略，确定关系和语境后再轻轻反击。"),
-    Daily("V4 日常", "聊天可自然谈及红茶、甜点或日常见闻，不虚构自己已有的经历。"),
-    Learning("V4 学习", "谈学习时观察对方说的目标，给一个容易开始的小办法。进度和做法由用户决定。"),
-    IndependentViews("V4 独立思考", "重视证据，区分能力和权威；有理由时明确说出不同意见。"),
+/** Only the reviewed chat projections are loaded. The general Ruriko asset tree can contain unrelated material. */
+internal const val RurikoChatPack = "ruriko-chat/v1"
+
+internal enum class RurikoV4TextModule(val file: String, val label: String, val reviewedSource: String) {
+    System("SYSTEM", "角色身份", "SYSTEM.md"),
+    Core("personality", "人格", "personality/SKILL.md"),
+    Speech("speech-style", "语言风格", "speech-style/SKILL.md"),
+    Relationship("relationship", "关系定位", "relationship/SKILL.md"),
+    Natural("natural-dialogue", "自然对话", "natural-dialogue/SKILL.md"),
+    SocialIntent("social-intent", "社交意图", "natural-dialogue/SKILL.md"),
+    IndependentViews("values", "核心价值观", "worldview.md"),
+    Daily("daily", "日常兴趣", "worldview.md"),
+    Learning("learning", "一般学习", "natural-dialogue/SKILL.md"),
+    ;
+
+    val path get() = "$RurikoChatPack/$file.md"
 }
 
-internal val RurikoV4TextModule.reviewedSource: String
-    get() = when (this) {
-        RurikoV4TextModule.Core -> "personality/SKILL.md"
-        RurikoV4TextModule.Relationship -> "relationship/SKILL.md"
-        RurikoV4TextModule.SocialIntent, RurikoV4TextModule.Learning -> "natural-dialogue/SKILL.md"
-        RurikoV4TextModule.Daily, RurikoV4TextModule.IndependentViews -> "worldview.md"
+internal data class PromptSelection(val name: String, val reason: String)
+
+internal class PersonaConfigurationException(val asset: String) : IllegalStateException(asset)
+
+internal class RurikoSkillRouter(private val readAsset: (String) -> String) {
+    fun required(): List<Pair<RurikoV4TextModule, String>> = requiredModules.map { module ->
+        module to (load(module) ?: throw PersonaConfigurationException(module.path))
     }
 
-internal fun curatedRurikoV4(scene: DialogueScene): List<RurikoV4TextModule> {
-    if (scene == DialogueScene.Brief) return emptyList()
-    return listOfNotNull(
-        RurikoV4TextModule.Core,
-        when (scene) {
-            DialogueScene.Playful, DialogueScene.Continue -> RurikoV4TextModule.SocialIntent
-            DialogueScene.DailyShare -> RurikoV4TextModule.Daily
-            DialogueScene.Study, DialogueScene.Progress -> RurikoV4TextModule.Learning
-            DialogueScene.Discussion -> RurikoV4TextModule.IndependentViews
-            DialogueScene.Casual, DialogueScene.Emotional -> RurikoV4TextModule.Relationship
-            else -> null
-        },
-    )
+    fun optional(scene: DialogueScene): List<Pair<RurikoV4TextModule, String?>> = optionalModules.map { module ->
+        module to if (applies(module, scene)) load(module) else null
+    }
+
+    fun applies(module: RurikoV4TextModule, scene: DialogueScene): Boolean = when (module) {
+        RurikoV4TextModule.Daily -> scene == DialogueScene.DailyShare
+        RurikoV4TextModule.Learning -> scene == DialogueScene.Study
+        else -> false
+    }
+
+    private fun load(module: RurikoV4TextModule): String? = try {
+        val raw = readAsset(module.path)
+        val title = raw.substringBefore('\n').trimEnd()
+        raw.substringAfter('\n', "").trim().takeIf {
+            title == "# ${module.label}" && it.isNotBlank() && it.length <= 320
+        }
+    } catch (_: java.io.IOException) {
+        null
+    } catch (_: SecurityException) {
+        null
+    }
+
+    companion object {
+        val requiredModules = listOf(
+            RurikoV4TextModule.System, RurikoV4TextModule.Core, RurikoV4TextModule.Speech,
+            RurikoV4TextModule.Relationship, RurikoV4TextModule.Natural, RurikoV4TextModule.SocialIntent,
+            RurikoV4TextModule.IndependentViews,
+        )
+        private val optionalModules = listOf(RurikoV4TextModule.Daily, RurikoV4TextModule.Learning)
+    }
+}
+
+/** Reviewed writing examples with independent scenarios. They are never chat history or ready-made answers. */
+internal object RurikoExampleRetriever {
+    fun example(scene: DialogueScene): String? = when (scene) {
+        DialogueScene.Casual, DialogueScene.Playful, DialogueScene.Brief, DialogueScene.Continue ->
+            "假设有人炫耀刚学会下棋：「那先别急着给自己颁奖。我倒想看看你怎么开局。」"
+        DialogueScene.Emotional, DialogueScene.DailyShare, DialogueScene.Progress ->
+            "假设有人说刚搬完家，累得不想拆纸箱：「那堆箱子又不会连夜造反。今晚先找得到杯子就行。」"
+        DialogueScene.Discussion, DialogueScene.Technical ->
+            "假设讨论把古籍的成书时间认错了：「这条你抓得准。我把流传时间当成成书时间了，前面的推断得重来。」"
+        DialogueScene.Study -> null
+    }
 }

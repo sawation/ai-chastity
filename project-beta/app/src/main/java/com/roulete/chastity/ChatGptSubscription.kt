@@ -212,12 +212,28 @@ internal object ChatGptSubscription {
     fun verifyImage(context: Context, prompt: String, bitmap: Bitmap, model: String, effort: String): ProofVerdict =
         parseProofVerdict(completeImage(context, prompt, bitmap, model, effort))
 
-    private fun complete(context: Context, model: String, effort: String, content: JSONArray): String {
+    internal fun dialogueEndpoint(
+        context: Context,
+        model: String,
+        effort: String,
+        bitmaps: List<Bitmap> = emptyList(),
+        beforeSend: suspend () -> Unit,
+    ): DialogueTextEndpoint = SiwcResponses.dialogueEndpoint(
+        model, effort,
+        images = { bitmaps.map { "data:image/jpeg;base64,${it.scaledForUpload().toJpegBase64()}" } },
+    ) { body ->
+        beforeSend()
+        sendCompletion(context, model, body)
+    }
+
+    private fun complete(context: Context, model: String, effort: String, content: JSONArray): String =
+        sendCompletion(context, model, SiwcResponses.request(model, effort, content).toString().toByteArray(Charsets.UTF_8))
+
+    private fun sendCompletion(context: Context, model: String, body: ByteArray): String {
         if (!confirmed(context)) throw IllegalStateException("先在设置里确认会使用 ChatGPT 订阅额度。")
         if (model.isBlank()) throw IllegalStateException("先在设置里选择 ChatGPT 模型。")
-        val body = SiwcResponses.request(model, effort, content)
         val response = send(
-            "$Resource/responses", "POST", body.toString().toByteArray(Charsets.UTF_8),
+            "$Resource/responses", "POST", body,
             "application/json", accessToken(context), "text/event-stream", SiwcResponses::read,
         )
         if (response.first !in 200..299) throw IllegalStateException(failure(response.first, response.second))

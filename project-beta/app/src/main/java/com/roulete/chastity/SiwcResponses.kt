@@ -9,7 +9,7 @@ internal object SiwcResponses {
 
     fun image(url: String): JSONObject = JSONObject().put("type", "input_image").put("image_url", url)
 
-    fun request(model: String, effort: String, content: JSONArray): JSONObject {
+    fun request(model: String, effort: String, content: JSONArray, instructions: String? = null): JSONObject {
         val message = JSONObject().put("type", "message").put("role", "user").put("content", content)
         return JSONObject()
             .put("model", model)
@@ -18,7 +18,25 @@ internal object SiwcResponses {
             .put("input", JSONArray().put(message))
             .apply {
                 if (effort.isNotBlank()) put("reasoning", JSONObject().put("effort", effort))
+                if (instructions != null) put("instructions", instructions)
             }
+    }
+
+    fun dialogueEndpoint(
+        model: String,
+        effort: String,
+        images: () -> List<String> = { emptyList() },
+        send: suspend (ByteArray) -> String,
+    ): DialogueTextEndpoint = object : DialogueTextEndpoint {
+        override suspend fun completeText(prompt: String): String =
+            error("Unified dialogue requires separate instructions and user content.")
+
+        override suspend fun completePrompt(prompt: DialoguePrompt): String {
+            val content = JSONArray().put(text(prompt.userContent))
+            images().forEach { content.put(image(it)) }
+            val body = request(model, effort, content, instructions = prompt.instructions)
+            return send(body.toString().toByteArray(Charsets.UTF_8))
+        }
     }
 
     fun read(reader: BufferedReader): String {

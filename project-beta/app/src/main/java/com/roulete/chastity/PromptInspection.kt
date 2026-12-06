@@ -3,7 +3,7 @@ package com.roulete.chastity
 /** The inspector stores only reviewed fixed text, plus lengths for private sections. */
 internal enum class PromptSectionKind(val label: String) {
     System("对话规则"), Scene("当前场景"), Skill("角色技能选段"), Tone("角色语气"),
-    Growth("成长风格"), Expression("表达资料"), Memory("已确认记忆"), History("历史摘录"),
+    Growth("成长风格"), Example("风格示例"), Expression("表达资料"), Memory("已确认记忆"), History("历史摘录"),
     StudyTask("学习任务"), CurrentInput("当前输入"), Photos("图片说明"), Candidate("候选模式"),
 }
 

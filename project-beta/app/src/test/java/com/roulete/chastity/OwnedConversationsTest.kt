@@ -26,7 +26,7 @@ class OwnedConversationsTest {
             val first = owner.conversations.create("日语练习")
             val second = owner.conversations.create("周末计划")
             saved += listOf(first, second)
-            val sender = UnifiedChat()
+            val sender = UnifiedChat(testRurikoPersona())
             val firstText = "想学日语 SYNTHETIC_A"
             val secondText = "想学日语 SYNTHETIC_B"
             val prompts = mutableListOf<String>()
@@ -77,7 +77,7 @@ class OwnedConversationsTest {
             assertFalse(visible.any { it.text.contains("SYNTHETIC_A") })
 
             var modelCalls = 0
-            assertTrue(UnifiedChat().send(
+            assertTrue(UnifiedChat(testRurikoPersona()).send(
                 UnifiedConversationMode.NamedOrdinary, "继续学日语", 0, false, false, reopened,
                 DialogueTextEndpoint { prompt ->
                     modelCalls++
@@ -91,7 +91,7 @@ class OwnedConversationsTest {
             assertEquals(1, modelCalls)
             assertEquals(1, second.load().turns.size)
             reopened.revoke(reopened.entries().single().id)
-            assertTrue(UnifiedChat().send(
+            assertTrue(UnifiedChat(testRurikoPersona()).send(
                 UnifiedConversationMode.NamedOrdinary, "我想继续学日语", 0, false, false, reopened,
                 DialogueTextEndpoint { prompt ->
                     assertFalse(prompt.contains(fact.wording))
@@ -114,7 +114,7 @@ class OwnedConversationsTest {
                 other.approve("SYNTHETIC_OTHER_OWNER", RoleMemoryFact.ExampleFirst)
                 assertThrows(IllegalStateException::class.java) { other.conversations.open(info.id) }
                 val onlyOwner = owner.conversations.open(info.id)
-                val sender = UnifiedChat()
+                val sender = UnifiedChat(testRurikoPersona())
                 val calls = mutableListOf<String>()
                 val endpoint = DialogueTextEndpoint { calls += it; "这是合成测试。" }
                 assertTrue(sender.send(
@@ -167,7 +167,7 @@ class OwnedConversationsTest {
             val first = session.load()
             val full = List(120) { index -> DialogueV2Turn("合成问题 $index", "合成回复 $index。") }
             val saved = checkNotNull(session.save(first.revision, full))
-            assertTrue(UnifiedChat().send(
+            assertTrue(UnifiedChat(testRurikoPersona()).send(
                 UnifiedConversationMode.NamedOrdinary, "新问题", 0, false, false, owner,
                 DialogueTextEndpoint { error("No model invocation permitted") }, archive = session,
             ) is UnifiedChatResult.Rejected)

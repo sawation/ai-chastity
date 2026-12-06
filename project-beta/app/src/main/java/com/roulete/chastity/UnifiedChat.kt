@@ -57,8 +57,36 @@ private fun ConversationSnapshot.chatLines(selectedVersionsOnly: Boolean = false
         )
     }
 
+internal object DialogueContextBuilder {
+    private val privateMarker = Regex(
+        """(?i)bearer\s+|authorization|(?:api|access|refresh)[_ -]?(?:key|token)|cookie|data:|凭据|密码|口令|私密""",
+    )
+
+    fun turns(rows: List<ChatLine>): List<DialogueV2Turn> = rows.takeLast(8).zipWithNext().mapNotNull { (user, reply) ->
+        val paired = user.role == "user" && reply.role == "assistant"
+        val textOnly = user.imagePath == null && reply.imagePath == null &&
+            "张照片）" !in user.text
+        if (paired && textOnly) DialogueV2Turn(user.text, reply.chosenReply().text) else null
+    }
+
+    fun relevant(input: String, turns: List<DialogueV2Turn>): List<DialogueV2Turn> {
+        val continues = DialoguePolicy.choose(input) == DialogueScene.Continue
+        val matches = fingerprints(input)
+        return turns.takeLast(4).filter { turn ->
+            val safe = listOf(turn.user, turn.reply).all {
+                DialogueTextBoundary.acceptsUserText(it) && !privateMarker.containsMatchIn(it)
+            }
+            safe && (continues || fingerprints(turn.user + " " + turn.reply).any(matches::contains))
+        }.takeLast(2)
+    }
+
+    private fun fingerprints(text: String): Set<String> =
+        text.take(600).lowercase().split(Regex("""[^\p{L}\p{N}]+""")).flatMap { it.windowed(2) }.toSet()
+}
+
 /** Default send path. It receives only an isolated model endpoint and local reference readers. */
 internal class UnifiedChat(
+    private val persona: RurikoSkillRouter,
     private val expressions: suspend (String) -> DialogueReference = { DialogueReference() },
 ) {
     suspend fun send(
@@ -74,6 +102,7 @@ internal class UnifiedChat(
         role: DialogueRoleGuidance = DialogueRoleGuidance(),
         candidate: Boolean = false,
         studyPractice: StudyPractice? = null,
+        approvedRecentTurns: List<DialogueV2Turn> = emptyList(),
     ): UnifiedChatResult {
         val text = input.trim()
         if (endpoint == null) return UnifiedChatResult.Rejected("当前模型没有已确认的对话入口。")
@@ -113,24 +142,29 @@ internal class UnifiedChat(
             localOrNull { memory.relevantFacts(RurikoMemoryRole, text) }.orEmpty()
         } else emptyList()
 
+        val relevantRecent = if (useLocalReferences && !candidate) {
+            DialogueContextBuilder.relevant(text, approvedRecentTurns)
+        } else emptyList()
         val prompt = try {
             DialoguePromptBuilder.build(
                 text,
-                history = emptyList(),
-                useRecentContext = false,
+                history = relevantRecent,
+                useRecentContext = useLocalReferences && !candidate && approvedRecentTurns.isNotEmpty(),
                 reference = reference,
                 memoryFacts = facts,
                 role = if (useLocalReferences) role else DialogueRoleGuidance(),
-                useCuratedRuriko = true,
+                persona = persona,
                 attachmentCount = attachmentCount,
                 candidate = candidate,
                 studyPractice = studyPractice.takeIf { useLocalReferences },
             )
+        } catch (invalid: PersonaConfigurationException) {
+            return UnifiedChatResult.Rejected("角色配置无法加载：${invalid.asset}。本次未发送。")
         } catch (_: IllegalArgumentException) {
             return UnifiedChatResult.Rejected("本次文字超过对话长度限制。")
         }
         val reply = try {
-            endpoint.completeText(prompt.text).trim()
+            endpoint.completePrompt(prompt).trim()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

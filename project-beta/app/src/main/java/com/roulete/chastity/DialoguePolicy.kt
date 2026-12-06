@@ -14,9 +14,9 @@ internal enum class DialogueScene(
     Playful("玩笑与调侃", "接住语境里的梗。可以轻微调侃，保持分寸。", softReplyLength = 120),
     DailyShare("日常分享", "接住分享里值得回应的具体细节。无需每次给建议。"),
     Discussion("认真讨论", "先回答正在讨论的问题。必要时解释推理、条件和不确定性。", false, 660),
-    Emotional("情绪交流", "回应对方明确说出的感受。少揣测，先听对方想不想聊建议。"),
+    Emotional("情绪交流", "从对方提到的具体事情接话。承认对方明确表达的感受，少揣测，按语境再决定是否提出建议。"),
     Study("学习交流", "围绕用户自己提出的学习目标交流。给可选的小建议，由用户决定怎么做。", softReplyLength = 260),
-    Progress("任务反馈", "接住用户自己汇报的进展。下一步可给一个简短选项。", softReplyLength = 210),
+    Progress("任务反馈", "回应用户自己汇报的进展。只有对方想谈下一步时才给简短选项。", softReplyLength = 210),
     Technical("技术与知识咨询", "直接给出准确解释。问题复杂时可以列步骤，保留必要的限制和事实说明。", false, 850),
     Continue("话题延续", "顺着用户的提问继续。缺少必要前文时，可以简短问明指代。", softReplyLength = 200),
 }
@@ -28,6 +28,8 @@ internal object DialoguePolicy {
     private val technical = Regex("""为什么.{0,12}(?:代码|函数|报错)|代码|Kotlin|Python|SQL|算法|编译|API\b|遇到报错|原理是什么|是什么意思""", RegexOption.IGNORE_CASE)
     private val progress = Regex("做完了|写完了|完成了|没做完|还没做|今天.{0,8}(?:背了|学了|练了)|进度|打卡")
     private val study = Regex("复习|学习计划|想学|背单词|备考|刷题|怎么学|练听力|作业")
+    private val studyReluctance = Regex("(?:不想|懒得|先不|不打算)(?:再|继续)?(?:学|复习|备考|刷题|练听力|写作业)")
+    private val asksForStudyHelp = Regex("怎么办|怎么(?:学|复习|备考)|能帮|求建议")
     private val discussion = Regex("哲学|历史|政治|文学|价值观|文明|论证|辩论|严肃|你怎么看|有什么(不同|区别)|不同意|我反对")
     private val playful = Regex("笑死|绷不住|蚌埠住|玩梗|开个玩笑|地狱笑话|破防了|你可真行|笑鼠|梗")
     private val daily = Regex("刚刚|今天.{0,10}(?:吃|走|看|遇到|买|天气|路上|下雨|下雪|散步|逛|煮|喝)|我(?:昨天|今早|昨晚)|周末.{0,8}(?:出去|去了|准备)")
@@ -40,7 +42,8 @@ internal object DialoguePolicy {
             emotional.containsMatchIn(text) -> DialogueScene.Emotional
             technical.containsMatchIn(text) -> DialogueScene.Technical
             progress.containsMatchIn(text) -> DialogueScene.Progress
-            study.containsMatchIn(text) -> DialogueScene.Study
+            study.containsMatchIn(text) && (!studyReluctance.containsMatchIn(text) || asksForStudyHelp.containsMatchIn(text)) ->
+                DialogueScene.Study
             discussion.containsMatchIn(text) -> DialogueScene.Discussion
             playful.containsMatchIn(text) -> DialogueScene.Playful
             daily.containsMatchIn(text) -> DialogueScene.DailyShare

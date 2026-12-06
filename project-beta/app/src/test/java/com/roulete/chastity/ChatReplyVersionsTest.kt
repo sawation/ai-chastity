@@ -47,7 +47,7 @@ class ChatReplyVersionsTest {
             assertTrue(it.save(it.load().revision, listOf(DialogueV2Turn("ARCHIVE_PRIVATE_QUESTION", "ARCHIVE_PRIVATE_ANSWER"))) != null)
             val snapshot = it.load()
             val target = ArchiveReplyTarget(snapshot.revision!!, 0)
-            val flow = UnifiedChat()
+            val flow = UnifiedChat(testRurikoPersona())
             var requests = 0
             val endpoint = DialogueTextEndpoint { prompt ->
                 requests++
