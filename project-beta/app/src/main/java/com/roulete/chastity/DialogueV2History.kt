@@ -14,7 +14,14 @@ import org.json.JSONObject
 
 internal const val DialogueV2HistoryLimit = 30
 
-internal data class DialogueHistorySnapshot(val revision: UUID? = null, val turns: List<DialogueV2Turn> = emptyList())
+internal data class ArchiveImportSource(val archiveId: String)
+internal enum class ArchiveImportResult { Imported, AlreadyImported, NameTaken }
+
+internal data class DialogueHistorySnapshot(
+    val revision: UUID? = null,
+    val turns: List<DialogueV2Turn> = emptyList(),
+    val importSource: ArchiveImportSource? = null,
+)
 
 internal class DialogueV2History private constructor(
     private val file: File,
@@ -43,6 +50,36 @@ internal class DialogueV2History private constructor(
         close()
     }
 
+    fun importSnapshot(sourceDir: File, destinationDir: File, backupDir: File, name: String): ArchiveImportResult = synchronized(lock) {
+        check(file.parentFile?.canonicalFile == sourceDir.canonicalFile)
+        val envelope = readEnvelope(file)
+        val snapshot = read(envelope)
+        check(snapshot.importSource == null)
+        val sourceId = dialogueFingerprint(file.name.toByteArray(Charsets.US_ASCII) + salt)
+        val imported = snapshot.copy(importSource = ArchiveImportSource(sourceId))
+        val target = archiveFile(destinationDir, name)
+        check(target.canonicalFile != file.canonicalFile)
+        val targetKey = synchronized(keyLock) {
+            check(!closed)
+            key.copyOf()
+        }
+        DialogueV2History(target, salt, targetKey).use { destination ->
+            if (target.exists()) {
+                val existing = runCatching { destination.read() }.getOrNull()
+                return@synchronized if (existing == imported) ArchiveImportResult.AlreadyImported
+                else ArchiveImportResult.NameTaken
+            }
+            val backup = File(File(File(backupDir, sourceId), snapshot.revision.toString()), file.name)
+            check(backup.canonicalFile != target.canonicalFile && backup.canonicalFile != file.canonicalFile)
+            if (backup.exists()) check(readEnvelope(backup).contentEquals(envelope))
+            else writeDialogueLocalFile(backup, envelope, MaxBytes)
+            // Only the atomic publication of the sealed destination commits the import. On failure, a
+            // previously completed backup is kept and verified by a later retry.
+            destination.writeSnapshot(imported)
+            ArchiveImportResult.Imported
+        }
+    }
+
     override fun close() {
         synchronized(keyLock) {
             closed = true
@@ -50,8 +87,7 @@ internal class DialogueV2History private constructor(
         }
     }
 
-    private fun read(): DialogueHistorySnapshot {
-        val envelope = readEnvelope(file)
+    private fun read(envelope: ByteArray = readEnvelope(file)): DialogueHistorySnapshot {
         check(envelope.copyOfRange(Magic.size, HeaderSize).contentEquals(salt))
         val nonce = envelope.copyOfRange(HeaderSize, HeaderSize + NonceSize)
         val plaintext = cipher(Cipher.DECRYPT_MODE, nonce).doFinal(
@@ -75,12 +111,20 @@ internal class DialogueV2History private constructor(
                 selectedVersion = row.getInt("selectedVersion"),
             ).also(::validateTurn)
         }
-        return DialogueHistorySnapshot(UUID.fromString(root.getString("revision")), turns)
+        val source = root.optString("importSource").takeIf { it.isNotEmpty() }?.let { id ->
+            check(id.length == 64 && id.all { it in "0123456789abcdef" })
+            ArchiveImportSource(id)
+        }
+        return DialogueHistorySnapshot(UUID.fromString(root.getString("revision")), turns, source)
     }
 
     private fun write(turns: List<DialogueV2Turn>): DialogueHistorySnapshot {
+        return DialogueHistorySnapshot(UUID.randomUUID(), turns).also(::writeSnapshot)
+    }
+
+    private fun writeSnapshot(snapshot: DialogueHistorySnapshot) {
+        val turns = snapshot.turns
         check(turns.size <= DialogueV2HistoryLimit)
-        val snapshot = DialogueHistorySnapshot(UUID.randomUUID(), turns)
         val rows = turns.map { turn ->
             validateTurn(turn)
             JSONObject().put("user", turn.user)
@@ -88,6 +132,7 @@ internal class DialogueV2History private constructor(
                 .put("selectedVersion", turn.selectedVersion)
         }
         val json = JSONObject().put("format", 1).put("revision", snapshot.revision.toString()).put("turns", JSONArray(rows))
+        snapshot.importSource?.let { json.put("importSource", it.archiveId) }
         val plaintext = json.toString().toByteArray(Charsets.UTF_8)
         val nonce = randomBytes(NonceSize)
         val encrypted = try {
@@ -96,7 +141,6 @@ internal class DialogueV2History private constructor(
             plaintext.fill(0)
         }
         writeDialogueLocalFile(file, Magic + salt + nonce + encrypted, MaxBytes)
-        return snapshot
     }
 
     private fun cipher(mode: Int, nonce: ByteArray): Cipher {

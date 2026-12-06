@@ -98,6 +98,7 @@ data class ChatMessageEntity(
     val imagePath: String?,
     val expressionProvider: String? = null,
     val expressionModel: String? = null,
+    val legacyOriginalId: String? = null,
 )
 
 @Entity(tableName = "chat_memory")
@@ -235,7 +236,7 @@ interface BetalockerDao {
         ExpressionLabelEntity::class,
         ExpressionPreferenceEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = false,
 )
 abstract class BetalockerDatabase : RoomDatabase() {
@@ -275,6 +276,7 @@ abstract class BetalockerDatabase : RoomDatabase() {
                     .addMigrations(
                         addChatPoints, addChatMemory, addMemorySuggestions, addExpressionFeedback,
                         addExpressionLibrary, addExpressionPreferenceScene,
+                        addOriginalLegacyMessageId,
                     )
                     .allowMainThreadQueries()
                     .build()

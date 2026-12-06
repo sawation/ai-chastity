@@ -167,6 +167,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.time.Instant
@@ -5557,12 +5558,24 @@ internal object AppStore {
     fun load(context: Context): AppState {
         val database = BetalockerDatabase.get(context)
         val dao = database.dao()
+        val prefs = context.getSharedPreferences(Prefs, Context.MODE_PRIVATE)
+        val json = prefs.getString(StateKey, null)
+        val messages = MessageRepository(dao)
         dao.insertChatMemory(ChatMemoryEntity())
-        val fromRoom = loadRoom(context, dao)
+        val legacyMessages = legacyMessages(json)
+        if (legacyMessages != null && dao.getLatestChatId() == null) {
+            // A failed import leaves the preferences source in place for the next launch.
+            runCatching {
+                database.runInTransaction {
+                    messages.importLegacyPreferences(legacyMessages, File(context.noBackupFilesDir, "conversation-legacy-backups"))
+                }
+            }
+        }
+        val recent = messages.recentLegacy(ChatHistoryWindow)
+        val fromRoom = loadRoom(context, dao, recent)
         if (fromRoom != null) return fromRoom
 
-        val json = context.getSharedPreferences(Prefs, Context.MODE_PRIVATE).getString(StateKey, null)
-        val state = if (json == null) seedState() else loadLegacyJson(json).getOrElse { seedState() }
+        val state = (if (json == null) seedState() else loadLegacyJson(json).getOrElse { seedState() }).copy(messages = recent)
         save(context, state)
         return state
     }
@@ -5580,18 +5593,19 @@ internal object AppStore {
             dao.insertProofLogs(state.proofHistory.take(80).map { it.toEntity() })
             dao.clearTokenTransactions()
             dao.insertTokenTransactions(tokenTransactionsFromHistory(state.history))
-            if (state.messages.isNotEmpty()) {
-                val lastSavedId = dao.getLatestChatId()
-                val unsaved = state.messages.drop(state.messages.indexOfLast { it.id == lastSavedId } + 1)
-                if (unsaved.isNotEmpty()) dao.insertChatMessages(unsaved.map { it.toChatEntity() })
-            }
+            MessageRepository(dao).appendLegacy(state.messages)
         }
-        context.getSharedPreferences(Prefs, Context.MODE_PRIVATE)
+        val prefs = context.getSharedPreferences(Prefs, Context.MODE_PRIVATE)
+        val serialized = state.toLegacyJson()
+        val previousMessages = legacyMessages(prefs.getString(StateKey, null))
+        val retained = if (previousMessages == null) serialized
+            else JSONObject(serialized).put("messages", previousMessages).toString()
+        prefs
             .edit()
             .putString(GeminiApiKey, state.geminiApiKey)
             .putString(AiProviderKey, state.aiProvider)
             .putString(ProofSubjectKey, state.proofSubject)
-            .putString(StateKey, state.toLegacyJson())
+            .putString(StateKey, retained)
             .apply()
     }
 
@@ -5611,15 +5625,13 @@ internal object AppStore {
         ),
     )
 
-    private fun loadRoom(context: Context, dao: BetalockerDao): AppState? {
+    private fun legacyMessages(state: String?): JSONArray? =
+        state?.let { runCatching { JSONObject(it).optJSONArray("messages") }.getOrNull() }
+
+    private fun loadRoom(context: Context, dao: BetalockerDao, chat: List<ChatLine>): AppState? {
         val meta = dao.getMeta() ?: return null
         val prefs = context.getSharedPreferences(Prefs, Context.MODE_PRIVATE)
         val legacy = prefs.getString(StateKey, null)?.let { runCatching { JSONObject(it) }.getOrNull() }
-        val chat = dao.getRecentChat(ChatHistoryWindow).asReversed().map { it.toChatLine() }.ifEmpty {
-            chatLinesFrom(legacy?.optJSONArray("messages")).takeLast(ChatHistoryWindow).also { migrated ->
-                if (migrated.isNotEmpty()) dao.insertChatMessages(migrated.map { it.toChatEntity() })
-            }
-        }
         val lockedSinceMillis = legacy?.optLong("lockedSinceMillis", System.currentTimeMillis())
             ?: System.currentTimeMillis()
         return AppState(
@@ -5719,7 +5731,6 @@ internal object AppStore {
             proofSubject = root.optString("proofSubject", ProofSubject.LOCKBOX.storage),
             grokLinked = false,
             grokModel = root.optString("grokModel", "grok-4.7"),
-            messages = chatLinesFrom(root.optJSONArray("messages")).takeLast(ChatHistoryWindow),
             lastEmergencyAt = root.optLong("lastEmergencyAt", 0L),
             pendingExtensionMinutes = root.optInt("pendingExtensionMinutes", 0),
             timeBudgetDay = root.optString("timeBudgetDay", ""),

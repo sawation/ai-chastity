@@ -70,7 +70,7 @@ internal fun DialogueV2Screen(
     val localRole = remember(context) {
         DialogueRoleSession(DialogueRoleRepository(File(context.noBackupFilesDir, "dialogue-v2-role.json")))
     }
-    val archiveDirectory = remember(context) { File(context.noBackupFilesDir, "dialogue-v2-archives") }
+    val conversations = remember(context) { ConversationRepository(context.noBackupFilesDir) }
     var archive by remember(provider, chatGptLinked, chatGptModel, chatGptConfirmed) {
         mutableStateOf<OpenDialogueArchive?>(null)
     }
@@ -91,11 +91,12 @@ internal fun DialogueV2Screen(
     var confirmClear by remember(session) { mutableStateOf(false) }
     var confirmDelete by remember(session) { mutableStateOf(false) }
     var archiveDialog by remember(session) { mutableStateOf(false) }
+    var importDialog by remember(session) { mutableStateOf(false) }
     var roleSettingsOpen by remember { mutableStateOf(false) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val reminderEnabled = roleState.local?.reminder?.enabled == true
     val conversationIdle by rememberUpdatedState(
-        !state.busy && !confirmClear && !confirmDelete && !archiveDialog && draft.isBlank(),
+        !state.busy && !confirmClear && !confirmDelete && !archiveDialog && !importDialog && draft.isBlank(),
     )
 
     DisposableEffect(session, lifecycle) {
@@ -178,7 +179,7 @@ internal fun DialogueV2Screen(
     }
     if (archiveDialog) {
         DialogueArchiveDialog(
-            directory = archiveDirectory,
+            conversations = conversations,
             onDismiss = { archiveDialog = false },
             onOpened = { opened ->
                 archiveDialog = false
@@ -186,6 +187,14 @@ internal fun DialogueV2Screen(
                 else opened.history.close()
             },
         )
+    }
+    if (importDialog) {
+        val selectedArchive = archive
+        if (selectedArchive != null) {
+            ConversationImportDialog(conversations, selectedArchive.name, selectedArchive.history) {
+                importDialog = false
+            }
+        }
     }
     Column(
         Modifier.fillMaxSize().padding(16.dp),
@@ -294,6 +303,7 @@ internal fun DialogueV2Screen(
                 }
             }
             if (archive != null) {
+                TextButton(enabled = !state.busy, onClick = { importDialog = true }) { Text("导入为独立历史") }
                 TextButton(enabled = !state.busy, onClick = { confirmDelete = true }) { Text("删除档案") }
             }
         }
@@ -377,13 +387,16 @@ internal fun DialogueV2Screen(
 
 private data class OpenDialogueArchive(val name: String, val history: DialogueV2History)
 
+private enum class DialogueArchiveAction { Open, Create, Imported }
+
 @Composable
 private fun DialogueArchiveDialog(
-    directory: File,
+    conversations: ConversationRepository,
     onDismiss: () -> Unit,
     onOpened: (OpenDialogueArchive) -> Unit,
 ) {
-    var creating by remember { mutableStateOf(false) }
+    var action by remember { mutableStateOf(DialogueArchiveAction.Open) }
+    var imported by remember { mutableStateOf<ConversationSnapshot?>(null) }
     var name by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var confirmation by remember { mutableStateOf("") }
@@ -392,12 +405,26 @@ private fun DialogueArchiveDialog(
     val scope = rememberCoroutineScope()
     val passwordEntry = KeyboardOptions(keyboardType = KeyboardType.Password)
     val validPassword = password.length in 12..128 && password.all { it in ' '..'~' }
+    val creating = action == DialogueArchiveAction.Create
+    imported?.let { snapshot ->
+        ImportedConversationDialog(snapshot, onDismiss)
+        return
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (creating) "新建本地档案" else "选择并解锁本地档案") },
+        title = {
+            Text(when (action) {
+                DialogueArchiveAction.Open -> "选择并解锁本地档案"
+                DialogueArchiveAction.Create -> "新建本地档案"
+                DialogueArchiveAction.Imported -> "查看已导入的本地历史"
+            })
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("使用自选名称和独立口令。进入档案会结束当前临时对话。")
+                Text(
+                    if (action == DialogueArchiveAction.Imported) "输入导入时填写的名称与原档案口令。"
+                    else "使用自选名称和独立口令。进入档案会结束当前临时对话。",
+                )
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it.take(32) },
@@ -436,7 +463,7 @@ private fun DialogueArchiveDialog(
                 onClick = {
                     val processName = name.trim()
                     val processPassword = password.toCharArray()
-                    val create = creating
+                    val operation = action
                     password = ""
                     confirmation = ""
                     error = null
@@ -444,16 +471,24 @@ private fun DialogueArchiveDialog(
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         var handle: DialogueV2History? = null
                         try {
-                            withContext(Dispatchers.IO) {
-                                handle = if (create) DialogueV2History.create(directory, processName, processPassword)
-                                else DialogueV2History.unlock(directory, processName, processPassword)
+                            if (operation == DialogueArchiveAction.Imported) {
+                                imported = withContext(Dispatchers.IO) {
+                                    conversations.openImportedArchive(processName, processPassword)
+                                }
+                            } else {
+                                val directory = conversations.legacyArchives
+                                withContext(Dispatchers.IO) {
+                                    handle = if (operation == DialogueArchiveAction.Create) {
+                                        DialogueV2History.create(directory, processName, processPassword)
+                                    } else DialogueV2History.unlock(directory, processName, processPassword)
+                                }
+                                onOpened(OpenDialogueArchive(processName, checkNotNull(handle)))
+                                handle = null
                             }
-                            onOpened(OpenDialogueArchive(processName, checkNotNull(handle)))
-                            handle = null
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (_: Exception) {
-                            error = if (create) "档案未创建。请检查名称是否已被使用。"
+                            error = if (operation == DialogueArchiveAction.Create) "档案未创建。请检查名称是否已被使用。"
                             else "档案未打开。请核对名称和口令。"
                         } finally {
                             processPassword.fill('\u0000')
@@ -465,13 +500,23 @@ private fun DialogueArchiveDialog(
             ) { Text(if (busy) "处理中…" else if (creating) "建立并打开" else "解锁档案") }
         },
         dismissButton = {
-            Row {
-                TextButton(enabled = !busy, onClick = {
-                    creating = !creating
-                    password = ""
-                    confirmation = ""
-                    error = null
-                }) { Text(if (creating) "打开已有" else "新建档案") }
+            Column {
+                Row {
+                    val options = listOf(
+                        DialogueArchiveAction.Open to "打开已有",
+                        DialogueArchiveAction.Create to "新建档案",
+                        DialogueArchiveAction.Imported to "已导入",
+                    )
+                    for ((choice, label) in options) {
+                        if (choice == action) continue
+                        TextButton(enabled = !busy, onClick = {
+                            action = choice
+                            password = ""
+                            confirmation = ""
+                            error = null
+                        }) { Text(label) }
+                    }
+                }
                 TextButton(onClick = onDismiss) { Text("取消") }
             }
         },

@@ -26,6 +26,8 @@ internal fun writeDialogueLocalFile(file: File, payload: ByteArray, maxBytes: Lo
     }
 }
 
-internal fun dialogueFingerprint(value: String): String =
-    MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+internal fun dialogueFingerprint(value: String): String = dialogueFingerprint(value.toByteArray(Charsets.UTF_8))
+
+internal fun dialogueFingerprint(value: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(value)
         .joinToString("") { "%02x".format(it.toInt() and 0xff) }
