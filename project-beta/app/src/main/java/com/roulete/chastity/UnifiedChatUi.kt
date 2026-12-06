@@ -64,8 +64,10 @@ internal fun UnifiedChatScreen(
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val conversations = remember(context) { ConversationRepository(context.noBackupFilesDir) }
-    val send = remember(context) {
-        val persona = RurikoSkillRouter { path -> context.assets.open(path).bufferedReader().use { it.readText() } }
+    val persona = remember(context) {
+        RurikoSkillRouter { path -> context.assets.open(path).bufferedReader().use { it.readText() } }
+    }
+    val send = remember(context, persona) {
         UnifiedChat(persona) { text -> ExpressionFeedbackStore(context).dialogueReference(text) }
     }
     val localRole = remember(context) {
@@ -115,6 +117,7 @@ internal fun UnifiedChatScreen(
     val scope = rememberCoroutineScope()
     val promptScope = remember(mode, encryptedHistory, visibilityVersion) { UUID.randomUUID().toString() }
     val promptMemory = remember(promptScope) { PromptMemory() }
+    var showPromptLab by remember(promptScope) { mutableStateOf(false) }
     var latestWire by remember(promptScope) { mutableStateOf<ReplyPromptSnapshot?>(null) }
     var openedPrompt by remember(promptScope) { mutableStateOf<OpenReplyPrompt?>(null) }
     var savePrompts by remember(promptScope) { mutableStateOf(false) }
@@ -190,6 +193,43 @@ internal fun UnifiedChatScreen(
     if (showRole && mode != UnifiedConversationMode.Temporary) {
         ChatPanel(onDismiss = { showRole = false }) {
             DialogueRoleScreen(localRole, onBack = { showRole = false }, showReminders = false)
+        }
+    }
+    if (showPromptLab) {
+        val epoch = visibilityVersion
+        val configuredForLab = provider == "chatgpt" && model.isNotBlank()
+        val labModel = PromptLabModel(
+            if (configuredForLab) model else "gpt-synthetic-model",
+            if (configuredForLab) effort else "",
+            availability == null,
+        )
+        val lab = remember(promptScope, labModel, persona) { PromptLabSession(labModel, persona) }
+        val current = encryptedHistory
+        val localSource: (() -> PromptLabLocalContext)? = current?.let { history ->
+            {
+                val turns = history.load().turns.takeLast(4).filter(DialogueContextBuilder::safeForContext)
+                    .map { DialogueV2Turn(it.user, it.reply) }
+                val reviewed = openedMemory?.takeIf {
+                    history.kind == EncryptedChatKind.NamedOrdinary && history.allowsMemory(it)
+                }
+                PromptLabLocalContext(turns, reviewed?.reviewedFactsFor(RurikoMemoryRole).orEmpty())
+            }
+        }
+        ChatPanel(onDismiss = { showPromptLab = false }) {
+            PromptLabScreen(
+                lab,
+                labModel,
+                localSource,
+                endpoint = { ticket, capture ->
+                    ChatGptSubscription.dialogueEndpoint(context, labModel.model, labModel.effort, capture = capture) {
+                        check(withContext(Dispatchers.Main.immediate) {
+                            lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && visibilityVersion == epoch &&
+                                showPromptLab && lab.allowsWrite(ticket)
+                        })
+                    }
+                },
+                onClose = { showPromptLab = false },
+            )
         }
     }
     if (showExpressions && mode == UnifiedConversationMode.Ordinary) {
@@ -633,6 +673,10 @@ internal fun UnifiedChatScreen(
                                     },
                                 )
                             }
+                            DropdownMenuItem(
+                                text = { Text("Prompt Lab") },
+                                onClick = { showOptions = false; showPromptLab = true },
+                            )
                             DropdownMenuItem(text = { Text("切换本地档案") }, onClick = { showOptions = false; showArchives = true })
                             if (mode != UnifiedConversationMode.Ordinary) DropdownMenuItem(
                                 text = { Text("返回设备旧会话") }, onClick = { switchMode(UnifiedConversationMode.Ordinary) },

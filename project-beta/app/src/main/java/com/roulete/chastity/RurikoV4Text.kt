@@ -27,6 +27,10 @@ internal class RurikoSkillRouter(private val readAsset: (String) -> String) {
         module to (load(module) ?: throw PersonaConfigurationException(module.path))
     }
 
+    fun labModule(module: RurikoV4TextModule): String? = load(module)
+
+    fun isOptional(module: RurikoV4TextModule): Boolean = module in optionalModules
+
     fun optional(scene: DialogueScene): List<Pair<RurikoV4TextModule, String?>> = optionalModules.map { module ->
         module to if (applies(module, scene)) load(module) else null
     }
@@ -61,6 +65,17 @@ internal class RurikoSkillRouter(private val readAsset: (String) -> String) {
 
 /** Reviewed writing examples with independent scenarios. They are never chat history or ready-made answers. */
 internal object RurikoExampleRetriever {
+    fun forLab(scene: DialogueScene): List<String> = listOfNotNull(
+        example(scene),
+        when (scene) {
+            DialogueScene.Emotional, DialogueScene.Progress, DialogueScene.DailyShare ->
+                "假设有人分享路上突然下雨：「那场雨选的时机还挺准。到家先换双干袜子吧。」"
+            DialogueScene.Study, DialogueScene.Technical, DialogueScene.Discussion ->
+                "假设有人想弄懂一个新概念：「先拿一个能对照的例子。我也想看看它在哪儿失效。」"
+            else -> "假设有人说甜点只带了一块：「分我一半就行。另一半我靠猜。」"
+        },
+    )
+
     fun example(scene: DialogueScene): String? = when (scene) {
         DialogueScene.Casual, DialogueScene.Playful, DialogueScene.Brief, DialogueScene.Continue ->
             "假设有人炫耀刚学会下棋：「那先别急着给自己颁奖。我倒想看看你怎么开局。」"

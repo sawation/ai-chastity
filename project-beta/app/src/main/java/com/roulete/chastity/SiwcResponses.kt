@@ -22,6 +22,17 @@ internal object SiwcResponses {
             }
     }
 
+    fun dialogueBody(
+        model: String,
+        effort: String,
+        prompt: DialoguePrompt,
+        images: List<String> = emptyList(),
+    ): ByteArray {
+        val content = JSONArray().put(text(prompt.userContent))
+        images.forEach { content.put(image(it)) }
+        return request(model, effort, content, instructions = prompt.instructions).toString().toByteArray(Charsets.UTF_8)
+    }
+
     fun dialogueEndpoint(
         model: String,
         effort: String,
@@ -34,10 +45,7 @@ internal object SiwcResponses {
             error("Unified dialogue requires separate instructions and user content.")
 
         override suspend fun completePrompt(prompt: DialoguePrompt): String {
-            val content = JSONArray().put(text(prompt.userContent))
-            images().forEach { content.put(image(it)) }
-            val body = request(model, effort, content, instructions = prompt.instructions)
-            val bytes = body.toString().toByteArray(Charsets.UTF_8)
+            val bytes = dialogueBody(model, effort, prompt, images())
             capture?.prepare(bytes, prompt.diagnostics, imageSizes())
             return try {
                 send(bytes).also { capture?.finish(PromptWireOutcome.Completed) }

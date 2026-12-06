@@ -76,11 +76,12 @@ internal object DialogueContextBuilder {
         val continues = DialoguePolicy.choose(input) == DialogueScene.Continue
         val matches = fingerprints(input)
         return turns.takeLast(4).filter { turn ->
-            val safe = listOf(turn.user, turn.reply).all {
-                DialogueTextBoundary.acceptsUserText(it) && !privateMarker.containsMatchIn(it)
-            }
-            safe && (continues || fingerprints(turn.user + " " + turn.reply).any(matches::contains))
+            safeForContext(turn) && (continues || fingerprints(turn.user + " " + turn.reply).any(matches::contains))
         }.takeLast(2)
+    }
+
+    fun safeForContext(turn: DialogueV2Turn): Boolean = listOf(turn.user, turn.reply).all {
+        DialogueTextBoundary.acceptsUserText(it) && !privateMarker.containsMatchIn(it)
     }
 
     private fun fingerprints(text: String): Set<String> =

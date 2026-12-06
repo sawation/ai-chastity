@@ -175,6 +175,35 @@ internal object DialoguePromptBuilder {
         persona: RurikoSkillRouter? = null,
         attachmentCount: Int = 0,
         studyPractice: StudyPractice? = null,
+    ): DialoguePrompt = assemble(
+        input, history, useRecentContext, reference, budget, candidate, role,
+        memoryFacts, persona, attachmentCount, studyPractice,
+    )
+
+    fun experiment(
+        input: String,
+        history: List<DialogueV2Turn>,
+        memoryFacts: List<RoleMemoryFact>,
+        persona: RurikoSkillRouter,
+        plan: PromptLabPlan,
+    ): DialoguePrompt = assemble(
+        input, history, history.isNotEmpty(), null, DialogueV2PromptLimit, false,
+        DialogueRoleGuidance(), memoryFacts, persona, 0, null, plan,
+    )
+
+    private fun assemble(
+        input: String,
+        history: List<DialogueV2Turn>,
+        useRecentContext: Boolean,
+        reference: DialogueReference?,
+        budget: Int,
+        candidate: Boolean,
+        role: DialogueRoleGuidance,
+        memoryFacts: List<RoleMemoryFact>,
+        persona: RurikoSkillRouter?,
+        attachmentCount: Int,
+        studyPractice: StudyPractice?,
+        lab: PromptLabPlan? = null,
     ): DialoguePrompt {
         val scene = DialoguePolicy.choose(input)
         val candidateGuidance = if (candidate) "\n请为当前话语给出一个可以独立使用的另一种文字回复。" else ""
@@ -183,8 +212,9 @@ internal object DialoguePromptBuilder {
         } else ""
         val sceneLine = "\n场景：${scene.label}。 ${scene.guidance}"
         val current = "\n当前用户：${JSONObject.quote(input)}"
-        val required = base.length + sceneLine.length + candidateGuidance.length + imageGuidance.length
-        val core = persona?.required().orEmpty()
+        val labStyle = lab?.styleLines?.takeIf { it.isNotEmpty() }?.joinToString("\n", "\n实验语言设置：\n")
+        val required = base.length + sceneLine.length + candidateGuidance.length + imageGuidance.length + (labStyle?.length ?: 0)
+        val core = if (lab == null) persona?.required().orEmpty() else emptyList()
         val coreCost = core.sumOf { (module, guidance) -> moduleLine(module, guidance).length }
         if (persona != null && required + current.length + coreCost > budget) {
             throw PersonaConfigurationException("核心人格超出请求预算")
@@ -193,15 +223,30 @@ internal object DialoguePromptBuilder {
         var room = budget - required - current.length - coreCost
         val skipped = mutableListOf<PromptSelection>()
         val modules = core.toMutableList()
-        persona?.optional(scene)?.forEach { (module, guidance) ->
-            val line = guidance?.let { moduleLine(module, it) }
-            when {
-                !persona.applies(module, scene) -> skipped += PromptSelection(module.file, "当前场景无需加载")
-                line == null -> skipped += PromptSelection(module.file, "可选文件无法读取")
-                line.length > room -> skipped += PromptSelection(module.file, "超出请求预算")
-                else -> {
-                    modules += module to guidance
-                    room -= line.length
+        if (persona != null && lab == null) {
+            persona.optional(scene).forEach { (module, guidance) ->
+                val line = guidance?.let { moduleLine(module, it) }
+                when {
+                    !persona.applies(module, scene) -> skipped += PromptSelection(module.file, "当前场景无需加载")
+                    line == null -> skipped += PromptSelection(module.file, "可选文件无法读取")
+                    line.length > room -> skipped += PromptSelection(module.file, "超出请求预算")
+                    else -> {
+                        modules += module to guidance
+                        room -= line.length
+                    }
+                }
+            }
+        } else if (persona != null && lab != null) {
+            lab.modules.forEach { module ->
+                if (persona.isOptional(module) && !persona.applies(module, scene)) {
+                    skipped += PromptSelection(module.file, "当前场景无需加载")
+                } else {
+                    val guidance = persona.labModule(module) ?: throw PersonaConfigurationException(module.path)
+                    val cost = moduleLine(module, guidance).length
+                    if (cost <= room) {
+                        modules += module to guidance
+                        room -= cost
+                    } else skipped += PromptSelection(module.file, "超出请求预算")
                 }
             }
         }
@@ -223,7 +268,7 @@ internal object DialoguePromptBuilder {
         }
         val memory = buildList {
             var memoryRoom = minOf(room, RoleMemoryPromptBudget)
-            for (fact in memoryFacts.distinct().take(2)) {
+            for (fact in memoryFacts.distinct().take(lab?.memoryLimit ?: 2)) {
                 val line = "\n用户授权的记忆资料（仅作语境）：${JSONObject.quote(fact.wording)}"
                 if (line.length <= memoryRoom) {
                     add(fact to line)
@@ -239,12 +284,20 @@ internal object DialoguePromptBuilder {
             skipped += PromptSelection("表达参考",
                 if (reference == null) "当前请求未启用或没有适用参考" else "场景、去重或预算未采用")
         }
-        val exampleText = persona?.let { RurikoExampleRetriever.example(scene) }
-        val example = exampleText?.let { "\n示例只说明表达方式，不是历史：$it" }
-            ?.takeIf { it.length <= room }
-        if (example != null) room -= example.length
-        else if (persona != null) skipped += PromptSelection("示例",
-            if (exampleText == null) "当前场景无相关示例" else "超出请求预算")
+        val examples = if (lab != null) {
+            RurikoExampleRetriever.forLab(scene).take(lab.exampleLimit)
+        } else listOfNotNull(persona?.let { RurikoExampleRetriever.example(scene) })
+        val includedExamples = buildList {
+            for (exampleText in examples) {
+                val line = "\n示例只说明表达方式，不是历史：$exampleText"
+                if (line.length <= room) {
+                    add(line)
+                    room -= line.length
+                } else skipped += PromptSelection("示例", "超出请求预算")
+            }
+        }
+        if (examples.isEmpty() && persona != null) skipped += PromptSelection("示例",
+            if (lab?.exampleLimit == 0) "实验未启用示例" else "当前场景无相关示例")
         val studyTask = studyPractice?.let { practice ->
             "\n用户选定的学习练习（仅作语境）：${practice.promptText}".takeIf { it.length <= room }
         }
@@ -262,7 +315,8 @@ internal object DialoguePromptBuilder {
                 val keyUser = DialogueAntiSlop.fingerprint(user)
                 val keyReply = DialogueAntiSlop.fingerprint(reply)
                 if (keyUser in seen || keyReply in seen || keyUser == keyReply) return@forEach
-                val block = "\n近轮用户：${JSONObject.quote(user)}\n近轮琉璃子：${JSONObject.quote(reply)}"
+                val name = if (lab == null) "琉璃子" else "回复"
+                val block = "\n近轮用户：${JSONObject.quote(user)}\n近轮$name：${JSONObject.quote(reply)}"
                 if (block.length <= room) {
                     add(block)
                     room -= block.length
@@ -281,6 +335,7 @@ internal object DialoguePromptBuilder {
             modules.forEach { (module, guidance) ->
                 reviewed(PromptSectionKind.Skill, "${module.file} · ${module.reviewedSource}", moduleLine(module, guidance))
             }
+            if (labStyle != null) reviewed(PromptSectionKind.System, "仅用于本次实验的语言设置", labStyle)
             reviewed(PromptSectionKind.Scene, scene.label, sceneLine)
             if (candidate) reviewed(PromptSectionKind.Candidate, "另写一个回复", candidateGuidance)
             if (attachmentCount > 0) reviewed(PromptSectionKind.Photos, "$attachmentCount 张", imageGuidance)
@@ -290,7 +345,7 @@ internal object DialoguePromptBuilder {
                 reviewed(kind, it.label, hintLine(it))
             }
             memory.forEach { (fact, line) -> reviewed(PromptSectionKind.Memory, fact.label, line) }
-            if (example != null) reviewed(PromptSectionKind.Example, "审核后的风格示例", example)
+            includedExamples.forEach { reviewed(PromptSectionKind.Example, "审核后的风格示例", it) }
             if (studyTask != null) reviewed(PromptSectionKind.StudyTask, studyPractice.label, studyTask)
         }
         val user = PromptInspectionWriter().apply {
