@@ -24,9 +24,7 @@ internal class PromptInspectionWriter {
     // Call this only for fixed app text and for values selected from local allowlisted enums.
     fun reviewed(kind: PromptSectionKind, name: String, actual: String) {
         content.append(actual)
-        val filtered = actual.trimStart('\n').lineSequence().joinToString("\n") { line ->
-            if (excluded.containsMatchIn(line)) "〔敏感行已隐藏〕" else line
-        }
+        val filtered = redactPromptPreview(actual)
         sections += PromptInspectionSection(kind, name, actual.length, filtered)
     }
 
@@ -35,9 +33,4 @@ internal class PromptInspectionWriter {
         sections += PromptInspectionSection(kind, kind.label, actual.length, preview = null)
     }
 
-    private companion object {
-        val excluded = Regex(
-            """(?i)bearer\s+|authorization|api[_ -]?key|token|密码|口令|凭证|隐私|私密|访问权|设备|限制人身|处罚|钥匙""",
-        )
-    }
 }

@@ -28,6 +28,8 @@ internal data class DialogueV2Turn(
     val versions: List<String>,
     val selectedVersion: Int = 0,
     val feedback: Map<Int, ExpressionFeedback> = emptyMap(),
+    val promptMessageId: UUID? = null,
+    val promptSnapshots: Map<Int, ReplyPromptSnapshot> = emptyMap(),
 ) {
     constructor(user: String, reply: String) : this(user, listOf(reply))
 

@@ -1,0 +1,240 @@
+package com.roulete.chastity
+
+import java.text.Normalizer
+import java.util.UUID
+import org.json.JSONArray
+import org.json.JSONObject
+
+internal const val PromptSnapshotLimit = 12
+internal const val PromptSnapshotMaxBytes = 32 * 1024
+internal const val PromptSnapshotRetentionMillis = 7L * 24 * 60 * 60 * 1000
+
+internal enum class PromptWireRole { Instructions, System, Developer, User }
+internal enum class PromptWireOutcome { Completed, HttpFailure, Unfinished, Cancelled }
+internal data class PromptWirePart(val kind: String, val name: String, val characters: Int, val tokens: Int, val preview: String?)
+internal data class PromptWireMessage(val role: PromptWireRole, val parts: List<PromptWirePart>)
+internal data class PromptImageSize(val width: Int, val height: Int)
+internal data class PromptUsage(val input: Int?, val output: Int?, val total: Int?)
+internal data class ReplyPromptKey(val conversationId: String, val messageId: String, val version: Int)
+internal data class ReplyPromptSnapshot(
+    val requestId: UUID,
+    val sentAt: Long,
+    val elapsedMillis: Long,
+    val model: String?,
+    val effort: String?,
+    val pack: String?,
+    val limit: Int,
+    val httpStatus: Int?,
+    val outcome: PromptWireOutcome,
+    val usage: PromptUsage?,
+    val messages: List<PromptWireMessage>,
+    val skipped: List<PromptSelection>,
+) {
+    fun retainedAt(now: Long): Boolean = sentAt in (now - PromptSnapshotRetentionMillis)..now
+}
+
+internal class PromptMemory {
+    private val rows = LinkedHashMap<ReplyPromptKey, ReplyPromptSnapshot>()
+
+    fun put(key: ReplyPromptKey, snapshot: ReplyPromptSnapshot) {
+        rows[key] = snapshot
+        while (rows.size > PromptSnapshotLimit) rows.remove(rows.keys.first())
+    }
+
+    fun get(key: ReplyPromptKey, now: Long = System.currentTimeMillis()): ReplyPromptSnapshot? =
+        rows[key]?.takeIf { it.retainedAt(now) }
+
+    fun clear() = rows.clear()
+}
+
+/** Given only the final request body and local section boundaries. It cannot access the HTTP connection or headers. */
+internal class PromptRequestCapture(
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val ticker: () -> Long = System::nanoTime,
+) {
+    private var prepared: ReplyPromptSnapshot? = null
+    private var committed: ReplyPromptSnapshot? = null
+    private var startedNanos: Long = 0
+    private var status: Int? = null
+    private var usage: PromptUsage? = null
+    var snapshot: ReplyPromptSnapshot? = null
+        private set
+
+    fun prepare(bytes: ByteArray, diagnostics: DialoguePromptDiagnostics, imageSizes: List<PromptImageSize>) {
+        committed = null
+        status = null
+        usage = null
+        snapshot = null
+        prepared = runCatching {
+            val final = JSONObject(bytes.toString(Charsets.UTF_8))
+            val sections = diagnostics.inspectedSections
+            val privateKinds = setOf(PromptSectionKind.CurrentInput, PromptSectionKind.History)
+            val (userSections, instructions) = sections.partition { it.kind in privateKinds }
+            val order = buildList {
+                (final.opt("instructions") as? String)?.let {
+                    add(PromptWireMessage(PromptWireRole.Instructions, wireParts(it, instructions)))
+                }
+                val input = final.getJSONArray("input")
+                var imageIndex = 0
+                for (index in 0 until minOf(input.length(), 8)) {
+                    val message = input.getJSONObject(index)
+                    val role = when (message.optString("role")) {
+                        "system" -> PromptWireRole.System
+                        "developer" -> PromptWireRole.Developer
+                        "user" -> PromptWireRole.User
+                        else -> continue
+                    }
+                    val content = when (val value = message.opt("content")) {
+                        is JSONArray -> value
+                        is String -> JSONArray().put(SiwcResponses.text(value))
+                        else -> JSONArray()
+                    }
+                    val parts = buildList {
+                        for (position in 0 until minOf(content.length(), 12)) {
+                            val part = content.optJSONObject(position) ?: continue
+                            when (part.optString("type")) {
+                                "input_text" -> (part.opt("text") as? String)?.let {
+                                    addAll(wireParts(it, if (role == PromptWireRole.User) userSections else emptyList()))
+                                }
+                                "input_image" -> {
+                                    val bounds = imageSizes.getOrNull(imageIndex++)
+                                    val format = if (part.optString("image_url").startsWith("data:image/jpeg;")) "JPEG 图片" else "图片"
+                                    val name = if (bounds == null) format else "$format ${bounds.width}×${bounds.height}"
+                                    add(PromptWirePart("image", name, 0, 0, null))
+                                }
+                            }
+                        }
+                    }
+                    add(PromptWireMessage(role, parts))
+                }
+            }
+            val skipped = diagnostics.skippedSections.take(24).map {
+                PromptSelection(safeLabel(it.name), safeLabel(it.reason))
+            }
+            ReplyPromptSnapshot(
+                UUID.randomUUID(), 0, 0,
+                safeIdentifier(final.opt("model") as? String),
+                (final.optJSONObject("reasoning")?.opt("effort") as? String)?.takeIf { it in allowedEfforts },
+                RurikoChatPack.takeIf { diagnostics.curatedModules.isNotEmpty() }, diagnostics.characterLimit,
+                null, PromptWireOutcome.Unfinished, null, order, skipped,
+            )
+        }.getOrNull()
+    }
+
+    // Called after closing the body stream. Failed sign-in or failed body writes produce no snapshot.
+    fun bodyWritten() {
+        val projected = prepared ?: return
+        committed = projected.copy(sentAt = clock())
+        prepared = null
+        startedNanos = ticker()
+    }
+
+    fun httpStatus(value: Int) { if (value in 100..599) status = value }
+    fun completedUsage(value: PromptUsage?) { usage = value }
+
+    fun finish(outcome: PromptWireOutcome) {
+        snapshot = committed?.copy(
+            elapsedMillis = ((ticker() - startedNanos) / 1_000_000).coerceAtLeast(0),
+            httpStatus = status,
+            outcome = if (status?.let { it !in 200..299 } == true) PromptWireOutcome.HttpFailure else outcome,
+            usage = usage,
+        )
+        committed = null
+        prepared = null
+    }
+}
+
+private val allowedEfforts = setOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+private val modelId = Regex("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+private val modelFamilies = Regex("^(?:gpt-|o[134](?:-|$)|chatgpt-|codex-|synthetic-model$)", RegexOption.IGNORE_CASE)
+private fun safeIdentifier(value: String?): String? =
+    value?.takeIf { modelId.matches(it) && modelFamilies.containsMatchIn(it) && !promptSecret.containsMatchIn(it) }
+
+private val promptSecret = Regex(
+    """(?i)bearer\s|authorization|cookie|api[_ -]?key|token|password|client[_ -]?secret|(?:sk|sess|ghp|gho|github_pat)[-_][A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]+\.|data:|密钥|密码|口令|凭证|隐私|私密|访问权|设备|限制人身|处罚|钥匙|[A-Za-z0-9_+/=-]{22,}""",
+)
+
+private fun safeLabel(value: String): String =
+    if (value.length > 100 || promptSecret.containsMatchIn(Normalizer.normalize(value, Normalizer.Form.NFKC))) "已隐藏" else value
+
+private fun wireParts(actual: String, sections: List<PromptInspectionSection>): List<PromptWirePart> {
+    if (actual.length != sections.sumOf { it.characters }) {
+        return listOf(PromptWirePart("text", "正文已隐藏", actual.length, estimateDialogueTokens(actual), null))
+    }
+    var offset = 0
+    return sections.map { section ->
+        val fragment = actual.substring(offset, offset + section.characters)
+        offset += section.characters
+        val preview = if (section.preview == null) null else redactPromptPreview(fragment)
+            .takeIf { it == section.preview && it.length <= DialogueV2PromptLimit }
+        PromptWirePart(section.kind.name, safeLabel(section.name), fragment.length, estimateDialogueTokens(fragment), preview)
+    }
+}
+
+internal fun JSONObject.promptUsage(): PromptUsage? {
+    fun count(field: String): Int? = opt(field).let { value ->
+        (value as? Number)?.toDouble()?.takeIf { it >= 0 && it <= Int.MAX_VALUE && it % 1 == 0.0 }?.toInt()
+    }
+    val value = PromptUsage(count("input_tokens"), count("output_tokens"), count("total_tokens"))
+    return value.takeIf { it.input != null || it.output != null || it.total != null }
+}
+
+internal fun redactPromptPreview(text: String): String = text.trimStart('\n').lineSequence().joinToString("\n") { line ->
+    if (promptSecret.containsMatchIn(Normalizer.normalize(line, Normalizer.Form.NFKC))) "〔敏感行已隐藏〕" else line
+}
+
+internal fun ReplyPromptSnapshot.encodePromptSnapshot(): JSONObject = JSONObject()
+    .put("request", requestId.toString())
+    .put("sent", sentAt)
+    .put("elapsed", elapsedMillis)
+    .put("model", model)
+    .put("effort", effort)
+    .put("pack", pack)
+    .put("limit", limit)
+    .put("status", httpStatus)
+    .put("result", outcome.name)
+    .put("usage", usage?.let {
+        JSONObject().put("input_tokens", it.input).put("output_tokens", it.output).put("total_tokens", it.total)
+    })
+    .put("messages", JSONArray(messages.map { message ->
+        JSONObject().put("role", message.role.name).put("parts", JSONArray(message.parts.map { part ->
+            JSONObject().put("kind", part.kind).put("name", part.name).put("characters", part.characters)
+                .put("tokens", part.tokens).put("preview", part.preview)
+        }))
+    }))
+    .put("skipped", JSONArray(skipped.map { JSONObject().put("name", it.name).put("reason", it.reason) }))
+
+internal fun JSONObject.decodePromptSnapshot(): ReplyPromptSnapshot = ReplyPromptSnapshot(
+    UUID.fromString(getString("request")), getLong("sent"), getLong("elapsed"),
+    safeIdentifier(opt("model") as? String), (opt("effort") as? String)?.takeIf { it in allowedEfforts },
+    (opt("pack") as? String)?.takeIf { it == RurikoChatPack }, getInt("limit"), (opt("status") as? Number)?.toInt(),
+    PromptWireOutcome.valueOf(getString("result")), optJSONObject("usage")?.promptUsage(),
+    getJSONArray("messages").objects(8).map { message ->
+        PromptWireMessage(PromptWireRole.valueOf(message.getString("role")), message.getJSONArray("parts").objects(40).map { part ->
+            PromptWirePart(
+                part.getString("kind"), safeLabel(part.getString("name")), part.getInt("characters"), part.getInt("tokens"),
+                (part.opt("preview") as? String)?.let(::redactPromptPreview),
+            )
+        })
+    },
+    getJSONArray("skipped").objects(24).map { PromptSelection(safeLabel(it.getString("name")), safeLabel(it.getString("reason"))) },
+)
+
+private fun JSONArray.objects(limit: Int): List<JSONObject> =
+    (0 until minOf(length(), limit)).map { getJSONObject(it) }
+
+internal fun List<DialogueV2Turn>.retainPromptSnapshots(now: Long = System.currentTimeMillis()): List<DialogueV2Turn> {
+    val newest = flatMap { it.promptSnapshots.values }.filter { it.retainedAt(now) }
+        .sortedByDescending { it.sentAt }.take(PromptSnapshotLimit)
+    var remaining = PromptSnapshotMaxBytes
+    val retained = buildSet {
+        for (record in newest) {
+            val bytes = record.encodePromptSnapshot().toString().toByteArray(Charsets.UTF_8).size
+            if (bytes <= remaining) {
+                add(record.requestId)
+                remaining -= bytes
+            }
+        }
+    }
+    return map { turn -> turn.copy(promptSnapshots = turn.promptSnapshots.filterValues { it.requestId in retained }) }
+}

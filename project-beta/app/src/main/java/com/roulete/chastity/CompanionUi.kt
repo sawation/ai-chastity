@@ -79,6 +79,7 @@ internal fun CompanionChatScreen(
     latestSpokenReplyId: String?,
     toolbar: @Composable () -> Unit,
     onReplyVersions: (ChatLine) -> Unit,
+    onReplyPrompt: (ChatLine) -> Unit,
     onArchiveFeedback: ((ChatLine) -> Unit)?,
     onSend: (String, List<Bitmap>) -> Unit,
 ) {
@@ -216,15 +217,18 @@ internal fun CompanionChatScreen(
                             },
                             color = if (line.role == "event") Accent else Color.White,
                         )
-                        if (!historyOnly && expressionTurns[index] != null) {
+                        if (line.role == "assistant") {
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                TextButton(enabled = !busy, onClick = { onReplyVersions(line) }) { Text("版本") }
-                                if (feedbackStore != null) {
-                                    TextButton(enabled = !busy, onClick = { feedbackMessageId = expressionTurns[index]?.messageId }) {
-                                        Text(if (expressionTurns[index]?.messageId in ratedIds) "编辑评价" else "评价")
+                                TextButton(enabled = !busy, onClick = { onReplyPrompt(line) }) { Text("提示词") }
+                                if (!historyOnly && expressionTurns[index] != null) {
+                                    TextButton(enabled = !busy, onClick = { onReplyVersions(line) }) { Text("版本") }
+                                    if (feedbackStore != null) {
+                                        TextButton(enabled = !busy, onClick = { feedbackMessageId = expressionTurns[index]?.messageId }) {
+                                            Text(if (expressionTurns[index]?.messageId in ratedIds) "编辑评价" else "评价")
+                                        }
+                                    } else if (onArchiveFeedback != null) {
+                                        TextButton(enabled = !busy, onClick = { onArchiveFeedback(line) }) { Text("评价") }
                                     }
-                                } else if (onArchiveFeedback != null) {
-                                    TextButton(enabled = !busy, onClick = { onArchiveFeedback(line) }) { Text("评价") }
                                 }
                             }
                         }

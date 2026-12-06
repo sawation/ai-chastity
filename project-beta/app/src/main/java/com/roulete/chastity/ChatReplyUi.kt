@@ -54,6 +54,7 @@ internal fun ChatReplyVersionsDialog(
     error: String?,
     onDismiss: () -> Unit,
     onChoose: (Int) -> Unit,
+    onPrompt: (Int) -> Unit,
     onGenerate: (String) -> Unit,
 ) {
     var publicPrompt by remember(sheet.archiveTarget?.turnIndex) { mutableStateOf("") }
@@ -72,6 +73,7 @@ internal fun ChatReplyVersionsDialog(
                             style = MaterialTheme.typography.labelLarge,
                         )
                         Text(reply.text)
+                        TextButton(enabled = !busy, onClick = { onPrompt(index) }) { Text("提示词") }
                         if (index != sheet.versions.selected) {
                             TextButton(enabled = !busy, onClick = { onChoose(index) }) { Text("选用此版本") }
                         }

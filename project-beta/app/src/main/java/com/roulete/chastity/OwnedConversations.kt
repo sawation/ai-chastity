@@ -71,7 +71,7 @@ internal class OwnedConversations(private val document: DialogueV2History.Sealed
 
         override fun canAppend(snapshot: DialogueHistorySnapshot): Boolean =
             snapshot.turns.size < OwnedTurnLimit &&
-                writeSealedTurns(snapshot.turns, OwnedTurnLimit).byteSize() + MaxAdditionalTurnBytes <= OwnedTranscriptByteLimit
+                plainTranscriptBytes(snapshot.turns) + MaxAdditionalTurnBytes <= OwnedTranscriptByteLimit
 
         override fun save(expectedRevision: UUID?, turns: List<DialogueV2Turn>): DialogueHistorySnapshot? {
             var saved: DialogueHistorySnapshot? = null
@@ -122,11 +122,16 @@ private fun JSONObject.snapshot(): DialogueHistorySnapshot =
     DialogueHistorySnapshot(revision(), readSealedTurns(getJSONArray("turns"), OwnedTurnLimit))
 
 private fun JSONObject.replaceTurns(turns: List<DialogueV2Turn>): DialogueHistorySnapshot {
-    val rows = writeSealedTurns(turns, OwnedTurnLimit)
-    check(rows.byteSize() <= OwnedTranscriptByteLimit) { "普通会话空间已满。" }
+    val pruned = turns.retainPromptSnapshots()
+    val rows = writeSealedTurns(pruned, OwnedTurnLimit)
+    check(plainTranscriptBytes(pruned) <= OwnedTranscriptByteLimit)
+    check(rows.byteSize() <= OwnedTranscriptByteLimit + PromptSnapshotMaxBytes + 1024) { "普通会话空间已满。" }
     val next = UUID.randomUUID()
     put("revision", next.toString()).put("turns", rows)
-    return DialogueHistorySnapshot(next, turns)
+    return DialogueHistorySnapshot(next, pruned)
 }
 
 private fun JSONArray.byteSize(): Int = toString().toByteArray(Charsets.UTF_8).size
+
+private fun plainTranscriptBytes(turns: List<DialogueV2Turn>): Int =
+    writeSealedTurns(turns.map { it.copy(promptSnapshots = emptyMap()) }, OwnedTurnLimit).byteSize()

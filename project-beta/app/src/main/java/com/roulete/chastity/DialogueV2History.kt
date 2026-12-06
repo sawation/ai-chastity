@@ -77,7 +77,10 @@ internal class DialogueV2History private constructor(
         val snapshot = read(envelope)
         check(snapshot.importSource == null)
         val sourceId = dialogueFingerprint(file.name.toByteArray(Charsets.US_ASCII) + salt)
-        val imported = snapshot.copy(importSource = ArchiveImportSource(sourceId))
+        val imported = snapshot.copy(
+            importSource = ArchiveImportSource(sourceId),
+            turns = snapshot.turns.map { it.copy(promptSnapshots = emptyMap()) },
+        )
         val target = archiveFile(destinationDir, name)
         check(target.canonicalFile != file.canonicalFile)
         val targetKey = synchronized(keyLock) {
@@ -133,7 +136,7 @@ internal class DialogueV2History private constructor(
     }
 
     private fun write(turns: List<DialogueV2Turn>): DialogueHistorySnapshot {
-        return DialogueHistorySnapshot(UUID.randomUUID(), turns).also(::writeSnapshot)
+        return DialogueHistorySnapshot(UUID.randomUUID(), turns.retainPromptSnapshots()).also(::writeSnapshot)
     }
 
     private fun writeSnapshot(snapshot: DialogueHistorySnapshot) {

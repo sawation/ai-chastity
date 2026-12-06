@@ -2,6 +2,7 @@ package com.roulete.chastity
 
 import kotlinx.coroutines.CancellationException
 import java.io.File
+import java.util.UUID
 
 internal enum class UnifiedConversationMode { Ordinary, NamedOrdinary, Temporary, Archive }
 
@@ -13,6 +14,7 @@ internal data class UnifiedChatReply(
     val text: String,
     val at: Long,
     val diagnostics: DialoguePromptDiagnostics,
+    val messageId: String,
 )
 
 internal sealed interface UnifiedChatResult {
@@ -54,6 +56,7 @@ private fun ConversationSnapshot.chatLines(selectedVersionsOnly: Boolean = false
             expressionProvider = message.provider,
             expressionModel = message.model,
             replyVersions = message.replyVersions,
+        promptMessageId = message.promptMessageId,
         )
     }
 
@@ -103,6 +106,7 @@ internal class UnifiedChat(
         candidate: Boolean = false,
         studyPractice: StudyPractice? = null,
         approvedRecentTurns: List<DialogueV2Turn> = emptyList(),
+        savePromptFrom: PromptRequestCapture? = null,
     ): UnifiedChatResult {
         val text = input.trim()
         if (endpoint == null) return UnifiedChatResult.Rejected("当前模型没有已确认的对话入口。")
@@ -173,8 +177,10 @@ internal class UnifiedChat(
         if (reply.length > DialogueV2ReplyLimit || !DialogueTextBoundary.acceptsReply(reply)) {
             return UnifiedChatResult.Rejected("模型没有返回可显示的普通文字。", prompt.diagnostics)
         }
+        val messageId = UUID.randomUUID()
         if (archive != null && snapshot != null) {
-            val appended = snapshot.turns + DialogueV2Turn(text, reply)
+            val savedPrompt = savePromptFrom?.snapshot?.let { mapOf(0 to it) }.orEmpty()
+            val appended = snapshot.turns + DialogueV2Turn(text, listOf(reply), promptMessageId = messageId, promptSnapshots = savedPrompt)
             val turns = if (mode == UnifiedConversationMode.Archive) appended.takeLast(DialogueV2HistoryLimit) else appended
             if (localOrNull { archive.save(snapshot.revision, turns) } == null) {
                 return UnifiedChatResult.Rejected("未能将回复保存到档案，请重新打开档案后再试。", prompt.diagnostics)
@@ -182,7 +188,7 @@ internal class UnifiedChat(
         }
         val marker = if (text.isBlank()) "（发了 $attachmentCount 张照片）" else "（附了 $attachmentCount 张照片）"
         val displayText = if (attachmentCount == 0) text else listOf(text, marker).filter(String::isNotEmpty).joinToString("\n")
-        return UnifiedChatResult.Sent(UnifiedChatReply(displayText, reply, at, prompt.diagnostics))
+        return UnifiedChatResult.Sent(UnifiedChatReply(displayText, reply, at, prompt.diagnostics, messageId.toString()))
     }
 
     suspend fun generateCandidate(
@@ -203,6 +209,7 @@ internal class UnifiedChat(
         target: ArchiveReplyTarget,
         publicPrompt: String,
         endpoint: DialogueTextEndpoint,
+        savePromptFrom: PromptRequestCapture? = null,
     ): UnifiedChatResult {
         val turn = localOrNull { archive.readTurn(target) }
             ?: return UnifiedChatResult.Rejected("这个档案已更新，请重新打开回复版本。")
@@ -221,9 +228,19 @@ internal class UnifiedChat(
         if (result !is UnifiedChatResult.Sent) return result
         val added = archiveVersionList(turn).added(turn.versions.first(), ChatReplyVersion(result.reply.text, null, null))
             ?: return UnifiedChatResult.Rejected("新回复和已有版本相同。", result.reply.diagnostics)
-        return if (localOrNull {
-            archive.updateTurn(target) { it.copy(versions = listOf(turn.versions.first()) + added.alternatives.map(ChatReplyVersion::text)) }
-        } == true) result else UnifiedChatResult.Rejected("未能保存候选，请重新打开档案。", result.reply.diagnostics)
+        val messageId = turn.promptMessageId ?: UUID.randomUUID()
+        val version = turn.versions.size
+        val extraPrompt = savePromptFrom?.snapshot?.let { mapOf(version to it) }.orEmpty()
+        val saved = localOrNull {
+            archive.updateTurn(target) {
+                it.copy(
+                    versions = listOf(turn.versions.first()) + added.alternatives.map(ChatReplyVersion::text),
+                    promptMessageId = messageId, promptSnapshots = turn.promptSnapshots + extraPrompt,
+                )
+            }
+        } == true
+        return if (saved) UnifiedChatResult.Sent(result.reply.copy(messageId = messageId.toString()))
+        else UnifiedChatResult.Rejected("未能保存候选，请重新打开档案。", result.reply.diagnostics)
     }
 
     private suspend fun <T> localOrNull(read: suspend () -> T): T? = try {

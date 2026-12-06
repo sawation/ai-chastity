@@ -33,6 +33,8 @@ internal data class ConversationMessage(
     val model: String? = null,
     val legacyRowId: String? = null,
     val replyVersions: String? = null,
+    val promptMessageId: String? = null,
+    val promptVersion: Int = 0,
 )
 
 internal data class ConversationSnapshot(val id: String, val messages: List<ConversationMessage>, val revision: java.util.UUID? = null)
@@ -184,6 +186,7 @@ private fun DialogueHistorySnapshot.asConversation(snapshotId: String, rowScope:
                 if (version == 0) ConversationMessageKind.Text else ConversationMessageKind.Revision,
                 text = reply, relatedMessageId = if (version == 0) prompt.id else "$prefix:model:0",
                 selected = version == turn.selectedVersion,
+                promptMessageId = turn.promptMessageId?.toString(), promptVersion = version,
             )
         }
     }

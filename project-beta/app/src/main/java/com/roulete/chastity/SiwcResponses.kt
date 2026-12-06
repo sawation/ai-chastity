@@ -26,6 +26,8 @@ internal object SiwcResponses {
         model: String,
         effort: String,
         images: () -> List<String> = { emptyList() },
+        imageSizes: () -> List<PromptImageSize> = { emptyList() },
+        capture: PromptRequestCapture? = null,
         send: suspend (ByteArray) -> String,
     ): DialogueTextEndpoint = object : DialogueTextEndpoint {
         override suspend fun completeText(prompt: String): String =
@@ -35,11 +37,23 @@ internal object SiwcResponses {
             val content = JSONArray().put(text(prompt.userContent))
             images().forEach { content.put(image(it)) }
             val body = request(model, effort, content, instructions = prompt.instructions)
-            return send(body.toString().toByteArray(Charsets.UTF_8))
+            val bytes = body.toString().toByteArray(Charsets.UTF_8)
+            capture?.prepare(bytes, prompt.diagnostics, imageSizes())
+            return try {
+                send(bytes).also { capture?.finish(PromptWireOutcome.Completed) }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                capture?.finish(PromptWireOutcome.Cancelled)
+                throw cancelled
+            } catch (failure: Exception) {
+                capture?.finish(PromptWireOutcome.Unfinished)
+                throw failure
+            }
         }
     }
 
-    fun read(reader: BufferedReader): String {
+    fun read(reader: BufferedReader): String = read(reader) { }
+
+    fun read(reader: BufferedReader, onUsage: (PromptUsage?) -> Unit): String {
         val data = StringBuilder()
         val deltas = StringBuilder()
         while (true) {
@@ -56,7 +70,9 @@ internal object SiwcResponses {
             when (event.optString("type")) {
                 "response.output_text.delta" -> deltas.append(event.optString("delta"))
                 "response.completed" -> {
-                    val reply = replyText(event.getJSONObject("response")).ifBlank { deltas.toString() }
+                    val response = event.getJSONObject("response")
+                    val reply = replyText(response).ifBlank { deltas.toString() }
+                    onUsage(response.optJSONObject("usage")?.promptUsage())
                     return reply.ifBlank { throw IllegalStateException("ChatGPT 没有返回可显示的文字。") }
                 }
                 "response.failed", "error" -> {

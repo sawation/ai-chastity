@@ -217,24 +217,33 @@ internal object ChatGptSubscription {
         model: String,
         effort: String,
         bitmaps: List<Bitmap> = emptyList(),
+        capture: PromptRequestCapture? = null,
         beforeSend: suspend () -> Unit,
-    ): DialogueTextEndpoint = SiwcResponses.dialogueEndpoint(
-        model, effort,
-        images = { bitmaps.map { "data:image/jpeg;base64,${it.scaledForUpload().toJpegBase64()}" } },
-    ) { body ->
-        beforeSend()
-        sendCompletion(context, model, body)
+    ): DialogueTextEndpoint {
+        val selected = lazy { bitmaps.map { it.scaledForUpload() } }
+        return SiwcResponses.dialogueEndpoint(
+            model, effort,
+            images = { selected.value.map { "data:image/jpeg;base64,${it.toJpegBase64()}" } },
+            imageSizes = { selected.value.map { PromptImageSize(it.width, it.height) } },
+            capture = capture,
+        ) { body ->
+            beforeSend()
+            sendCompletion(context, model, body, capture)
+        }
     }
 
     private fun complete(context: Context, model: String, effort: String, content: JSONArray): String =
         sendCompletion(context, model, SiwcResponses.request(model, effort, content).toString().toByteArray(Charsets.UTF_8))
 
-    private fun sendCompletion(context: Context, model: String, body: ByteArray): String {
+    private fun sendCompletion(context: Context, model: String, body: ByteArray, capture: PromptRequestCapture? = null): String {
         if (!confirmed(context)) throw IllegalStateException("先在设置里确认会使用 ChatGPT 订阅额度。")
         if (model.isBlank()) throw IllegalStateException("先在设置里选择 ChatGPT 模型。")
         val response = send(
             "$Resource/responses", "POST", body,
-            "application/json", accessToken(context), "text/event-stream", SiwcResponses::read,
+            "application/json", accessToken(context), "text/event-stream",
+            readSuccess = { reader -> SiwcResponses.read(reader) { capture?.completedUsage(it) } },
+            afterBody = { capture?.bodyWritten() },
+            onStatus = { capture?.httpStatus(it) },
         )
         if (response.first !in 200..299) throw IllegalStateException(failure(response.first, response.second))
         return response.second
@@ -362,6 +371,8 @@ internal object ChatGptSubscription {
         access: String?,
         accept: String = "application/json",
         readSuccess: (BufferedReader) -> String = { it.readText() },
+        afterBody: () -> Unit = {},
+        onStatus: (Int) -> Unit = {},
     ): Pair<Int, String> {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
@@ -376,8 +387,12 @@ internal object ChatGptSubscription {
             if (body != null) doOutput = true
         }
         return try {
-            if (body != null) connection.outputStream.use { it.write(body) }
+            if (body != null) {
+                connection.outputStream.use { it.write(body) }
+                afterBody()
+            }
             val status = connection.responseCode
+            onStatus(status)
             val response = if (status in 200..299) {
                 connection.inputStream.bufferedReader().use(readSuccess)
             } else {

@@ -18,6 +18,30 @@ internal interface EncryptedChatHistory {
     fun allowsMemory(source: RoleMemorySource): Boolean = true
 }
 
+internal fun EncryptedChatHistory.promptSnapshot(messageId: String, version: Int, now: Long = System.currentTimeMillis()): ReplyPromptSnapshot? =
+    load().turns.firstOrNull { it.promptMessageId?.toString() == messageId }
+        ?.promptSnapshots?.get(version)?.takeIf { it.retainedAt(now) }
+
+internal fun EncryptedChatHistory.clearPromptSnapshots(): DialogueHistorySnapshot? {
+    val snapshot = load()
+    if (snapshot.turns.none { it.promptSnapshots.isNotEmpty() }) return snapshot
+    return save(snapshot.revision, snapshot.turns.map { it.copy(promptSnapshots = emptyMap()) })
+}
+
+internal fun EncryptedChatHistory.prunePromptSnapshots(now: Long = System.currentTimeMillis()) {
+    val snapshot = load()
+    val pruned = snapshot.turns.retainPromptSnapshots(now)
+    if (pruned != snapshot.turns) save(snapshot.revision, pruned)
+}
+
+private fun JSONObject.readReplyPromptSnapshots(versions: Int): Map<Int, ReplyPromptSnapshot> {
+    val records = optJSONObject("promptSnapshots") ?: return emptyMap()
+    return (0 until versions).mapNotNull { index ->
+        val record = records.optJSONObject(index.toString()) ?: return@mapNotNull null
+        runCatching { index to record.decodePromptSnapshot() }.getOrNull()
+    }.toMap()
+}
+
 internal fun readSealedTurns(rows: JSONArray, limit: Int): List<DialogueV2Turn> {
     check(rows.length() <= limit)
     return List(rows.length()) { index ->
@@ -29,6 +53,8 @@ internal fun readSealedTurns(rows: JSONArray, limit: Int): List<DialogueV2Turn> 
             versions = List(replies.length()) { replies.get(it) as String },
             selectedVersion = row.getInt("selectedVersion"),
             feedback = row.optJSONArray("feedback").readArchiveFeedback(),
+            promptMessageId = (row.opt("promptMessageId") as? String)?.let { runCatching { UUID.fromString(it) }.getOrNull() },
+            promptSnapshots = row.readReplyPromptSnapshots(replies.length()),
         ).also(::validateSealedTurn)
     }
 }
@@ -40,7 +66,13 @@ internal fun writeSealedTurns(turns: List<DialogueV2Turn>, limit: Int): JSONArra
         JSONObject().put("user", turn.user)
             .put("versions", JSONArray(turn.versions))
             .put("selectedVersion", turn.selectedVersion)
-            .apply { if (turn.feedback.isNotEmpty()) put("feedback", turn.feedback.encodeArchiveFeedback()) }
+            .apply {
+                if (turn.feedback.isNotEmpty()) put("feedback", turn.feedback.encodeArchiveFeedback())
+                turn.promptMessageId?.let { put("promptMessageId", it.toString()) }
+                if (turn.promptSnapshots.isNotEmpty()) put("promptSnapshots", JSONObject().apply {
+                    turn.promptSnapshots.forEach { (index, record) -> put(index.toString(), record.encodePromptSnapshot()) }
+                })
+            }
     })
 }
 
