@@ -1,5 +1,6 @@
 package com.roulete.chastity
 
+import android.os.SystemClock
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -7,6 +8,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -45,6 +48,7 @@ private data class ReplyUpdate(
     val variants: ChatReplyVersions? = null,
     val archived: ConversationSnapshot? = null,
     val error: String? = null,
+    val diagnostics: DialoguePromptDiagnostics? = null,
 )
 
 @Composable
@@ -97,6 +101,9 @@ internal fun UnifiedChatScreen(
     var status by remember(mode) { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var visibilityVersion by remember { mutableStateOf(0) }
+    val tools = remember(mode, openedArchive, visibilityVersion) { ChatLocalTools(mode, SystemClock::elapsedRealtime) }
+    var showTools by remember(tools) { mutableStateOf(false) }
+    var studyPractice by remember(tools) { mutableStateOf<StudyPractice?>(null) }
     val scope = rememberCoroutineScope()
 
     fun switchMode(next: UnifiedConversationMode) {
@@ -110,6 +117,8 @@ internal fun UnifiedChatScreen(
     }
     val onStop by rememberUpdatedState {
         visibilityVersion++
+        diagnostics = null
+        showTools = false
         showArchives = false
         showMemory = false
         showInspector = false
@@ -150,6 +159,13 @@ internal fun UnifiedChatScreen(
         }
     }
     LaunchedEffect(showRole) { if (showRole) localRole.load() }
+    if (showTools && tools.available(openedMemory != null).isNotEmpty()) {
+        ChatLocalToolsDialog(
+            tools, openedMemory, studyPractice,
+            onPractice = { studyPractice = tools.allowedPractice(it) },
+            onDismiss = { showTools = false },
+        )
+    }
 
     if (showRole && mode != UnifiedConversationMode.Temporary) {
         ChatPanel(onDismiss = { showRole = false }) {
@@ -294,14 +310,19 @@ internal fun UnifiedChatScreen(
                         }
                         val target = sheet.archiveTarget
                         if (openedArchive != null && target != null) {
+                            var capture: DialoguePromptDiagnostics? = null
                             if (index == null) {
                                 val generated = send.generateArchiveCandidate(openedArchive.history, target, publicPrompt, endpoint)
-                                if (generated is UnifiedChatResult.Rejected) return@withContext ReplyUpdate(error = generated.message)
+                                when (generated) {
+                                    is UnifiedChatResult.Rejected -> return@withContext ReplyUpdate(error = generated.message, diagnostics = generated.diagnostics)
+                                    is UnifiedChatResult.Sent -> capture = generated.reply.diagnostics
+                                }
                             } else if (!send.chooseArchiveVersion(openedArchive.history, target, index)) {
                                 return@withContext ReplyUpdate(error = "档案已有更新，请重新打开版本。")
                             }
                             return@withContext ReplyUpdate(
                                 archived = conversations.loadHistory(ConversationHistorySource.UnlockedArchive(openedArchive.history)),
+                                diagnostics = capture,
                             )
                         }
                         val repository = if (selectedMode == UnifiedConversationMode.Ordinary) {
@@ -310,19 +331,22 @@ internal fun UnifiedChatScreen(
                         if (repository != null && !repository.hasReply(sheet.row.id, sheet.row.replyVersions)) {
                             return@withContext ReplyUpdate(error = "本机记录已有更新，请重新打开版本。")
                         }
-                        val variants = if (index != null) sheet.versions.choosing(index) else {
-                            val candidate = send.generateCandidate(sheet.question, endpoint)
-                            if (candidate is UnifiedChatResult.Rejected) return@withContext ReplyUpdate(error = candidate.message)
-                            val text = (candidate as UnifiedChatResult.Sent).reply.text
-                            sheet.versions.added(sheet.original.text, ChatReplyVersion(text, provider, model))
-                        } ?: return@withContext ReplyUpdate(error = "没有新的可用版本。")
-                        if (repository != null && !repository.updateReplyVersions(sheet.row.id, sheet.row.replyVersions, variants)) {
-                            return@withContext ReplyUpdate(error = "保存时记录已有更新，请重试。")
+                        val candidate = if (index == null) send.generateCandidate(sheet.question, endpoint) else null
+                        if (candidate is UnifiedChatResult.Rejected) {
+                            return@withContext ReplyUpdate(error = candidate.message, diagnostics = candidate.diagnostics)
                         }
-                        ReplyUpdate(variants = variants)
+                        val generated = (candidate as? UnifiedChatResult.Sent)?.reply
+                        val variants = if (index != null) sheet.versions.choosing(index) else {
+                            sheet.versions.added(sheet.original.text, ChatReplyVersion(checkNotNull(generated).text, provider, model))
+                        } ?: return@withContext ReplyUpdate(error = "没有新的可用版本。", diagnostics = generated?.diagnostics)
+                        if (repository != null && !repository.updateReplyVersions(sheet.row.id, sheet.row.replyVersions, variants)) {
+                            return@withContext ReplyUpdate(error = "保存时记录已有更新，请重试。", diagnostics = generated?.diagnostics)
+                        }
+                        ReplyUpdate(variants = variants, diagnostics = generated?.diagnostics)
                     }
                     if (epoch == visibilityVersion && selectedMode == mode) {
                         replyError = result.error
+                        result.diagnostics?.let { diagnostics = it }
                         result.archived?.let { snapshot ->
                             archiveView = snapshot
                             val updatedLines = visibleUnifiedChatLines(mode, emptyList(), null, snapshot)
@@ -409,6 +433,7 @@ internal fun UnifiedChatScreen(
                         TextButton(enabled = !busy, onClick = { showOptions = true }) { Text("菜单") }
                         DropdownMenu(expanded = showOptions, onDismissRequest = { showOptions = false }) {
                             if (mode != UnifiedConversationMode.Temporary) {
+                                DropdownMenuItem(text = { Text("本地工具") }, onClick = { showOptions = false; showTools = true })
                                 DropdownMenuItem(text = { Text("角色设置") }, onClick = { showOptions = false; showRole = true })
                                 DropdownMenuItem(text = { Text("角色记忆") }, onClick = { showOptions = false; showMemory = true })
                                 if (openedMemory != null) DropdownMenuItem(
@@ -460,6 +485,8 @@ internal fun UnifiedChatScreen(
                     val selectedArchive = openedArchive
                     val selectedMemory = openedMemory.takeIf { useMemory }
                     val allowExpressions = useExpressions
+                    val selectedPractice = tools.allowedPractice(studyPractice)
+                    studyPractice = null
                     val requestedVersion = visibilityVersion
                     busy = true
                     status = null
@@ -476,6 +503,7 @@ internal fun UnifiedChatScreen(
                                     archive = selectedArchive?.history,
                                     role = if (selectedMode == UnifiedConversationMode.Temporary) DialogueRoleGuidance()
                                     else localRole.guidance(DialoguePolicy.choose(input)),
+                                    studyPractice = selectedPractice,
                                 )
                                 if (answer is UnifiedChatResult.Sent && selectedMode != UnifiedConversationMode.Temporary) {
                                     localRole.recordCompletedTurn(answer.reply.diagnostics.scene)
@@ -486,7 +514,10 @@ internal fun UnifiedChatScreen(
                                 answer to updated
                             }
                             if (mode == selectedMode && visibilityVersion == requestedVersion) when (val answer = result.first) {
-                                is UnifiedChatResult.Rejected -> status = answer.message
+                                is UnifiedChatResult.Rejected -> {
+                                    status = answer.message
+                                    answer.diagnostics?.let { diagnostics = it }
+                                }
                                 is UnifiedChatResult.Sent -> {
                                     val reply = answer.reply
                                     diagnostics = reply.diagnostics
@@ -525,12 +556,22 @@ private fun UnifiedPromptInspector(diagnostics: DialoguePromptDiagnostics, onClo
         onDismissRequest = onClose,
         title = { Text("最近请求检查") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text("自然对话策略 · ${diagnostics.scene.label}")
-                diagnostics.curatedModules.forEach { Text(it.label) }
-                Text("已确认记忆 ${diagnostics.approvedMemoryCount} 条 · 表达提示 ${diagnostics.hints.size} 条")
-                Text("历史摘录 ${diagnostics.recentTurns} 轮 · 照片 ${diagnostics.attachmentCount} 张")
-                Text("无工具调用 · ${diagnostics.characters} 字符")
+            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${diagnostics.characters} 字符 · 实际 Token 用量：接口未提供")
+                Text("本地工具不会由模型调用。")
+                diagnostics.inspectedSections.forEach { section ->
+                    Column {
+                        Text(
+                            "${section.kind.label} · ${section.name} · ${section.characters} 字符",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        Text(section.preview ?: "原文已隐藏")
+                    }
+                }
+                val present = diagnostics.inspectedSections.mapTo(mutableSetOf()) { it.kind }
+                val absent = listOf(PromptSectionKind.Skill, PromptSectionKind.Memory, PromptSectionKind.Expression,
+                    PromptSectionKind.History, PromptSectionKind.StudyTask).filterNot { it in present }
+                if (absent.isNotEmpty()) Text("本次未发送：${absent.joinToString("、") { it.label }}")
             }
         },
         confirmButton = { TextButton(onClick = onClose) { Text("关闭") } },

@@ -94,6 +94,11 @@ internal class MemoryRepository private constructor(
 
     override fun close() = document.close()
 
+    fun reviewedFactsFor(requestRole: String): List<RoleMemoryFact> {
+        if (requestRole != roleId) return emptyList()
+        return entries().filter { it.revokedAt == null }.map(RoleMemoryEntry::fact).distinct()
+    }
+
     companion object {
         fun open(root: File, roleId: String, profile: String, passphrase: CharArray, create: Boolean): MemoryRepository {
             val document = DialogueV2History.openMemoryDocument(File(root, "role-memory"), roleId, profile, passphrase, create)

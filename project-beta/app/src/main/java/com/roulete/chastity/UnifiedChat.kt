@@ -14,7 +14,7 @@ internal data class UnifiedChatReply(
 
 internal sealed interface UnifiedChatResult {
     data class Sent(val reply: UnifiedChatReply) : UnifiedChatResult
-    data class Rejected(val message: String) : UnifiedChatResult
+    data class Rejected(val message: String, val diagnostics: DialoguePromptDiagnostics? = null) : UnifiedChatResult
 }
 
 internal fun localChatAttachment(filesDir: File, reference: String): File? = try {
@@ -70,6 +70,7 @@ internal class UnifiedChat(
         archive: DialogueV2History? = null,
         role: DialogueRoleGuidance = DialogueRoleGuidance(),
         candidate: Boolean = false,
+        studyPractice: StudyPractice? = null,
     ): UnifiedChatResult {
         val text = input.trim()
         if (endpoint == null) return UnifiedChatResult.Rejected("当前模型没有已确认的对话入口。")
@@ -112,6 +113,7 @@ internal class UnifiedChat(
                 useCuratedRuriko = true,
                 attachmentCount = attachmentCount,
                 candidate = candidate,
+                studyPractice = studyPractice.takeIf { useLocalReferences },
             )
         } catch (_: IllegalArgumentException) {
             return UnifiedChatResult.Rejected("本次文字超过对话长度限制。")
@@ -121,15 +123,15 @@ internal class UnifiedChat(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            return UnifiedChatResult.Rejected("本次未收到回复，可稍后重试。")
+            return UnifiedChatResult.Rejected("本次未收到回复，可稍后重试。", prompt.diagnostics)
         }
         if (reply.length > DialogueV2ReplyLimit || !DialogueTextBoundary.acceptsReply(reply)) {
-            return UnifiedChatResult.Rejected("模型没有返回可显示的普通文字。")
+            return UnifiedChatResult.Rejected("模型没有返回可显示的普通文字。", prompt.diagnostics)
         }
         if (archive != null && snapshot != null) {
             val turns = (snapshot.turns + DialogueV2Turn(text, reply)).takeLast(DialogueV2HistoryLimit)
             if (localOrNull { archive.save(snapshot.revision, turns) } == null) {
-                return UnifiedChatResult.Rejected("未能将回复保存到档案，请重新打开档案后再试。")
+                return UnifiedChatResult.Rejected("未能将回复保存到档案，请重新打开档案后再试。", prompt.diagnostics)
             }
         }
         val marker = if (text.isBlank()) "（发了 $attachmentCount 张照片）" else "（附了 $attachmentCount 张照片）"
@@ -172,10 +174,10 @@ internal class UnifiedChat(
         val result = generateCandidate(supplied, endpoint)
         if (result !is UnifiedChatResult.Sent) return result
         val added = archiveVersionList(turn).added(turn.versions.first(), ChatReplyVersion(result.reply.text, null, null))
-            ?: return UnifiedChatResult.Rejected("新回复和已有版本相同。")
+            ?: return UnifiedChatResult.Rejected("新回复和已有版本相同。", result.reply.diagnostics)
         return if (localOrNull {
             archive.updateTurn(target) { it.copy(versions = listOf(turn.versions.first()) + added.alternatives.map(ChatReplyVersion::text)) }
-        } == true) result else UnifiedChatResult.Rejected("未能保存候选，请重新打开档案。")
+        } == true) result else UnifiedChatResult.Rejected("未能保存候选，请重新打开档案。", result.reply.diagnostics)
     }
 
     private suspend fun <T> localOrNull(read: suspend () -> T): T? = try {

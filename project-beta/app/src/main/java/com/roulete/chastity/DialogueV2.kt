@@ -141,6 +141,7 @@ internal data class DialoguePromptDiagnostics(
     val curatedModules: List<RurikoV4TextModule> = emptyList(),
     val approvedMemoryCount: Int = 0,
     val attachmentCount: Int = 0,
+    val inspectedSections: List<PromptInspectionSection> = emptyList(),
 )
 
 internal data class DialoguePrompt(val text: String, val diagnostics: DialoguePromptDiagnostics)
@@ -164,16 +165,18 @@ internal object DialoguePromptBuilder {
         memoryFacts: List<RoleMemoryFact> = emptyList(),
         useCuratedRuriko: Boolean = false,
         attachmentCount: Int = 0,
+        studyPractice: StudyPractice? = null,
     ): DialoguePrompt {
         val scene = DialoguePolicy.choose(input)
         val candidateGuidance = if (candidate) "\n请为当前话语给出一个可以独立使用的另一种文字回复。" else ""
         val imageGuidance = if (attachmentCount > 0) {
             "\n用户明确选择了 $attachmentCount 张普通图片。只就可见内容和当前问题用文字回答；不核验身份、凭证或行动结果。"
         } else ""
-        val required = "$base\n场景：${scene.label}。 ${scene.guidance}$candidateGuidance$imageGuidance"
+        val sceneLine = "\n场景：${scene.label}。 ${scene.guidance}"
+        val required = base.length + sceneLine.length + candidateGuidance.length + imageGuidance.length
         val current = "\n当前用户：${JSONObject.quote(input)}"
-        require(required.length + current.length <= budget)
-        var room = budget - required.length - current.length
+        require(required + current.length <= budget)
+        var room = budget - required - current.length
         val modules = buildList {
             if (useCuratedRuriko) for (module in curatedRurikoV4(scene)) {
                 val cost = moduleLine(module).length
@@ -203,12 +206,16 @@ internal object DialoguePromptBuilder {
             for (fact in memoryFacts.distinct().take(2)) {
                 val line = "\n用户授权的记忆资料（仅作语境）：${JSONObject.quote(fact.wording)}"
                 if (line.length <= memoryRoom) {
-                    add(line)
+                    add(fact to line)
                     memoryRoom -= line.length
                     room -= line.length
                 }
             }
         }
+        val studyTask = studyPractice?.let { practice ->
+            "\n用户选定的学习练习（仅作语境）：${practice.promptText}".takeIf { it.length <= room }
+        }
+        if (studyTask != null) room -= studyTask.length
         val seen = mutableSetOf(DialogueAntiSlop.fingerprint(input))
         val recent = buildList {
             if (!useRecentContext) return@buildList
@@ -229,15 +236,23 @@ internal object DialoguePromptBuilder {
                 }
             }
         }
-        val text = buildString {
-            append(required)
-            modules.forEach { append(moduleLine(it)) }
-            if (tone != null) append(toneLine(tone))
-            hints.forEach { append(hintLine(it)) }
-            memory.forEach(::append)
-            recent.asReversed().forEach(::append)
-            append(current)
+        val writer = PromptInspectionWriter().apply {
+            reviewed(PromptSectionKind.System, "普通文字对话", base)
+            reviewed(PromptSectionKind.Scene, scene.label, sceneLine)
+            if (candidate) reviewed(PromptSectionKind.Candidate, "另写一个回复", candidateGuidance)
+            if (attachmentCount > 0) reviewed(PromptSectionKind.Photos, "$attachmentCount 张", imageGuidance)
+            modules.forEach { reviewed(PromptSectionKind.Skill, "${it.label}（${it.reviewedSource}）", moduleLine(it)) }
+            if (tone != null) reviewed(PromptSectionKind.Tone, tone.label, toneLine(tone))
+            hints.forEach {
+                val kind = if (it in growth) PromptSectionKind.Growth else PromptSectionKind.Expression
+                reviewed(kind, it.label, hintLine(it))
+            }
+            memory.forEach { (fact, line) -> reviewed(PromptSectionKind.Memory, fact.label, line) }
+            if (studyTask != null) reviewed(PromptSectionKind.StudyTask, studyPractice.label, studyTask)
+            recent.asReversed().forEach { privateContent(PromptSectionKind.History, it) }
+            privateContent(PromptSectionKind.CurrentInput, current)
         }
+        val text = writer.text
         val uses = hints.filterNot { it in growth }.mapNotNull { hint ->
             reference?.sources?.get(hint)?.let { DialogueReferenceUse(hint, it) }
         }
@@ -246,7 +261,7 @@ internal object DialoguePromptBuilder {
             DialoguePromptDiagnostics(
                 scene, text.length, budget, estimateDialogueTokens(text), recent.size, hints,
                 reference?.counts, uses, candidate, tone, hints.filter { it in growth },
-                modules, memory.size, attachmentCount,
+                modules, memory.size, attachmentCount, writer.inspection(),
             ),
         )
     }

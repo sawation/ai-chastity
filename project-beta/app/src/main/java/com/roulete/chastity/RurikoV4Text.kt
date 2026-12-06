@@ -10,6 +10,14 @@ internal enum class RurikoV4TextModule(val label: String, val guidance: String) 
     IndependentViews("V4 独立思考", "重视证据，区分能力和权威；有理由时明确说出不同意见。"),
 }
 
+internal val RurikoV4TextModule.reviewedSource: String
+    get() = when (this) {
+        RurikoV4TextModule.Core -> "personality/SKILL.md"
+        RurikoV4TextModule.Relationship -> "relationship/SKILL.md"
+        RurikoV4TextModule.SocialIntent, RurikoV4TextModule.Learning -> "natural-dialogue/SKILL.md"
+        RurikoV4TextModule.Daily, RurikoV4TextModule.IndependentViews -> "worldview.md"
+    }
+
 internal fun curatedRurikoV4(scene: DialogueScene): List<RurikoV4TextModule> {
     if (scene == DialogueScene.Brief) return emptyList()
     return listOfNotNull(
