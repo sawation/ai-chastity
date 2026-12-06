@@ -137,6 +137,7 @@ internal fun PromptLabScreen(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text("Prompt Lab", style = MaterialTheme.typography.titleLarge)
+        Text("角色版本 ${session.roleVersion}", style = MaterialTheme.typography.labelSmall)
         Text(if (model.sendAvailable) {
             "ChatGPT SIWC · ${model.model}" + model.effort.takeIf(String::isNotBlank)?.let { " · $it" }.orEmpty()
         } else "仅本机预览 · 试发需要当前已授权的 ChatGPT SIWC 文字模型")
@@ -233,6 +234,12 @@ internal fun PromptLabScreen(
         if (draft != null) {
             val checks = draft.diagnostics
             Text("本机请求预览 · ${checks.characters} 字符 · 约 ${checks.estimatedTokens} tokens")
+            val builtinEstimate = remember(draft) {
+                runCatching {
+                    session.builtinEstimate(PromptLabSlot(group, question), config, memoryLimit, localContext)
+                }.getOrNull()
+            }
+            if (builtinEstimate != null) Text("同配置内置版本 · 约 $builtinEstimate tokens")
             Text("已选模块 ${checks.curatedModules.size} · 记忆 ${checks.approvedMemoryCount} · 近轮 ${checks.recentTurns}")
             TextButton(onClick = { showWire = !showWire }) { Text(if (showWire) "收起请求 JSON" else "查看请求 JSON") }
             if (showWire) Text(draft.wire, style = MaterialTheme.typography.bodySmall)

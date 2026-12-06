@@ -22,7 +22,16 @@ internal data class PromptSelection(val name: String, val reason: String)
 
 internal class PersonaConfigurationException(val asset: String) : IllegalStateException(asset)
 
-internal class RurikoSkillRouter(private val readAsset: (String) -> String) {
+internal class RurikoSkillRouter private constructor(
+    private val workingCopy: SafeRoleVersion?,
+    private val readAsset: (String) -> String,
+) {
+    constructor(readAsset: (String) -> String) : this(null, readAsset)
+
+    val versionLabel: String get() = workingCopy?.label ?: RurikoChatPack
+
+    fun withWorkingCopy(version: SafeRoleVersion?): RurikoSkillRouter = RurikoSkillRouter(version, readAsset)
+
     fun required(): List<Pair<RurikoV4TextModule, String>> = requiredModules.map { module ->
         module to (load(module) ?: throw PersonaConfigurationException(module.path))
     }
@@ -44,9 +53,10 @@ internal class RurikoSkillRouter(private val readAsset: (String) -> String) {
     private fun load(module: RurikoV4TextModule): String? = try {
         val raw = readAsset(module.path)
         val title = raw.substringBefore('\n').trimEnd()
-        raw.substringAfter('\n', "").trim().takeIf {
+        val body = raw.substringAfter('\n', "").trim().takeIf {
             title == "# ${module.label}" && it.isNotBlank() && it.length <= 320
         }
+        body?.let { (listOf(it) + workingCopy?.pack?.additions(module).orEmpty().map { line -> line.wording }).joinToString("\n") }
     } catch (_: java.io.IOException) {
         null
     } catch (_: SecurityException) {
@@ -86,3 +96,8 @@ internal object RurikoExampleRetriever {
         DialogueScene.Study -> null
     }
 }
+
+internal fun isKnownRurikoPack(label: String): Boolean = label == RurikoChatPack ||
+    (label.startsWith("$RurikoChatPack/") && runCatching {
+        java.util.UUID.fromString(label.removePrefix("$RurikoChatPack/")).toString() == label.removePrefix("$RurikoChatPack/")
+    }.getOrDefault(false))

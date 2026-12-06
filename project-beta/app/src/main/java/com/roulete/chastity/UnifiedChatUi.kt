@@ -64,11 +64,12 @@ internal fun UnifiedChatScreen(
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val conversations = remember(context) { ConversationRepository(context.noBackupFilesDir) }
+    val safeRoles = remember(context) { SafeRoleWorkspace(File(context.noBackupFilesDir, SafeRoleWorkspaceFile)) }
     val persona = remember(context) {
         RurikoSkillRouter { path -> context.assets.open(path).bufferedReader().use { it.readText() } }
     }
-    val send = remember(context, persona) {
-        UnifiedChat(persona) { text -> ExpressionFeedbackStore(context).dialogueReference(text) }
+    val send = remember(context, persona, safeRoles) {
+        UnifiedChat(persona, workingCopy = safeRoles::current) { text -> ExpressionFeedbackStore(context).dialogueReference(text) }
     }
     val localRole = remember(context) {
         DialogueRoleSession(DialogueRoleRepository(File(context.noBackupFilesDir, "dialogue-v2-role.json")))
@@ -101,6 +102,7 @@ internal fun UnifiedChatScreen(
     var viewVersions by remember { mutableStateOf(false) }
     var showMemory by remember { mutableStateOf(false) }
     var showRole by remember { mutableStateOf(false) }
+    var showSafeRoles by remember { mutableStateOf(false) }
     var showExpressions by remember { mutableStateOf(false) }
     var replySheet by remember(mode) { mutableStateOf<ChatReplySheet?>(null) }
     var archiveFeedback by remember(mode) { mutableStateOf<ArchiveFeedbackTarget?>(null) }
@@ -115,6 +117,9 @@ internal fun UnifiedChatScreen(
     var showTools by remember(tools) { mutableStateOf(false) }
     var studyPractice by remember(tools) { mutableStateOf<StudyPractice?>(null) }
     val scope = rememberCoroutineScope()
+    val exportPrompt = rememberReviewedDocumentExport(context) { saved ->
+        status = if (saved) "已导出脱敏请求快照。" else "未能导出请求快照。"
+    }
     val promptScope = remember(mode, encryptedHistory, visibilityVersion) { UUID.randomUUID().toString() }
     val promptMemory = remember(promptScope) { PromptMemory() }
     var showPromptLab by remember(promptScope) { mutableStateOf(false) }
@@ -123,6 +128,7 @@ internal fun UnifiedChatScreen(
     var savePrompts by remember(promptScope) { mutableStateOf(false) }
     var consentPromptSaving by remember(promptScope) { mutableStateOf(false) }
     var clearPrompts by remember(promptScope) { mutableStateOf(false) }
+    var showPromptRetention by remember(promptScope) { mutableStateOf(false) }
     DisposableEffect(promptMemory) { onDispose { promptMemory.clear() } }
 
     fun switchMode(next: UnifiedConversationMode) {
@@ -192,9 +198,13 @@ internal fun UnifiedChatScreen(
 
     if (showRole && mode != UnifiedConversationMode.Temporary) {
         ChatPanel(onDismiss = { showRole = false }) {
-            DialogueRoleScreen(localRole, onBack = { showRole = false }, showReminders = false)
+            DialogueRoleScreen(
+                localRole, onBack = { showRole = false }, showReminders = false,
+                onSafeSkills = { showRole = false; showSafeRoles = true },
+            )
         }
     }
+    if (showSafeRoles) SafeRoleWorkspaceDialog(safeRoles, persona) { showSafeRoles = false }
     if (showPromptLab) {
         val epoch = visibilityVersion
         val configuredForLab = provider == "chatgpt" && model.isNotBlank()
@@ -203,7 +213,10 @@ internal fun UnifiedChatScreen(
             if (configuredForLab) effort else "",
             availability == null,
         )
-        val lab = remember(promptScope, labModel, persona) { PromptLabSession(labModel, persona) }
+        val activePack = remember(promptScope, safeRoles) { runCatching { safeRoles.current() } }
+        val lab = remember(promptScope, labModel, persona, activePack) {
+            PromptLabSession(labModel.copy(sendAvailable = labModel.sendAvailable && activePack.isSuccess), persona, activePack.getOrNull())
+        }
         val current = encryptedHistory
         val localSource: (() -> PromptLabLocalContext)? = current?.let { history ->
             {
@@ -216,7 +229,12 @@ internal fun UnifiedChatScreen(
             }
         }
         ChatPanel(onDismiss = { showPromptLab = false }) {
-            PromptLabScreen(
+            if (activePack.isFailure) {
+                Column {
+                    Text("无法读取角色工作副本。")
+                    TextButton(onClick = { showPromptLab = false }) { Text("关闭") }
+                }
+            } else PromptLabScreen(
                 lab,
                 labModel,
                 localSource,
@@ -311,7 +329,25 @@ internal fun UnifiedChatScreen(
         ConversationImportDialog(conversations, openedArchive.name, openedArchive.history) { importArchive = false }
     }
     if (viewVersions) archiveView?.let { ImportedConversationDialog(it, { viewVersions = false }, "档案中的回复版本") }
-    openedPrompt?.let { ReplyPromptDialog(it) { openedPrompt = null } }
+    openedPrompt?.let { ReplyPromptDialog(it, exportPrompt) { openedPrompt = null } }
+    if (showPromptRetention && encryptedHistory != null) {
+        AlertDialog(
+            onDismissRequest = { showPromptRetention = false },
+            title = { Text("当前会话的提示词留存") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(if (savePrompts) "后续脱敏快照将随本会话加密保存。" else "后续快照仅保留在本页内存。")
+                    Text("最多 12 条、32 KiB，7 天后隐藏并在下次打开或写入时清理。离开会话后，新记录的保存开关关闭。")
+                    TextButton(onClick = {
+                        showPromptRetention = false
+                        if (savePrompts) savePrompts = false else consentPromptSaving = true
+                    }) { Text(if (savePrompts) "停止保存新记录" else "启用加密保存") }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showPromptRetention = false }) { Text("关闭") } },
+            dismissButton = { TextButton(onClick = { showPromptRetention = false; clearPrompts = true }) { Text("清除已有记录") } },
+        )
+    }
     if (consentPromptSaving && encryptedHistory != null) {
         AlertDialog(
             onDismissRequest = { consentPromptSaving = false },
@@ -524,7 +560,9 @@ internal fun UnifiedChatScreen(
                         if (repository != null && !repository.hasReply(sheet.row.id, sheet.row.replyVersions)) {
                             return@withContext ReplyUpdate(error = "本机记录已有更新，请重新打开版本。")
                         }
-                        val candidate = if (index == null) send.generateCandidate(sheet.question, endpoint) else null
+                        val candidate = if (index == null) {
+                            send.generateCandidate(sheet.question, endpoint, useWorkingCopy = selectedMode != UnifiedConversationMode.Temporary)
+                        } else null
                         if (candidate is UnifiedChatResult.Rejected) {
                             return@withContext ReplyUpdate(error = candidate.message)
                         }
@@ -704,13 +742,10 @@ internal fun UnifiedChatScreen(
                                 },
                             )
                             if (encryptedHistory != null) DropdownMenuItem(
-                                text = { Text(if (savePrompts) "停止保存提示词快照" else "加密保存提示词快照") },
-                                onClick = {
-                                    showOptions = false
-                                    if (savePrompts) savePrompts = false else consentPromptSaving = true
-                                },
+                                text = { Text("提示词留存设置") },
+                                onClick = { showOptions = false; showPromptRetention = true },
                             )
-                            if (encryptedHistory != null || latestWire != null) DropdownMenuItem(
+                            if (encryptedHistory == null && latestWire != null) DropdownMenuItem(
                                 text = { Text("清除提示词记录") },
                                 onClick = { showOptions = false; clearPrompts = true },
                             )

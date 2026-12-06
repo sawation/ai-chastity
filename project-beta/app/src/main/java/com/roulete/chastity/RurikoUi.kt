@@ -45,6 +45,11 @@ import org.json.JSONObject
 
 @Composable
 internal fun RurikoStudioScreen(onBack: () -> Unit) {
+    var showSafeSkills by remember { mutableStateOf(false) }
+    if (showSafeSkills) {
+        SafeRoleWorkspaceEntry { showSafeSkills = false }
+        return
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var tick by remember { mutableIntStateOf(0) }
@@ -101,7 +106,10 @@ internal fun RurikoStudioScreen(onBack: () -> Unit) {
                 }) { Text("恢复默认") }
             }
         }
-        item { Text("提示词和技能", color = Color.White, fontWeight = FontWeight.Bold) }
+        item {
+            Text("提示词和技能", color = Color.White, fontWeight = FontWeight.Bold)
+            TextButton(onClick = { showSafeSkills = true }) { Text("安全聊天 Skill 与版本") }
+        }
         items(RurikoStore.documents.size) { index ->
             val (key, title) = RurikoStore.documents[index]
             TextButton(onClick = {

@@ -108,7 +108,15 @@ internal sealed interface PromptLabAttempt {
 }
 
 /** In-memory experiment state. It is independent of the chat writer, memories, payment, and tools. */
-internal class PromptLabSession(private val model: PromptLabModel, private val persona: RurikoSkillRouter) {
+internal class PromptLabSession(
+    private val model: PromptLabModel,
+    private val packaged: RurikoSkillRouter,
+    workingCopy: SafeRoleVersion? = null,
+) {
+    private val persona = if (workingCopy == null) packaged else packaged.withWorkingCopy(workingCopy)
+    val roleVersion: String = persona.versionLabel
+    val comparesBuiltin: Boolean = workingCopy?.pack?.lines?.isNotEmpty() == true
+
     private val owner = UUID.randomUUID()
     private var epoch = 0L
     private var pending: PromptLabConfirmation? = null
@@ -123,10 +131,7 @@ internal class PromptLabSession(private val model: PromptLabModel, private val p
     ): PromptLabPreview {
         val revision = synchronized(this) { epoch }
         val question = PromptLabQuestions[slot.question]
-        val plan = PromptLabPlan(config, memoryLimit)
-        val history = localContext?.history.orEmpty().filter(DialogueContextBuilder::safeForContext).takeLast(2)
-        val memory = localContext?.approvedFacts.orEmpty()
-        val draft = DialoguePromptBuilder.experiment(question, history, memory, persona, plan)
+        val draft = draft(question, config, memoryLimit, localContext, persona)
         val body = SiwcResponses.dialogueBody(model.model, model.effort, draft)
         val wire = JSONObject(body.toString(Charsets.UTF_8)).apply {
             if (localContext != null) {
@@ -136,6 +141,27 @@ internal class PromptLabSession(private val model: PromptLabModel, private val p
         }.toString(2)
         return PromptLabPreview(owner, revision, slot, question, wire, draft.diagnostics, localContext != null,
             dialogueFingerprint(body), draft)
+    }
+
+    fun builtinEstimate(
+        slot: PromptLabSlot,
+        config: PromptLabConfig,
+        memoryLimit: Int,
+        localContext: PromptLabLocalContext?,
+    ): Int? = if (comparesBuiltin) {
+        draft(PromptLabQuestions[slot.question], config, memoryLimit, localContext, packaged).diagnostics.estimatedTokens
+    } else null
+
+    private fun draft(
+        question: String,
+        config: PromptLabConfig,
+        memoryLimit: Int,
+        localContext: PromptLabLocalContext?,
+        router: RurikoSkillRouter,
+    ): DialoguePrompt {
+        val plan = PromptLabPlan(config, memoryLimit)
+        val history = localContext?.history.orEmpty().filter(DialogueContextBuilder::safeForContext).takeLast(2)
+        return DialoguePromptBuilder.experiment(question, history, localContext?.approvedFacts.orEmpty(), router, plan)
     }
 
     @Synchronized

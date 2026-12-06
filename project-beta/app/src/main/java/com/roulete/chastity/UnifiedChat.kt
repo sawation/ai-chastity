@@ -91,6 +91,7 @@ internal object DialogueContextBuilder {
 /** Default send path. It receives only an isolated model endpoint and local reference readers. */
 internal class UnifiedChat(
     private val persona: RurikoSkillRouter,
+    private val workingCopy: (() -> SafeRoleVersion?)? = null,
     private val expressions: suspend (String) -> DialogueReference = { DialogueReference() },
 ) {
     suspend fun send(
@@ -108,6 +109,7 @@ internal class UnifiedChat(
         studyPractice: StudyPractice? = null,
         approvedRecentTurns: List<DialogueV2Turn> = emptyList(),
         savePromptFrom: PromptRequestCapture? = null,
+        workingPersonaForCandidate: Boolean = false,
     ): UnifiedChatResult {
         val text = input.trim()
         if (endpoint == null) return UnifiedChatResult.Rejected("当前模型没有已确认的对话入口。")
@@ -150,6 +152,15 @@ internal class UnifiedChat(
         val relevantRecent = if (useLocalReferences && !candidate) {
             DialogueContextBuilder.relevant(text, approvedRecentTurns)
         } else emptyList()
+        val routedPersona = try {
+            if (workingCopy != null && (mode != UnifiedConversationMode.Temporary || (candidate && workingPersonaForCandidate))) {
+                persona.withWorkingCopy(workingCopy.invoke())
+            } else persona
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return UnifiedChatResult.Rejected("无法读取角色工作副本。")
+        }
         val prompt = try {
             DialoguePromptBuilder.build(
                 text,
@@ -158,7 +169,7 @@ internal class UnifiedChat(
                 reference = reference,
                 memoryFacts = facts,
                 role = if (useLocalReferences) role else DialogueRoleGuidance(),
-                persona = persona,
+                persona = routedPersona,
                 attachmentCount = attachmentCount,
                 candidate = candidate,
                 studyPractice = studyPractice.takeIf { useLocalReferences },
@@ -195,9 +206,11 @@ internal class UnifiedChat(
     suspend fun generateCandidate(
         originalQuestion: String,
         endpoint: DialogueTextEndpoint,
+        useWorkingCopy: Boolean = true,
     ): UnifiedChatResult = send(
         UnifiedConversationMode.Temporary,
         originalQuestion, 0, false, false, null, endpoint, candidate = true,
+        workingPersonaForCandidate = useWorkingCopy,
     )
 
     fun chooseArchiveVersion(archive: EncryptedChatHistory, target: ArchiveReplyTarget, version: Int): Boolean =

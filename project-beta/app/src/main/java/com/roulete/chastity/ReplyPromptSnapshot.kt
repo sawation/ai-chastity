@@ -115,7 +115,7 @@ internal class PromptRequestCapture(
                 UUID.randomUUID(), 0, 0,
                 safeIdentifier(final.opt("model") as? String),
                 (final.optJSONObject("reasoning")?.opt("effort") as? String)?.takeIf { it in allowedEfforts },
-                RurikoChatPack.takeIf { diagnostics.curatedModules.isNotEmpty() }, diagnostics.characterLimit,
+                diagnostics.personaVersion?.takeIf(::isKnownRurikoPack), diagnostics.characterLimit,
                 null, PromptWireOutcome.Unfinished, null, order, skipped,
             )
         }.getOrNull()
@@ -207,7 +207,7 @@ internal fun ReplyPromptSnapshot.encodePromptSnapshot(): JSONObject = JSONObject
 internal fun JSONObject.decodePromptSnapshot(): ReplyPromptSnapshot = ReplyPromptSnapshot(
     UUID.fromString(getString("request")), getLong("sent"), getLong("elapsed"),
     safeIdentifier(opt("model") as? String), (opt("effort") as? String)?.takeIf { it in allowedEfforts },
-    (opt("pack") as? String)?.takeIf { it == RurikoChatPack }, getInt("limit"), (opt("status") as? Number)?.toInt(),
+    (opt("pack") as? String)?.takeIf(::isKnownRurikoPack), getInt("limit"), (opt("status") as? Number)?.toInt(),
     PromptWireOutcome.valueOf(getString("result")), optJSONObject("usage")?.promptUsage(),
     getJSONArray("messages").objects(8).map { message ->
         PromptWireMessage(PromptWireRole.valueOf(message.getString("role")), message.getJSONArray("parts").objects(40).map { part ->
@@ -238,3 +238,59 @@ internal fun List<DialogueV2Turn>.retainPromptSnapshots(now: Long = System.curre
     }
     return map { turn -> turn.copy(promptSnapshots = turn.promptSnapshots.filterValues { it.requestId in retained }) }
 }
+
+/** Exports the captured projection. User/history text and unknown content remain missing. */
+internal fun ReplyPromptSnapshot.reviewedDocument(type: ReviewedDocumentType): ReviewedDocument {
+    val clean = copy(
+        model = safeIdentifier(model),
+        pack = pack?.takeIf(::isKnownRurikoPack),
+        effort = effort?.takeIf { it in allowedEfforts },
+        messages = messages.map { message ->
+            message.copy(parts = message.parts.map { part ->
+                val kind = PromptSectionKind.entries.firstOrNull { it.name == part.kind }
+                val showText = message.role == PromptWireRole.Instructions && kind != null &&
+                    kind !in setOf(PromptSectionKind.History, PromptSectionKind.CurrentInput)
+                val recognized = kind != null || part.kind == "image"
+                part.copy(
+                    kind = if (recognized) part.kind else "text",
+                    name = if (recognized) safeLabel(part.name) else "未识别区块",
+                    preview = part.preview?.takeIf { showText }?.let(::redactPromptPreview),
+                )
+            })
+        },
+        skipped = skipped.map { PromptSelection(safeLabel(it.name), safeLabel(it.reason)) },
+    )
+    val body = when (type) {
+        ReviewedDocumentType.Json -> clean.encodePromptSnapshot()
+            .put("format", "siwc-redacted-capture-v1")
+            .put("textCoverage", "缺少 preview 表示该段没有捕获可导出的正文。")
+            .toString(2)
+        ReviewedDocumentType.Text -> clean.reviewedText()
+    }
+    return ReviewedDocument(type, "siwc-${requestId}.${type.extension}", body)
+}
+
+private fun ReplyPromptSnapshot.reviewedText(): String = buildString {
+    appendLine("ChatGPT SIWC · 脱敏请求快照")
+    appendLine("请求 ${requestId}")
+    appendLine("发送时间 ${java.time.Instant.ofEpochMilli(sentAt)} · ${elapsedMillis} 毫秒 · ${outcome.name}")
+    appendLine("HTTP ${httpStatus ?: "未提供"} · 模型 ${model ?: "未捕获"} · 角色版本 ${pack ?: "未捕获"} · 推理级别 ${effort ?: "未捕获"}")
+    appendLine("预算 $limit 字符 · 逐段估算 ${messages.sumOf { it.parts.sumOf(PromptWirePart::tokens) }} tokens")
+    appendLine("实际 tokens · 输入 ${usage?.input ?: "未提供"} · 输出 ${usage?.output ?: "未提供"} · 合计 ${usage?.total ?: "未提供"}")
+    messages.forEachIndexed { index, message ->
+        appendLine()
+        appendLine("${index + 1} · ${message.role.name.lowercase()}")
+        message.parts.forEach { part ->
+            appendLine("${part.name} · ${part.characters} 字符 · 约 ${part.tokens} tokens")
+            appendLine(part.preview ?: if (part.kind == "image") "仅捕获图片类型和尺寸" else "未捕获可导出的正文")
+        }
+    }
+    if (skipped.isNotEmpty()) {
+        appendLine()
+        appendLine("取舍记录")
+        skipped.forEach { appendLine("${it.name} · ${it.reason}") }
+    }
+}
+
+internal fun ReviewedDocument.search(query: String): List<String> =
+    text.lineSequence().filter { it.contains(query.trim(), ignoreCase = true) }.toList()

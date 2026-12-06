@@ -33,7 +33,12 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun DialogueRoleScreen(session: DialogueRoleSession, onBack: () -> Unit, showReminders: Boolean = true) {
+internal fun DialogueRoleScreen(
+    session: DialogueRoleSession,
+    onBack: () -> Unit,
+    showReminders: Boolean = true,
+    onSafeSkills: (() -> Unit)? = null,
+) {
     val state by session.state.collectAsState()
     val local = state.local
     val scope = rememberCoroutineScope()
@@ -61,6 +66,7 @@ internal fun DialogueRoleScreen(session: DialogueRoleSession, onBack: () -> Unit
         item {
             TextButton(onClick = onBack) { Text("返回聊天") }
             Text("本地角色设置", style = MaterialTheme.typography.headlineSmall)
+            if (onSafeSkills != null) TextButton(onClick = onSafeSkills) { Text("安全聊天 Skill 与版本") }
             state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             saved?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
         }

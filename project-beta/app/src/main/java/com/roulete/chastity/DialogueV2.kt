@@ -145,6 +145,7 @@ internal data class DialoguePromptDiagnostics(
     val attachmentCount: Int = 0,
     val inspectedSections: List<PromptInspectionSection> = emptyList(),
     val skippedSections: List<PromptSelection> = emptyList(),
+    val personaVersion: String? = null,
 )
 
 internal data class DialoguePrompt(
@@ -364,6 +365,7 @@ internal object DialoguePromptBuilder {
                 scene, text.length, budget, estimateDialogueTokens(text), recent.size, hints,
                 reference?.counts, uses, candidate, tone, hints.filter { it in growth },
                 modules.map { it.first }, memory.size, attachmentCount, writer.inspection() + user.inspection(), skipped.toList(),
+                persona?.versionLabel?.takeIf { modules.isNotEmpty() },
             ),
         )
     }
