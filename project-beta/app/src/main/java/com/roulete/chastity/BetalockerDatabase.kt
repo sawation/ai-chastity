@@ -142,6 +142,13 @@ interface BetalockerDao {
     @Query("SELECT * FROM chat_messages ORDER BY sequence DESC LIMIT :limit")
     fun getRecentChat(limit: Int): List<ChatMessageEntity>
 
+    @Query("""
+        SELECT * FROM chat_messages
+        WHERE role IN ('user', 'assistant') AND (:beforeSequence IS NULL OR sequence < :beforeSequence)
+        ORDER BY sequence DESC LIMIT :limit
+    """)
+    fun getLegacyConversationPage(beforeSequence: Long?, limit: Int): List<ChatMessageEntity>
+
     @Query("SELECT messageId FROM chat_messages ORDER BY sequence DESC LIMIT 1")
     fun getLatestChatId(): String?
 

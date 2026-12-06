@@ -3,7 +3,10 @@ package com.roulete.chastity
 import kotlinx.coroutines.CancellationException
 import java.io.File
 
-internal enum class UnifiedConversationMode { Ordinary, Temporary, Archive }
+internal enum class UnifiedConversationMode { Ordinary, NamedOrdinary, Temporary, Archive }
+
+internal val UnifiedConversationMode.encrypted: Boolean
+    get() = this == UnifiedConversationMode.NamedOrdinary || this == UnifiedConversationMode.Archive
 
 internal data class UnifiedChatReply(
     val userText: String,
@@ -34,7 +37,7 @@ internal fun visibleUnifiedChatLines(
     UnifiedConversationMode.Ordinary -> (openedRoom?.chatLines().orEmpty() + currentPage)
         .distinctBy(ChatLine::id).takeLast(ChatHistoryWindow)
     UnifiedConversationMode.Temporary -> currentPage
-    UnifiedConversationMode.Archive -> openedArchive?.chatLines(selectedVersionsOnly = true).orEmpty()
+    UnifiedConversationMode.NamedOrdinary, UnifiedConversationMode.Archive -> openedArchive?.chatLines(selectedVersionsOnly = true).orEmpty()
 }
 
 private fun ConversationSnapshot.chatLines(selectedVersionsOnly: Boolean = false): List<ChatLine> =
@@ -67,7 +70,7 @@ internal class UnifiedChat(
         memory: RoleMemorySource?,
         endpoint: DialogueTextEndpoint?,
         at: Long = System.currentTimeMillis(),
-        archive: DialogueV2History? = null,
+        archive: EncryptedChatHistory? = null,
         role: DialogueRoleGuidance = DialogueRoleGuidance(),
         candidate: Boolean = false,
         studyPractice: StudyPractice? = null,
@@ -77,10 +80,15 @@ internal class UnifiedChat(
         if (attachmentCount !in 0..4 || (attachmentCount > 0 && !confirmedAttachments)) {
             return UnifiedChatResult.Rejected("请先确认本次要发送的普通图片。")
         }
-        if (mode == UnifiedConversationMode.Archive && attachmentCount > 0) {
-            return UnifiedChatResult.Rejected("这个加密档案目前只收录文字。")
+        if (mode.encrypted && attachmentCount > 0) {
+            return UnifiedChatResult.Rejected("这个加密会话目前只收录文字。")
         }
-        if ((mode == UnifiedConversationMode.Archive) != (archive != null)) {
+        val expectedKind = when (mode) {
+            UnifiedConversationMode.Archive -> EncryptedChatKind.Archive
+            UnifiedConversationMode.NamedOrdinary -> EncryptedChatKind.NamedOrdinary
+            else -> null
+        }
+        if (archive?.kind != expectedKind) {
             return UnifiedChatResult.Rejected("请先解锁要使用的对话档案。")
         }
         if (candidate && (mode != UnifiedConversationMode.Temporary || attachmentCount != 0)) {
@@ -92,13 +100,16 @@ internal class UnifiedChat(
             return UnifiedChatResult.Rejected("请输入普通聊天文字，最多 $DialogueV2InputLimit 字符。")
         }
         val snapshot = if (archive == null) null else {
-            localOrNull { archive.load() } ?: return UnifiedChatResult.Rejected("无法读取这个档案，请重新解锁。")
+            localOrNull { archive.load() } ?: return UnifiedChatResult.Rejected("无法读取这个会话，请重新解锁。")
+        }
+        if (archive != null && snapshot != null && !archive.canAppend(snapshot)) {
+            return UnifiedChatResult.Rejected("这个会话已达到保存上限，请开启新会话。")
         }
         val useLocalReferences = mode != UnifiedConversationMode.Temporary
         val reference = if (useLocalReferences && useExpressions && DialoguePolicy.choose(text).supportsExpressionReference) {
             localOrNull { expressions(text) }
         } else null
-        val facts = if (useLocalReferences && memory != null && text.isNotBlank()) {
+        val facts = if (useLocalReferences && memory != null && text.isNotBlank() && archive?.allowsMemory(memory) != false) {
             localOrNull { memory.relevantFacts(RurikoMemoryRole, text) }.orEmpty()
         } else emptyList()
 
@@ -129,7 +140,8 @@ internal class UnifiedChat(
             return UnifiedChatResult.Rejected("模型没有返回可显示的普通文字。", prompt.diagnostics)
         }
         if (archive != null && snapshot != null) {
-            val turns = (snapshot.turns + DialogueV2Turn(text, reply)).takeLast(DialogueV2HistoryLimit)
+            val appended = snapshot.turns + DialogueV2Turn(text, reply)
+            val turns = if (mode == UnifiedConversationMode.Archive) appended.takeLast(DialogueV2HistoryLimit) else appended
             if (localOrNull { archive.save(snapshot.revision, turns) } == null) {
                 return UnifiedChatResult.Rejected("未能将回复保存到档案，请重新打开档案后再试。", prompt.diagnostics)
             }
@@ -147,13 +159,13 @@ internal class UnifiedChat(
         originalQuestion, 0, false, false, null, endpoint, candidate = true,
     )
 
-    fun chooseArchiveVersion(archive: DialogueV2History, target: ArchiveReplyTarget, version: Int): Boolean =
+    fun chooseArchiveVersion(archive: EncryptedChatHistory, target: ArchiveReplyTarget, version: Int): Boolean =
         archive.updateTurn(target) { turn ->
             if (version in turn.versions.indices) turn.copy(selectedVersion = version) else null
         }
 
     suspend fun generateArchiveCandidate(
-        archive: DialogueV2History,
+        archive: EncryptedChatHistory,
         target: ArchiveReplyTarget,
         publicPrompt: String,
         endpoint: DialogueTextEndpoint,

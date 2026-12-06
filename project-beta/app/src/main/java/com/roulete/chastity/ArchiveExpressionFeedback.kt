@@ -16,7 +16,7 @@ internal interface ExpressionFeedbackEditor {
 
 /** Receives only a revision-bound encrypted handle, with no Room or model dependency. */
 internal class ArchiveExpressionEditor(
-    private val archive: DialogueV2History,
+    private val archive: EncryptedChatHistory,
     private val target: ArchiveReplyTarget,
     private val version: Int,
     private val messageId: String,

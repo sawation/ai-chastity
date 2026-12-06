@@ -48,6 +48,8 @@ internal class MemoryRepository private constructor(
     private val document: DialogueV2History.SealedDocument,
     private val roleId: String,
 ) : AutoCloseable, RoleMemorySource {
+    val conversations = OwnedConversations(document)
+    internal fun owns(storage: DialogueV2History.SealedDocument): Boolean = document === storage
     fun entries(): List<RoleMemoryEntry> = document.read(::decode)
 
     fun approve(note: String, fact: RoleMemoryFact, origin: ReviewedMemoryOrigin? = null, now: Long = System.currentTimeMillis()) {

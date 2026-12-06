@@ -75,6 +75,7 @@ internal fun CompanionChatScreen(
     sendAvailable: Boolean,
     attachmentsAllowed: Boolean,
     feedbackEnabled: Boolean,
+    historyOnly: Boolean = false,
     latestSpokenReplyId: String?,
     toolbar: @Composable () -> Unit,
     onReplyVersions: (ChatLine) -> Unit,
@@ -215,7 +216,7 @@ internal fun CompanionChatScreen(
                             },
                             color = if (line.role == "event") Accent else Color.White,
                         )
-                        if (expressionTurns[index] != null) {
+                        if (!historyOnly && expressionTurns[index] != null) {
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 TextButton(enabled = !busy, onClick = { onReplyVersions(line) }) { Text("版本") }
                                 if (feedbackStore != null) {
@@ -232,6 +233,7 @@ internal fun CompanionChatScreen(
             }
         }
         status?.let { Text(it, color = Quiet, fontSize = 12.sp) }
+        if (historyOnly) return@Column
         voiceNote?.let { Text(it, color = Quiet, fontSize = 12.sp) }
         if (photos.isNotEmpty()) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

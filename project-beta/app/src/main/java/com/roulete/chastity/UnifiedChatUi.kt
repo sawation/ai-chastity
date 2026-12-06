@@ -72,19 +72,25 @@ internal fun UnifiedChatScreen(
     val availability = dialogueV2Unavailable(provider, linked, model, confirmed)
     var mode by remember { mutableStateOf(UnifiedConversationMode.Ordinary) }
     var archive by remember { mutableStateOf<OpenDialogueArchive?>(null) }
+    var named by remember { mutableStateOf<OpenOwnedConversation?>(null) }
     var memory by remember { mutableStateOf<MemoryRepository?>(null) }
     val openedMemory = memory
     val openedArchive = archive
+    val selectedNamed = named
+    val encryptedHistory = openedArchive?.history ?: selectedNamed?.history
     DisposableEffect(openedMemory) { onDispose { openedMemory?.close() } }
     DisposableEffect(openedArchive) { onDispose { openedArchive?.history?.close() } }
 
     var roomHistory by remember { mutableStateOf<ConversationSnapshot?>(null) }
-    var archiveView by remember(openedArchive) { mutableStateOf<ConversationSnapshot?>(null) }
+    var roomCursors by remember { mutableStateOf<List<Long?>>(listOf(null)) }
+    var olderRoomCursor by remember { mutableStateOf<Long?>(null) }
+    var archiveView by remember(encryptedHistory) { mutableStateOf<ConversationSnapshot?>(null) }
     var pageRows by remember(mode) { mutableStateOf(emptyList<ChatLine>()) }
     var useMemory by remember(mode, openedMemory) { mutableStateOf(false) }
     var useExpressions by remember(mode) { mutableStateOf(false) }
     var showOptions by remember { mutableStateOf(false) }
     var showArchives by remember { mutableStateOf(false) }
+    var showNamed by remember { mutableStateOf(false) }
     var importArchive by remember { mutableStateOf(false) }
     var viewVersions by remember { mutableStateOf(false) }
     var showMemory by remember { mutableStateOf(false) }
@@ -96,12 +102,12 @@ internal fun UnifiedChatScreen(
     var replyError by remember(mode) { mutableStateOf<String?>(null) }
     var confirmRoomHistory by remember { mutableStateOf(false) }
     var archiveMaintenance by remember(mode) { mutableStateOf<ArchiveMaintenance?>(null) }
-    var diagnostics by remember(mode) { mutableStateOf<DialoguePromptDiagnostics?>(null) }
-    var latestSpokenReplyId by remember(mode) { mutableStateOf<String?>(null) }
-    var status by remember(mode) { mutableStateOf<String?>(null) }
+    var diagnostics by remember(mode, selectedNamed?.info?.id) { mutableStateOf<DialoguePromptDiagnostics?>(null) }
+    var latestSpokenReplyId by remember(mode, selectedNamed?.info?.id) { mutableStateOf<String?>(null) }
+    var status by remember(mode, selectedNamed?.info?.id) { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var visibilityVersion by remember { mutableStateOf(0) }
-    val tools = remember(mode, openedArchive, visibilityVersion) { ChatLocalTools(mode, SystemClock::elapsedRealtime) }
+    val tools = remember(mode, encryptedHistory, visibilityVersion) { ChatLocalTools(mode, SystemClock::elapsedRealtime) }
     var showTools by remember(tools) { mutableStateOf(false) }
     var studyPractice by remember(tools) { mutableStateOf<StudyPractice?>(null) }
     val scope = rememberCoroutineScope()
@@ -111,6 +117,7 @@ internal fun UnifiedChatScreen(
         memory = null
         archive?.history?.close()
         archive = null
+        named = null
         roomHistory = null
         showOptions = false
         mode = next
@@ -120,6 +127,7 @@ internal fun UnifiedChatScreen(
         diagnostics = null
         showTools = false
         showArchives = false
+        showNamed = false
         showMemory = false
         showInspector = false
         showRole = false
@@ -131,7 +139,7 @@ internal fun UnifiedChatScreen(
         viewVersions = false
         archiveMaintenance = null
         when (mode) {
-            UnifiedConversationMode.Archive -> switchMode(UnifiedConversationMode.Ordinary)
+            UnifiedConversationMode.Archive, UnifiedConversationMode.NamedOrdinary -> switchMode(UnifiedConversationMode.Ordinary)
             UnifiedConversationMode.Temporary -> pageRows = emptyList()
             UnifiedConversationMode.Ordinary -> {
                 memory?.close()
@@ -146,16 +154,16 @@ internal fun UnifiedChatScreen(
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(openedArchive) {
-        val selected = openedArchive ?: return@LaunchedEffect
+    LaunchedEffect(encryptedHistory) {
+        val selected = encryptedHistory ?: return@LaunchedEffect
         try {
             archiveView = withContext(Dispatchers.IO) {
-                conversations.loadHistory(ConversationHistorySource.UnlockedArchive(selected.history))
+                conversations.loadHistory(ConversationHistorySource.UnlockedArchive(selected))
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            status = "无法读取这个档案。请关闭后重新解锁。"
+            status = "无法读取这个会话。请关闭后重新解锁。"
         }
     }
     LaunchedEffect(showRole) { if (showRole) localRole.load() }
@@ -188,6 +196,47 @@ internal fun UnifiedChatScreen(
             } else opened.history.close()
         }
     }
+    if (showNamed && mode != UnifiedConversationMode.Temporary) {
+        if (openedMemory == null) {
+            RoleMemoryDialog(
+                null,
+                onOpen = { unlocked ->
+                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) memory = unlocked
+                    else unlocked.close()
+                },
+                onLock = {},
+                onDismiss = { showNamed = false },
+                unlockForConversations = true,
+            )
+        } else {
+            OwnedConversationsDialog(
+                openedMemory.conversations,
+                onOpen = { next ->
+                    showNamed = false
+                    if (memory === openedMemory && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        visibilityVersion++
+                        archive?.history?.close()
+                        archive = null
+                        roomHistory = null
+                        replySheet = null
+                        archiveFeedback = null
+                        diagnostics = null
+                        status = null
+                        named = next
+                        mode = UnifiedConversationMode.NamedOrdinary
+                    }
+                },
+                onDelete = { removed ->
+                    if (named?.info?.id == removed.id) {
+                        visibilityVersion++
+                        named = null
+                        mode = UnifiedConversationMode.Ordinary
+                    }
+                },
+                onDismiss = { showNamed = false },
+            )
+        }
+    }
     if (showMemory && mode != UnifiedConversationMode.Temporary) {
         RoleMemoryDialog(
             openedMemory,
@@ -195,7 +244,15 @@ internal fun UnifiedChatScreen(
                 if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) memory = opened
                 else opened.close()
             },
-            onLock = { memory?.close(); memory = null },
+            onLock = {
+                if (mode == UnifiedConversationMode.NamedOrdinary) {
+                    showMemory = false
+                    switchMode(UnifiedConversationMode.Ordinary)
+                } else {
+                    memory?.close()
+                    memory = null
+                }
+            },
             onDismiss = { showMemory = false },
         )
     }
@@ -204,31 +261,37 @@ internal fun UnifiedChatScreen(
     }
     if (viewVersions) archiveView?.let { ImportedConversationDialog(it, { viewVersions = false }, "档案中的回复版本") }
     if (showInspector) diagnostics?.let { UnifiedPromptInspector(it) { showInspector = false } }
+    fun openRoomPage(cursors: List<Long?>) {
+        val requestedVersion = visibilityVersion
+        busy = true
+        scope.launch {
+            try {
+                val loaded = withContext(Dispatchers.IO) {
+                    MessageRepository(BetalockerDatabase.get(context).dao()).legacyHistoryPage(cursors.last())
+                }
+                if (visibilityVersion == requestedVersion && mode == UnifiedConversationMode.Ordinary) {
+                    roomHistory = loaded.history
+                    roomCursors = cursors
+                    olderRoomCursor = loaded.olderBefore
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                status = "无法读取本机历史。"
+            } finally {
+                busy = false
+            }
+        }
+    }
     if (confirmRoomHistory && mode == UnifiedConversationMode.Ordinary) {
         AlertDialog(
             onDismissRequest = { confirmRoomHistory = false },
             title = { Text("显示这台设备的旧聊天？") },
-            text = { Text("旧记录无法按模型账号区分。请只在你有权查看时打开。记录仅在本机显示。") },
+            text = { Text("旧记录无法按模型账号区分。请只在你有权查看时打开。可分页只读查看，内容留在本机。") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmRoomHistory = false
-                    val requestedVersion = visibilityVersion
-                    busy = true
-                    scope.launch {
-                        try {
-                            val loaded = withContext(Dispatchers.IO) {
-                                val source = MessageRepository(BetalockerDatabase.get(context).dao())
-                                conversations.loadHistory(ConversationHistorySource.Ordinary(source, ChatHistoryWindow))
-                            }
-                            if (visibilityVersion == requestedVersion) roomHistory = loaded
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            status = "无法读取本机历史。"
-                        } finally {
-                            busy = false
-                        }
-                    }
+                    openRoomPage(listOf(null))
                 }) { Text("确认显示") }
             },
             dismissButton = { TextButton(onClick = { confirmRoomHistory = false }) { Text("取消") } },
@@ -274,21 +337,22 @@ internal fun UnifiedChatScreen(
         )
     }
 
-    val lines = visibleUnifiedChatLines(mode, pageRows, roomHistory, archiveView)
+    val showingOldHistory = mode == UnifiedConversationMode.Ordinary && roomHistory != null
+    val lines = visibleUnifiedChatLines(mode, if (showingOldHistory) emptyList() else pageRows, roomHistory, archiveView)
     val feedbackTarget = archiveFeedback
-    if (feedbackTarget != null && openedArchive != null) {
+    if (feedbackTarget != null && encryptedHistory != null) {
         ExpressionFeedbackDialog(feedbackTarget.turn, null, feedbackTarget.editor, onClose = {
             archiveFeedback = null
             scope.launch {
                 try {
                     val snapshot = withContext(Dispatchers.IO) {
-                        conversations.loadHistory(ConversationHistorySource.UnlockedArchive(openedArchive.history))
+                        conversations.loadHistory(ConversationHistorySource.UnlockedArchive(encryptedHistory))
                     }
-                    if (archive == openedArchive) archiveView = snapshot
+                    if ((archive?.history ?: named?.history) === encryptedHistory) archiveView = snapshot
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    if (archive == openedArchive) status = "无法刷新档案。"
+                    if ((archive?.history ?: named?.history) === encryptedHistory) status = "无法刷新会话。"
                 }
             }
         })
@@ -309,19 +373,19 @@ internal fun UnifiedChatScreen(
                             ChatGptSubscription.completeText(context, prompt, model, effort)
                         }
                         val target = sheet.archiveTarget
-                        if (openedArchive != null && target != null) {
+                        if (encryptedHistory != null && target != null) {
                             var capture: DialoguePromptDiagnostics? = null
                             if (index == null) {
-                                val generated = send.generateArchiveCandidate(openedArchive.history, target, publicPrompt, endpoint)
+                                val generated = send.generateArchiveCandidate(encryptedHistory, target, publicPrompt, endpoint)
                                 when (generated) {
                                     is UnifiedChatResult.Rejected -> return@withContext ReplyUpdate(error = generated.message, diagnostics = generated.diagnostics)
                                     is UnifiedChatResult.Sent -> capture = generated.reply.diagnostics
                                 }
-                            } else if (!send.chooseArchiveVersion(openedArchive.history, target, index)) {
+                            } else if (!send.chooseArchiveVersion(encryptedHistory, target, index)) {
                                 return@withContext ReplyUpdate(error = "档案已有更新，请重新打开版本。")
                             }
                             return@withContext ReplyUpdate(
-                                archived = conversations.loadHistory(ConversationHistorySource.UnlockedArchive(openedArchive.history)),
+                                archived = conversations.loadHistory(ConversationHistorySource.UnlockedArchive(encryptedHistory)),
                                 diagnostics = capture,
                             )
                         }
@@ -379,34 +443,36 @@ internal fun UnifiedChatScreen(
             onDismiss = { replySheet = null }, onChoose = { changeVersion(it) }, onGenerate = { changeVersion(null, it) },
         )
     }
-    key(mode) {
+    key(mode, selectedNamed?.info?.id, showingOldHistory, roomCursors.lastOrNull()) {
         CompanionChatScreen(
             messages = lines,
             busy = busy,
             status = status ?: availability,
-            sendAvailable = availability == null && (mode != UnifiedConversationMode.Archive || archiveView != null),
-            attachmentsAllowed = availability == null && mode != UnifiedConversationMode.Archive,
-            feedbackEnabled = mode == UnifiedConversationMode.Ordinary,
+            sendAvailable = availability == null && !showingOldHistory && (!mode.encrypted || archiveView != null),
+            attachmentsAllowed = availability == null && !mode.encrypted && !showingOldHistory,
+            feedbackEnabled = mode == UnifiedConversationMode.Ordinary && !showingOldHistory,
+            historyOnly = showingOldHistory,
             latestSpokenReplyId = latestSpokenReplyId,
             onReplyVersions = { row ->
                 replyError = null
                 replySheet = chatReplySheet(row, lines, archiveView)
             },
-            onArchiveFeedback = openedArchive?.let { selectedArchive ->
+            onArchiveFeedback = encryptedHistory?.let { selectedHistory ->
                 { row ->
                     val selected = chatReplySheet(row, lines, archiveView)
                     val target = selected?.archiveTarget
                     val turn = expressionTurnAt(lines, lines.indexOfFirst { it.id == row.id })
                     if (selected != null && target != null && turn != null) {
                         archiveFeedback = ArchiveFeedbackTarget(
-                            turn, ArchiveExpressionEditor(selectedArchive.history, target, selected.versions.selected, turn.messageId),
+                            turn, ArchiveExpressionEditor(selectedHistory, target, selected.versions.selected, turn.messageId),
                         )
                     }
                 }
             },
             toolbar = {
                 val scopeLabel = when (mode) {
-                    UnifiedConversationMode.Ordinary -> "普通聊天"
+                    UnifiedConversationMode.Ordinary -> if (showingOldHistory) "设备旧记录" else "设备旧会话"
+                    UnifiedConversationMode.NamedOrdinary -> selectedNamed?.info?.title ?: "普通会话"
                     UnifiedConversationMode.Temporary -> "临时聊天"
                     UnifiedConversationMode.Archive -> "档案 · ${openedArchive?.name.orEmpty()}"
                 }
@@ -433,11 +499,16 @@ internal fun UnifiedChatScreen(
                         TextButton(enabled = !busy, onClick = { showOptions = true }) { Text("菜单") }
                         DropdownMenu(expanded = showOptions, onDismissRequest = { showOptions = false }) {
                             if (mode != UnifiedConversationMode.Temporary) {
+                                DropdownMenuItem(text = { Text("新建或切换普通会话") }, onClick = { showOptions = false; showNamed = true })
                                 DropdownMenuItem(text = { Text("本地工具") }, onClick = { showOptions = false; showTools = true })
                                 DropdownMenuItem(text = { Text("角色设置") }, onClick = { showOptions = false; showRole = true })
                                 DropdownMenuItem(text = { Text("角色记忆") }, onClick = { showOptions = false; showMemory = true })
                                 if (openedMemory != null) DropdownMenuItem(
-                                    text = { Text(if (useMemory) "停止引用记忆" else "引用已确认记忆") },
+                                    text = { Text(when {
+                                        useMemory -> "停止引用记忆"
+                                        mode == UnifiedConversationMode.NamedOrdinary -> "在本档案普通会话间引用已确认记忆"
+                                        else -> "引用已确认记忆"
+                                    }) },
                                     onClick = { useMemory = !useMemory; showOptions = false },
                                 )
                             }
@@ -457,7 +528,7 @@ internal fun UnifiedChatScreen(
                             }
                             DropdownMenuItem(text = { Text("切换本地档案") }, onClick = { showOptions = false; showArchives = true })
                             if (mode != UnifiedConversationMode.Ordinary) DropdownMenuItem(
-                                text = { Text("普通聊天") }, onClick = { switchMode(UnifiedConversationMode.Ordinary) },
+                                text = { Text("返回设备旧会话") }, onClick = { switchMode(UnifiedConversationMode.Ordinary) },
                             )
                             if (mode != UnifiedConversationMode.Temporary) DropdownMenuItem(
                                 text = { Text("临时聊天") }, onClick = { switchMode(UnifiedConversationMode.Temporary) },
@@ -478,12 +549,22 @@ internal fun UnifiedChatScreen(
                         }
                     }
                 }
+                if (showingOldHistory) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val older = olderRoomCursor
+                    TextButton(enabled = !busy && older != null, onClick = { if (older != null) openRoomPage(roomCursors + older) }) {
+                        Text("更早")
+                    }
+                    TextButton(enabled = !busy && roomCursors.size > 1, onClick = { openRoomPage(roomCursors.dropLast(1)) }) {
+                        Text("更新")
+                    }
+                    TextButton(enabled = !busy, onClick = { roomHistory = null }) { Text("关闭历史") }
+                }
             },
             onSend = { input, photos ->
-                if (availability == null && !busy) {
+                if (availability == null && !busy && roomHistory == null) {
                     val selectedMode = mode
-                    val selectedArchive = openedArchive
-                    val selectedMemory = openedMemory.takeIf { useMemory }
+                    val selectedHistory = encryptedHistory
+                    val selectedMemory = openedMemory.takeIf { useMemory && selectedMode != UnifiedConversationMode.Temporary }
                     val allowExpressions = useExpressions
                     val selectedPractice = tools.allowedPractice(studyPractice)
                     studyPractice = null
@@ -500,7 +581,7 @@ internal fun UnifiedChatScreen(
                                         if (photos.isEmpty()) ChatGptSubscription.completeText(context, prompt, model, effort)
                                         else ChatGptSubscription.completeImages(context, prompt, photos, model, effort)
                                     },
-                                    archive = selectedArchive?.history,
+                                    archive = selectedHistory,
                                     role = if (selectedMode == UnifiedConversationMode.Temporary) DialogueRoleGuidance()
                                     else localRole.guidance(DialoguePolicy.choose(input)),
                                     studyPractice = selectedPractice,
@@ -508,8 +589,8 @@ internal fun UnifiedChatScreen(
                                 if (answer is UnifiedChatResult.Sent && selectedMode != UnifiedConversationMode.Temporary) {
                                     localRole.recordCompletedTurn(answer.reply.diagnostics.scene)
                                 }
-                                val updated = if (answer is UnifiedChatResult.Sent && selectedArchive != null) {
-                                    conversations.loadHistory(ConversationHistorySource.UnlockedArchive(selectedArchive.history))
+                                val updated = if (answer is UnifiedChatResult.Sent && selectedHistory != null) {
+                                    conversations.loadHistory(ConversationHistorySource.UnlockedArchive(selectedHistory))
                                 } else null
                                 answer to updated
                             }
@@ -521,7 +602,7 @@ internal fun UnifiedChatScreen(
                                 is UnifiedChatResult.Sent -> {
                                     val reply = answer.reply
                                     diagnostics = reply.diagnostics
-                                    if (selectedMode == UnifiedConversationMode.Archive) {
+                                    if (selectedMode.encrypted) {
                                         archiveView = result.second
                                         latestSpokenReplyId = visibleUnifiedChatLines(selectedMode, emptyList(), null, result.second)
                                             .lastOrNull()?.id

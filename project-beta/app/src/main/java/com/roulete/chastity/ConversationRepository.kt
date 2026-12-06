@@ -36,10 +36,11 @@ internal data class ConversationMessage(
 )
 
 internal data class ConversationSnapshot(val id: String, val messages: List<ConversationMessage>, val revision: java.util.UUID? = null)
+internal data class LegacyConversationPage(val history: ConversationSnapshot, val olderBefore: Long?)
 
 internal sealed interface ConversationHistorySource {
     data class Ordinary(val messages: MessageRepository, val limit: Int, val ratedIds: Set<String> = emptySet()) : ConversationHistorySource
-    data class UnlockedArchive(val history: DialogueV2History) : ConversationHistorySource
+    data class UnlockedArchive(val history: EncryptedChatHistory) : ConversationHistorySource
 }
 
 internal class MessageRepository(private val legacy: BetalockerDao) {
@@ -92,6 +93,15 @@ internal class MessageRepository(private val legacy: BetalockerDao) {
             LegacyConversationId,
             legacy.getRecentChat(limit).asReversed().flatMap { it.asConversationMessages(ratedMessageIds) },
         )
+
+    fun legacyHistoryPage(beforeSequence: Long?): LegacyConversationPage {
+        val rows = legacy.getLegacyConversationPage(beforeSequence, ChatHistoryWindow + 1)
+        val displayed = rows.take(ChatHistoryWindow)
+        return LegacyConversationPage(
+            ConversationSnapshot(LegacyConversationId, displayed.asReversed().flatMap { it.asConversationMessages(emptySet()) }),
+            displayed.lastOrNull()?.sequence.takeIf { rows.size > ChatHistoryWindow },
+        )
+    }
 
     fun hasReply(id: String, expectedVersions: String?): Boolean =
         legacy.findChatReply(id)?.let { it.replyVersions == expectedVersions } == true

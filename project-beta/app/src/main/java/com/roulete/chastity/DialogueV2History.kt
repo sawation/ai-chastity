@@ -28,28 +28,29 @@ internal class DialogueV2History private constructor(
     private val file: File,
     private val salt: ByteArray,
     private val key: ByteArray,
-) : AutoCloseable {
+) : AutoCloseable, EncryptedChatHistory {
     private val keyLock = Any()
     private var closed = false
+    override val kind = EncryptedChatKind.Archive
 
-    fun load(): DialogueHistorySnapshot = synchronized(lock) { read() }
+    override fun load(): DialogueHistorySnapshot = synchronized(lock) { read() }
 
-    fun conversationId(): String = synchronized(keyLock) {
+    override fun conversationId(): String = synchronized(keyLock) {
         check(!closed)
         "archive:" + dialogueFingerprint(file.name.toByteArray(Charsets.US_ASCII) + salt)
     }
 
-    fun save(expectedRevision: UUID?, turns: List<DialogueV2Turn>): DialogueHistorySnapshot? = synchronized(lock) {
+    override fun save(expectedRevision: UUID?, turns: List<DialogueV2Turn>): DialogueHistorySnapshot? = synchronized(lock) {
         if (read().revision != expectedRevision) return@synchronized null
         write(turns)
     }
 
-    fun readTurn(target: ArchiveReplyTarget): DialogueV2Turn? = synchronized(lock) {
+    override fun readTurn(target: ArchiveReplyTarget): DialogueV2Turn? = synchronized(lock) {
         val snapshot = read()
         snapshot.turns.getOrNull(target.turnIndex).takeIf { snapshot.revision == target.revision }
     }
 
-    fun updateTurn(target: ArchiveReplyTarget, change: (DialogueV2Turn) -> DialogueV2Turn?): Boolean = synchronized(lock) {
+    override fun updateTurn(target: ArchiveReplyTarget, change: (DialogueV2Turn) -> DialogueV2Turn?): Boolean = synchronized(lock) {
         val snapshot = read()
         if (snapshot.revision != target.revision) return@synchronized false
         val current = snapshot.turns.getOrNull(target.turnIndex) ?: return@synchronized false
@@ -110,19 +111,7 @@ internal class DialogueV2History private constructor(
     private fun read(envelope: ByteArray = readEnvelope(file)): DialogueHistorySnapshot {
         val root = decryptObject(envelope)
         check(root.getInt("format") == 1)
-        val rows = root.getJSONArray("turns")
-        check(rows.length() <= DialogueV2HistoryLimit)
-        val turns = List(rows.length()) { index ->
-            val row = rows.getJSONObject(index)
-            val replies = row.getJSONArray("versions")
-            check(replies.length() in 1..DialogueV2VersionLimit)
-            DialogueV2Turn(
-                user = row.get("user") as String,
-                versions = List(replies.length()) { replies.get(it) as String },
-                selectedVersion = row.getInt("selectedVersion"),
-                feedback = row.optJSONArray("feedback").readArchiveFeedback(),
-            ).also(::validateTurn)
-        }
+        val turns = readSealedTurns(root.getJSONArray("turns"), DialogueV2HistoryLimit)
         val source = root.optString("importSource").takeIf { it.isNotEmpty() }?.let { id ->
             check(id.length == 64 && id.all { it in "0123456789abcdef" })
             ArchiveImportSource(id)
@@ -148,16 +137,8 @@ internal class DialogueV2History private constructor(
     }
 
     private fun writeSnapshot(snapshot: DialogueHistorySnapshot) {
-        val turns = snapshot.turns
-        check(turns.size <= DialogueV2HistoryLimit)
-        val rows = turns.map { turn ->
-            validateTurn(turn)
-            JSONObject().put("user", turn.user)
-                .put("versions", JSONArray(turn.versions))
-                .put("selectedVersion", turn.selectedVersion)
-                .apply { if (turn.feedback.isNotEmpty()) put("feedback", turn.feedback.encodeArchiveFeedback()) }
-        }
-        val json = JSONObject().put("format", 1).put("revision", snapshot.revision.toString()).put("turns", JSONArray(rows))
+        val json = JSONObject().put("format", 1).put("revision", snapshot.revision.toString())
+            .put("turns", writeSealedTurns(snapshot.turns, DialogueV2HistoryLimit))
         snapshot.importSource?.let { json.put("importSource", it.archiveId) }
         encryptObject(json)
     }
@@ -195,17 +176,6 @@ internal class DialogueV2History private constructor(
             updateAAD(Magic)
             updateAAD(salt)
             updateAAD(file.name.toByteArray(Charsets.US_ASCII))
-        }
-    }
-
-    private fun validateTurn(turn: DialogueV2Turn) {
-        check(turn.user.length <= DialogueV2InputLimit && DialogueTextBoundary.acceptsUserText(turn.user))
-        check(turn.versions.size in 1..DialogueV2VersionLimit && turn.selectedVersion in turn.versions.indices)
-        check(turn.versions.all { it.length <= DialogueV2ReplyLimit && DialogueTextBoundary.acceptsReply(it) })
-        check(turn.versions.distinctBy(DialogueAntiSlop::fingerprint).size == turn.versions.size)
-        turn.feedback.forEach { (index, feedback) ->
-            check(index in turn.versions.indices && !feedback.includePreviousTurn)
-            feedback.validatedFor(turn.versions[index])
         }
     }
 

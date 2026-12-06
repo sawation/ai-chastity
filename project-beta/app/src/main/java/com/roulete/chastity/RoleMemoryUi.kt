@@ -39,13 +39,18 @@ internal fun RoleMemoryDialog(
     onOpen: (MemoryRepository) -> Unit,
     onLock: () -> Unit,
     onDismiss: () -> Unit,
+    unlockForConversations: Boolean = false,
 ) {
-    if (repository == null) RoleMemoryUnlock(onOpen, onDismiss)
+    if (repository == null) RoleMemoryUnlock(onOpen, onDismiss, unlockForConversations)
     else RoleMemoryReview(repository, onLock, onDismiss)
 }
 
 @Composable
-private fun RoleMemoryUnlock(onOpen: (MemoryRepository) -> Unit, onDismiss: () -> Unit) {
+private fun RoleMemoryUnlock(
+    onOpen: (MemoryRepository) -> Unit,
+    onDismiss: () -> Unit,
+    unlockForConversations: Boolean,
+) {
     val root = LocalContext.current.noBackupFilesDir
     val scope = rememberCoroutineScope()
     var create by remember { mutableStateOf(false) }
@@ -60,7 +65,10 @@ private fun RoleMemoryUnlock(onOpen: (MemoryRepository) -> Unit, onDismiss: () -
         title = { Text(if (create) "建立角色记忆档案" else "解锁角色记忆") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("角色记忆在本机独立保存。打开其他普通对话或更换模型后，可用同一名称和独立口令重新解锁。")
+                Text(
+                    if (unlockForConversations) "先解锁本机角色档案，再新建或查看属于该档案的普通会话。"
+                    else "角色记忆在本机独立保存。更换模型后，仍可用同一名称和口令重新解锁。",
+                )
                 OutlinedTextField(profile, { profile = it.take(32) }, enabled = !busy, singleLine = true, label = { Text("记忆档案名称") })
                 OutlinedTextField(
                     password, { password = it.take(128) }, enabled = !busy, singleLine = true,

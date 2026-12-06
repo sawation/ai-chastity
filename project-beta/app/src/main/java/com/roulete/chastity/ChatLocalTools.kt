@@ -26,7 +26,7 @@ internal class ChatLocalTools(
 
     fun available(memoryUnlocked: Boolean): List<ChatLocalTool> = when (mode) {
         UnifiedConversationMode.Temporary -> emptyList()
-        UnifiedConversationMode.Ordinary, UnifiedConversationMode.Archive -> buildList {
+        UnifiedConversationMode.Ordinary, UnifiedConversationMode.NamedOrdinary, UnifiedConversationMode.Archive -> buildList {
             add(ChatLocalTool.StudyPractice)
             if (memoryUnlocked) add(ChatLocalTool.ApprovedMemory)
             add(ChatLocalTool.FocusTimer)
