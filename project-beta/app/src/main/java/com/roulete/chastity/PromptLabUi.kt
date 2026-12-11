@@ -61,10 +61,10 @@ internal fun PromptLabScreen(
     val config = groups.getValue(group)
     val previews = remember(session, question, groups, memoryLimit, localContext, resultsVersion) {
         PromptLabGroup.entries.associateWith { arm ->
-            runCatching { session.preview(PromptLabSlot(arm, question), groups.getValue(arm), memoryLimit, localContext) }.getOrNull()
+            runCatching { session.preview(PromptLabSlot(arm, question), groups.getValue(arm), memoryLimit, localContext) }
         }
     }
-    val draft = previews[group]
+    val draft = previews[group]?.getOrNull()
     val record = remember(draft, resultsVersion) { draft?.let(session::record) }
 
     fun update(value: PromptLabConfig) {
@@ -77,7 +77,11 @@ internal fun PromptLabScreen(
         AlertDialog(
             onDismissRequest = { session.cancelConsent(confirmation); consent = null },
             title = { Text("确认发送一条合成试题？") },
-            text = { Text("${confirmation.message}\n${model.model} · ${confirmation.group.name} 组\n${confirmation.question}") },
+            text = {
+                val localRole = confirmation.preview.diagnostics.inspectedSections.any { it.kind == PromptSectionKind.UserRole }
+                val extra = if (localRole) "\n请求会附上预览已选的本机角色正文。" else ""
+                Text("${confirmation.message}\n${model.model} · ${confirmation.group.name} 组\n${confirmation.question}$extra")
+            },
             confirmButton = {
                 TextButton(enabled = !busy, onClick = {
                     consent = null
@@ -187,7 +191,7 @@ internal fun PromptLabScreen(
         TextButton(onClick = { showComparison = !showComparison }) { Text(if (showComparison) "收起四组对照" else "查看同题四组对照") }
         if (showComparison) {
             PromptLabGroup.entries.forEach { arm ->
-                val alternative = previews[arm]
+                val alternative = previews[arm]?.getOrNull()
                 val tested = alternative?.let(session::record)
                 Text("${arm.name} · " + (alternative?.let { "约 ${it.diagnostics.estimatedTokens} tokens" } ?: "无法组装"),
                     style = MaterialTheme.typography.labelLarge)
@@ -245,7 +249,12 @@ internal fun PromptLabScreen(
             if (showWire) Text(draft.wire, style = MaterialTheme.typography.bodySmall)
             if (draft.localOnly) Text("本机档案样本只用于预览，发送按钮已停用。")
         } else {
-            Text("无法组装本组。请检查临时文案、模块文件与预算。", color = MaterialTheme.colorScheme.error)
+            val reason = when (val error = previews[group]?.exceptionOrNull()) {
+                is PersonaConfigurationException -> error.asset
+                is RoleMarkdownException -> error.detail
+                else -> "请检查临时文案、模块文件与预算"
+            }
+            Text("无法组装本组。$reason。", color = MaterialTheme.colorScheme.error)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             if (draft != null) {

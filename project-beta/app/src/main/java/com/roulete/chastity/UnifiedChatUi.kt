@@ -275,7 +275,7 @@ private fun AccountScopedChatScreen(
             )
         }
     }
-    if (showSafeRoles) SafeRoleWorkspaceDialog(safeRoles, persona.withReviewedOriginal(!continuity.legacyRoleProjection)) { showSafeRoles = false }
+    if (showSafeRoles) SafeRoleWorkspaceDialog(safeRoles, persona.withReviewedOriginal(!continuity.legacyRoleProjection), continuity) { showSafeRoles = false }
     if (showPromptLab) {
         val epoch = visibilityVersion
         val configuredForLab = provider == "chatgpt" && model.isNotBlank()

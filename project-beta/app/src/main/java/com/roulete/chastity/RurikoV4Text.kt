@@ -29,20 +29,32 @@ internal class RurikoSkillRouter private constructor(
 ) {
     constructor(readAsset: (String) -> String) : this(null, false, readAsset)
 
-    val versionLabel: String get() = (if (reviewedOriginal) RurikoReviewedOriginal.label else RurikoChatPack) +
-        workingCopy?.id?.let { "/$it" }.orEmpty()
+    val usesLocalMarkdown: Boolean get() = workingCopy?.pack?.markdown != null
+
+    val versionLabel: String get() = when {
+        usesLocalMarkdown -> requireNotNull(workingCopy).label
+        reviewedOriginal -> RurikoReviewedOriginal.label + workingCopy?.id?.let { "/$it" }.orEmpty()
+        else -> workingCopy?.label ?: RurikoChatPack
+    }
 
     fun withWorkingCopy(version: SafeRoleVersion?): RurikoSkillRouter = RurikoSkillRouter(version, reviewedOriginal, readAsset)
 
     fun withReviewedOriginal(enabled: Boolean): RurikoSkillRouter = RurikoSkillRouter(workingCopy, enabled, readAsset)
 
     fun provenance(module: RurikoV4TextModule): String = when {
+        usesLocalDocument(module) -> "${roleMarkdownPath(module)} · 本机用户版本"
         reviewedOriginal && RurikoReviewedOriginal.hasSource(module) -> "${module.reviewedSource} · 校验原稿选段"
         module == RurikoV4TextModule.SocialIntent -> "项目社交意图（原包无独立文件）"
         else -> "${module.reviewedSource} · 项目安全投影"
     }
 
-    fun sourceDifferences(): List<PromptSelection> = if (reviewedOriginal) RurikoReviewedOriginal.differences else emptyList()
+    fun sourceDifferences(): List<PromptSelection> = when {
+        usesLocalMarkdown -> listOf(PromptSelection("本机角色正文", "使用用户版本；七份内置常驻正文未载入"))
+        reviewedOriginal -> RurikoReviewedOriginal.differences
+        else -> emptyList()
+    }
+
+    fun usesLocalDocument(module: RurikoV4TextModule): Boolean = workingCopy?.pack?.markdown?.containsKey(module) == true
 
     fun required(): List<Pair<RurikoV4TextModule, String>> = requiredModules.map { module ->
         module to (load(module) ?: throw PersonaConfigurationException(module.path))
@@ -65,17 +77,29 @@ internal class RurikoSkillRouter private constructor(
         else -> false
     }
 
-    private fun load(module: RurikoV4TextModule): String? = try {
+    private fun load(module: RurikoV4TextModule): String? {
+        val local = workingCopy?.pack?.markdown
+        if (local != null && module in requiredModules) {
+            val body = local[module] ?: throw PersonaConfigurationException("${roleMarkdownPath(module)} 缺少本机正文")
+            return withStyle(module, body)
+        }
+        return loadBuiltIn(module)?.let { withStyle(module, it) }
+    }
+
+    private fun withStyle(module: RurikoV4TextModule, body: String): String {
+        val additions = workingCopy?.pack?.additions(module).orEmpty().map { it.wording }
+        val styles = if (module == RurikoV4TextModule.Core) workingCopy?.pack?.styleGuidance().orEmpty() else emptyList()
+        return (listOf(body) + additions + styles).joinToString("\n")
+    }
+
+    private fun loadBuiltIn(module: RurikoV4TextModule): String? = try {
         val raw = readAsset(module.path)
         val title = raw.substringBefore('\n').trimEnd()
         val body = raw.substringAfter('\n', "").trim().takeIf {
             title == "# ${module.label}" && it.isNotBlank() && it.length <= 320
         }
         body?.let {
-            val core = if (reviewedOriginal && RurikoReviewedOriginal.hasSource(module)) RurikoReviewedOriginal.read(module, readAsset) else it
-            val additions = workingCopy?.pack?.additions(module).orEmpty().map { line -> line.wording }
-            val styles = if (module == RurikoV4TextModule.Core) workingCopy?.pack?.styleGuidance().orEmpty() else emptyList()
-            (listOf(core) + additions + styles).joinToString("\n")
+            if (reviewedOriginal && RurikoReviewedOriginal.hasSource(module)) RurikoReviewedOriginal.read(module, readAsset) else it
         }
     } catch (_: java.io.IOException) {
         null
@@ -117,7 +141,7 @@ internal object RurikoExampleRetriever {
     }
 }
 
-internal fun isKnownRurikoPack(label: String): Boolean = listOf(RurikoChatPack, RurikoReviewedOriginal.label).any { base ->
+internal fun isKnownRurikoPack(label: String): Boolean = listOf(RurikoChatPack, RurikoReviewedOriginal.label, UserRoleMarkdownLabel).any { base ->
     label == base || (label.startsWith("$base/") && runCatching {
         val id = label.removePrefix("$base/")
         java.util.UUID.fromString(id).toString() == id

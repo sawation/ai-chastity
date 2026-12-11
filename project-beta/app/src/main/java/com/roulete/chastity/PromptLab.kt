@@ -115,7 +115,7 @@ internal class PromptLabSession(
 ) {
     private val persona = if (workingCopy == null) packaged else packaged.withWorkingCopy(workingCopy)
     val roleVersion: String = persona.versionLabel
-    val comparesBuiltin: Boolean = workingCopy?.pack?.lines?.isNotEmpty() == true
+    val comparesBuiltin: Boolean = workingCopy?.pack?.let { it.lines.isNotEmpty() || it.styles.isNotEmpty() || it.markdown != null } == true
 
     private val owner = UUID.randomUUID()
     private var epoch = 0L

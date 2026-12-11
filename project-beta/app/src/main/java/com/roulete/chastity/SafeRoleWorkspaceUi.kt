@@ -25,9 +25,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -41,6 +44,7 @@ private data class RoleVersionIntent(val title: String, val pack: SafeRolePack)
 internal fun SafeRoleWorkspaceDialog(
     workspace: SafeRoleWorkspace,
     packaged: RurikoSkillRouter,
+    continuity: ChatContinuity = ChatContinuity(),
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -50,6 +54,7 @@ internal fun SafeRoleWorkspaceDialog(
     var pending by remember { mutableStateOf<RoleVersionIntent?>(null) }
     var compared by remember { mutableStateOf<SafeRoleVersion?>(null) }
     var editStyles by remember { mutableStateOf(false) }
+    var markdownDraft by remember { mutableStateOf<Map<RurikoV4TextModule, String>?>(null) }
     var offerExport by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -71,8 +76,10 @@ internal fun SafeRoleWorkspaceDialog(
                     pending = RoleVersionIntent("导入并启用安全工作副本？", candidate)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (invalid: RoleMarkdownException) {
+                    notice = "未导入。${invalid.detail}。"
                 } catch (_: Exception) {
-                    notice = "未导入。文件必须是限量的安全角色包，并且只引用对应模块的审核句式。"
+                    notice = "未导入。请检查角色包格式、字段和文件大小。"
                 } finally {
                     busy = false
                 }
@@ -84,6 +91,8 @@ internal fun SafeRoleWorkspaceDialog(
             history = withContext(Dispatchers.IO) { workspace.history() }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (invalid: RoleMarkdownException) {
+            notice = "无法读取角色工作副本。${invalid.detail}。"
         } catch (_: Exception) {
             notice = "无法读取角色工作副本。"
         }
@@ -96,12 +105,22 @@ internal fun SafeRoleWorkspaceDialog(
         scope.launch {
             try {
                 history = withContext(Dispatchers.IO) {
+                    if (intent.pack.markdown != null) {
+                        RoleMarkdown.requireCompatible(continuity.condensedRole, continuity.legacyRoleProjection)
+                        DialoguePromptBuilder.build("你好", emptyList(), false, null,
+                            persona = packaged.withWorkingCopy(SafeRoleVersion(UUID(0, 0), 0, intent.pack)), continuity = continuity)
+                    }
                     workspace.save(intent.pack, expected)
                     workspace.history()
                 }
+                markdownDraft = null
                 notice = "已保存并启用新版本。"
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (invalid: RoleMarkdownException) {
+                notice = "未启用。${invalid.detail}。"
+            } catch (invalid: PersonaConfigurationException) {
+                notice = "未启用。${invalid.asset}。"
             } catch (_: Exception) {
                 history = withContext(Dispatchers.IO) { runCatching { workspace.history() }.getOrNull() }
                 notice = "未保存。请检查当前版本和存储空间。"
@@ -114,19 +133,24 @@ internal fun SafeRoleWorkspaceDialog(
     val action = pending
     val previous = compared
     if (action != null || previous != null || offerExport) {
-        val diff = action?.pack?.diffFrom(current) ?: previous?.pack?.diffFrom(current).orEmpty()
+        val target = action?.pack ?: previous?.pack
+        val diff = target?.diffFrom(current).orEmpty()
         fun dismiss() { pending = null; compared = null; offerExport = false }
         AlertDialog(
             onDismissRequest = ::dismiss,
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text(action?.title ?: if (offerExport) "导出安全角色包？" else "版本差异 · 当前 → 所选") },
             text = {
                 Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
-                    if (offerExport) Text("文件只包含审核句式的模块、编号及已选风格参数。")
+                    if (offerExport) Text(if (current.markdown != null) "此文件含七份自定义原文。请确认要把原文保存到你选择的位置。" else "文件包含审核句式编号和已选风格参数。")
                     else if (diff.isEmpty()) Text("工作副本内容相同。")
                     else diff.forEach { (field, value) ->
-                        Text(field.label, style = MaterialTheme.typography.labelLarge)
-                        Text("当前 · " + value.before.joinToString(" ").ifEmpty { "仅使用内置内容" })
-                        Text("目标 · " + value.after.joinToString(" ").ifEmpty { "仅使用内置内容" })
+                        Text(roleMarkdownPath(field), style = MaterialTheme.typography.labelLarge)
+                        val builtin = runCatching { packaged.labModule(field) }.getOrNull()
+                        val before = if (current.markdown?.containsKey(field) == true) value.before else listOfNotNull(builtin) + value.before
+                        val after = if (target?.markdown?.containsKey(field) == true) value.after else listOfNotNull(builtin) + value.after
+                        Text("当前\n" + before.joinToString("\n").ifEmpty { "内置正文不可用" })
+                        Text("目标\n" + after.joinToString("\n").ifEmpty { "内置正文不可用" })
                     }
                 }
             },
@@ -151,6 +175,7 @@ internal fun SafeRoleWorkspaceDialog(
     }
     AlertDialog(
         onDismissRequest = onClose,
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text("安全聊天 Skill") },
         text = {
             Column(
@@ -159,16 +184,49 @@ internal fun SafeRoleWorkspaceDialog(
             ) {
                 Text(head?.label ?: "内置版本", style = MaterialTheme.typography.labelMedium)
                 notice?.let { Text(it) }
+                val documents = markdownDraft
+                TextButton(enabled = !busy && history != null, onClick = {
+                    if (documents != null) markdownDraft = null
+                    else try {
+                        markdownDraft = current.markdown ?: packaged.required().toMap()
+                        if (module !in RurikoSkillRouter.requiredModules) module = RurikoV4TextModule.System
+                    } catch (invalid: PersonaConfigurationException) {
+                        notice = "无法创建正文工作副本。${invalid.asset} 无法读取。"
+                    }
+                }) { Text(if (documents == null) "编辑七份完整 Markdown" else "退出正文草稿") }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    RurikoV4TextModule.entries.forEach { field ->
+                    (if (documents == null) RurikoV4TextModule.entries else RurikoSkillRouter.requiredModules).forEach { field ->
                         FilterChip(selected = field == module, enabled = !busy, onClick = { module = field }, label = { Text(field.label) })
                     }
                 }
-                Text("内置 · ${module.label}", style = MaterialTheme.typography.labelLarge)
-                Text(packaged.provenance(module), style = MaterialTheme.typography.labelSmall)
-                Text(original ?: "无法读取该内置模块。")
-                packaged.sourceDifferences().filter { it.name == module.reviewedSource }.forEach { Text(it.reason) }
-                if (eligible.isNotEmpty()) {
+                if (documents != null) {
+                    val body = documents[module].orEmpty()
+                    Text("启用后，正式普通对话使用这七份正文。既有风格参数与审核补充句式仍会附加。")
+                    OutlinedTextField(
+                        value = body,
+                        onValueChange = { updated ->
+                            if (updated.length <= RoleMarkdownModuleLimit * 4) markdownDraft = documents + (module to updated)
+                            else notice = "文本未粘贴。${roleMarkdownPath(module)} 超过可编辑上限。"
+                        },
+                        enabled = !busy,
+                        label = { Text(roleMarkdownPath(module)) },
+                        minLines = 7, maxLines = 14,
+                        supportingText = { Text("${body.length} / $RoleMarkdownModuleLimit 字符") },
+                    )
+                    TextButton(enabled = !busy, onClick = {
+                        try {
+                            pending = RoleVersionIntent("预览并启用七份完整正文？", current.copy(markdown = documents))
+                        } catch (invalid: RoleMarkdownException) {
+                            notice = invalid.detail
+                        }
+                    }) { Text("预览正文差异") }
+                } else {
+                    Text("内置 · ${module.label}", style = MaterialTheme.typography.labelLarge)
+                    Text(packaged.provenance(module), style = MaterialTheme.typography.labelSmall)
+                    Text(original ?: "无法读取该内置模块。")
+                    packaged.sourceDifferences().filter { it.name == module.reviewedSource }.forEach { Text(it.reason) }
+                }
+                if (documents == null && eligible.isNotEmpty()) {
                     OutlinedTextField(
                         value = draft, onValueChange = { draft = it.take(180) }, enabled = !busy && history != null,
                         label = { Text("工作副本补充句式") }, maxLines = 4,
@@ -185,10 +243,10 @@ internal fun SafeRoleWorkspaceDialog(
                         else pending = RoleVersionIntent("保存并启用新版本？", pack)
                     }) { Text("保存版本") }
                 }
-                TextButton(onClick = { editStyles = !editStyles }) {
+                if (documents == null) TextButton(onClick = { editStyles = !editStyles }) {
                     Text(if (editStyles) "收起风格参数" else "编辑风格参数")
                 }
-                if (editStyles) {
+                if (documents == null && editStyles) {
                     ReviewedStyle.entries.forEach { style ->
                         Text(style.label, style = MaterialTheme.typography.labelLarge)
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -232,5 +290,11 @@ internal fun SafeRoleWorkspaceEntry(onClose: () -> Unit) {
     val packaged = remember(context) {
         RurikoSkillRouter { path -> context.assets.open(path).bufferedReader().use { it.readText() } }
     }
-    SafeRoleWorkspaceDialog(workspace, packaged, onClose)
+    val settings = context.getSharedPreferences("dialogue-continuity", android.content.Context.MODE_PRIVATE)
+    val continuity = ChatContinuity(
+        inputTokens = settings.getInt("tokens", 6000).coerceIn(2000, 32000),
+        condensedRole = settings.getBoolean("condensedRole", false),
+        legacyRoleProjection = settings.getBoolean("legacyRoleProjection", false),
+    )
+    SafeRoleWorkspaceDialog(workspace, packaged.withReviewedOriginal(!continuity.legacyRoleProjection), continuity, onClose)
 }

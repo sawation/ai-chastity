@@ -301,6 +301,7 @@ internal enum class PromptLocalField(val label: String, val kinds: Set<String>) 
     Current("当前消息", setOf("CurrentInput")),
     History("历史与摘录", setOf("History", "EarlierSummary")),
     References("记忆与任务", setOf("Memory", "StudyTask")),
+    Role("本机角色正文", setOf("UserRole")),
 }
 
 private val localTextKinds = PromptLocalField.entries.flatMap { it.kinds }.toSet()

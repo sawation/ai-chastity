@@ -182,6 +182,8 @@ internal class UnifiedChat(
             } else selectedPersona
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (invalid: RoleMarkdownException) {
+            return UnifiedChatResult.Rejected("角色配置无法加载：${invalid.detail}。本次未发送。")
         } catch (_: Exception) {
             return UnifiedChatResult.Rejected("无法读取角色工作副本。")
         }
@@ -201,6 +203,8 @@ internal class UnifiedChat(
             )
         } catch (invalid: PersonaConfigurationException) {
             return UnifiedChatResult.Rejected("角色配置无法加载：${invalid.asset}。本次未发送。")
+        } catch (invalid: RoleMarkdownException) {
+            return UnifiedChatResult.Rejected("角色配置无法加载：${invalid.detail}。本次未发送。")
         } catch (_: IllegalArgumentException) {
             return UnifiedChatResult.Rejected("本次文字超过对话长度限制。")
         }

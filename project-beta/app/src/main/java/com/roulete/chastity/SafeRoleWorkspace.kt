@@ -5,10 +5,11 @@ import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal const val SafeRolePackLimit = 8 * 1024
+internal const val SafeRolePackLimit = 48 * 1024
 private const val SafeRoleHistoryLimit = 16
-private const val SafeRoleHistoryBytes = 64 * 1024L
+private const val SafeRoleHistoryBytes = 832 * 1024L
 private const val SafeRoleFormat = "ruriko-safe-role-pack-v1"
+private const val MarkdownRoleFormat = "ruriko-safe-role-pack-v2"
 
 /** Fixed, reviewed style additions. Pack files can reference only matching IDs for their own module. */
 internal enum class SafeRoleLine(val module: RurikoV4TextModule, val wording: String) {
@@ -47,10 +48,12 @@ internal enum class ReviewedStyle(val label: String, val lighter: String, val st
 internal data class SafeRolePack(
     val lines: List<SafeRoleLine> = emptyList(),
     val styles: Map<ReviewedStyle, Int> = emptyMap(),
+    val markdown: Map<RurikoV4TextModule, String>? = null,
 ) {
     init {
         require(lines.distinct().size == lines.size)
         require(styles.values.all { it == -1 || it == 1 })
+        markdown?.let(RoleMarkdown::validate)
     }
 
     fun styleGuidance(): List<String> = ReviewedStyle.entries.mapNotNull { style ->
@@ -68,12 +71,17 @@ internal data class SafeRolePack(
         return copy(lines = (lines.filterNot { it.module == module } + chosen).sortedBy { it.module.ordinal })
     }
 
-    fun packageJson(): JSONObject = JSONObject().put("format", SafeRoleFormat).put("modules", JSONObject().apply {
+    fun packageJson(): JSONObject = JSONObject().put("format", if (markdown == null) SafeRoleFormat else MarkdownRoleFormat).put("modules", JSONObject().apply {
         RurikoV4TextModule.entries.forEach { module ->
             val included = additions(module)
             if (included.isNotEmpty()) put(module.file, JSONArray(included.map { it.name }))
         }
     }).apply {
+        markdown?.let { documents ->
+            put("markdown", JSONObject().apply {
+                RurikoSkillRouter.requiredModules.forEach { module -> put(module.file, documents.getValue(module)) }
+            })
+        }
         if (styles.isNotEmpty()) put("styles", JSONObject().apply {
             ReviewedStyle.entries.forEach { style -> styles[style]?.let { put(style.name, it) } }
         })
@@ -87,8 +95,14 @@ internal data class SafeRolePack(
 
         internal fun fromJson(json: JSONObject): SafeRolePack {
             val fields = json.keys().asSequence().toSet()
-            require(fields == setOf("format", "modules") || fields == setOf("format", "modules", "styles"))
-            require(json.get("format") == SafeRoleFormat)
+            val requiredFields = when (json.optString("format")) {
+                SafeRoleFormat -> setOf("format", "modules")
+                MarkdownRoleFormat -> setOf("format", "modules", "markdown")
+                else -> throw RoleMarkdownException("角色包版本不受支持")
+            }
+            if (fields != requiredFields && fields != requiredFields + "styles") {
+                throw RoleMarkdownException("角色包缺少必要字段或含有额外字段")
+            }
             val modules = json.getJSONObject("modules")
             require(modules.keys().asSequence().all { key -> RurikoV4TextModule.entries.any { it.file == key } })
             val lines = RurikoV4TextModule.entries.flatMap { module ->
@@ -111,22 +125,31 @@ internal data class SafeRolePack(
                     style to value
                 }
             }
-            return SafeRolePack(lines, styles)
+            val markdown = json.optJSONObject("markdown")?.let { body ->
+                body.keys().asSequence().associate { key ->
+                    val module = RurikoSkillRouter.requiredModules.firstOrNull { it.file == key }
+                        ?: throw RoleMarkdownException("出现不可编辑的角色模块")
+                    val text = body.opt(key) as? String ?: throw RoleMarkdownException("${roleMarkdownPath(module)} 必须是 Markdown 正文")
+                    module to text
+                }
+            }
+            if ("markdown" in requiredFields && markdown == null) throw RoleMarkdownException("缺少角色文件正文")
+            return SafeRolePack(lines, styles, markdown)
         }
     }
 }
 
 internal data class SafeRoleVersion(val id: UUID, val at: Long, val pack: SafeRolePack) {
-    val label: String get() = "$RurikoChatPack/$id"
+    val label: String get() = "${if (pack.markdown == null) RurikoChatPack else UserRoleMarkdownLabel}/$id"
 }
 
 internal data class SafeRoleDiff(val before: List<String>, val after: List<String>)
 
 internal fun SafeRolePack.diffFrom(previous: SafeRolePack): Map<RurikoV4TextModule, SafeRoleDiff> =
     RurikoV4TextModule.entries.mapNotNull { module ->
-        val before = previous.additions(module).map { it.wording } +
+        val before = listOfNotNull(previous.markdown?.get(module)) + previous.additions(module).map { it.wording } +
             if (module == RurikoV4TextModule.Core) previous.styleGuidance() else emptyList()
-        val after = additions(module).map { it.wording } +
+        val after = listOfNotNull(markdown?.get(module)) + additions(module).map { it.wording } +
             if (module == RurikoV4TextModule.Core) styleGuidance() else emptyList()
         if (before == after) null else module to SafeRoleDiff(before, after)
     }.toMap()
@@ -151,6 +174,9 @@ internal class SafeRoleWorkspace(private val file: File) {
         val old = history()
         check(old.firstOrNull()?.id == expectedHead) { "角色工作副本已有更新。" }
         val version = SafeRoleVersion(UUID.randomUUID(), now, pack.copy(lines = pack.lines.sortedBy { it.module.ordinal }))
+        if (version.pack.packageJson().toString().toByteArray(Charsets.UTF_8).size > SafeRolePackLimit) {
+            throw RoleMarkdownException("角色包超过 ${SafeRolePackLimit / 1024} KiB")
+        }
         val rows = (listOf(version) + old).take(SafeRoleHistoryLimit).map {
             JSONObject().put("id", it.id.toString()).put("at", it.at).put("pack", it.pack.packageJson())
         }
