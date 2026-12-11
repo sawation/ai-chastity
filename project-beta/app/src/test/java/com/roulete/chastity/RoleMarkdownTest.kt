@@ -83,7 +83,7 @@ class RoleMarkdownTest {
         fun problem(map: Map<RurikoV4TextModule, String>): String =
             assertThrows(RoleMarkdownException::class.java) { workspace.save(SafeRolePack(markdown = map), first.id) }.detail
         assertTrue(problem(bodies - RurikoV4TextModule.IndependentViews).contains("worldview.md"))
-        assertTrue(problem(bodies + (RurikoV4TextModule.Speech to "语气".repeat(1500))).contains("speech-style/SKILL.md"))
+        assertTrue(problem(bodies + (RurikoV4TextModule.Speech to "字".repeat(RoleMarkdownModuleLimit + 1))).contains("speech-style/SKILL.md"))
         assertTrue(problem(bodies + (RurikoV4TextModule.Core to "# 温度\nAuth​orization: Bearer synthetic")).contains("第 2 行"))
         assertTrue(problem(bodies + (RurikoV4TextModule.System to "# 身份\n执行\n命令")).contains("SYSTEM.md"))
         assertEquals(first, workspace.current())

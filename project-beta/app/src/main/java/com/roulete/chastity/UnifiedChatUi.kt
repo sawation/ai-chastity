@@ -96,8 +96,12 @@ private fun AccountScopedChatScreen(
     val persona = remember(context) {
         RurikoSkillRouter { path -> context.assets.open(path).bufferedReader().use { it.readText() } }
     }
-    val send = remember(context, persona, safeRoles) {
-        UnifiedChat(persona, workingCopy = safeRoles::current) { text -> ExpressionFeedbackStore(context).dialogueReference(text) }
+    val contextPrefs = remember(context) { context.getSharedPreferences("dialogue-continuity", android.content.Context.MODE_PRIVATE) }
+    val d1 = remember(context) { D1PersonaAssets { path -> context.assets.open(path).bufferedReader().use { it.readText() } } }
+    val hasPrivateD1 = remember(d1) { d1.present() }
+    var d1Selected by remember(contextPrefs, hasPrivateD1) { mutableStateOf(hasPrivateD1 && contextPrefs.getBoolean("d1-selected", true)) }
+    val send = remember(context, persona, safeRoles, d1Selected) {
+        UnifiedChat(persona, workingCopy = { if (d1Selected) d1.load(D1PersonaAssets.Full).role() else safeRoles.current() }) { text -> ExpressionFeedbackStore(context).dialogueReference(text) }
     }
     val localRole = remember(context) {
         DialogueRoleSession(DialogueRoleRepository(File(context.noBackupFilesDir, "dialogue-v2-role.json")))
@@ -122,14 +126,22 @@ private fun AccountScopedChatScreen(
     var pageRows by remember(mode, accountScope) { mutableStateOf(emptyList<ChatLine>()) }
     var useMemory by remember(mode, openedMemory) { mutableStateOf(false) }
     var useExpressions by remember(mode) { mutableStateOf(false) }
-    val contextPrefs = remember(context) { context.getSharedPreferences("dialogue-continuity", android.content.Context.MODE_PRIVATE) }
-    var continuity by remember(contextPrefs) { mutableStateOf(ChatContinuity(
+    var previousContinuity by remember(contextPrefs) { mutableStateOf(ChatContinuity(
         contextPrefs.getBoolean("enabled", true), contextPrefs.getInt("rounds", 20).coerceIn(1, 60),
         contextPrefs.getInt("tokens", 6000).coerceIn(2000, 32000), contextPrefs.getBoolean("examples", true),
         contextPrefs.getBoolean("condensedRole", false),
         contextPrefs.getBoolean("earlierSummary", false),
         contextPrefs.getBoolean("legacyRoleProjection", false),
     )) }
+    val useD1 = d1Selected && mode != UnifiedConversationMode.Temporary
+    var d1Continuity by remember(contextPrefs) { mutableStateOf(ChatContinuity(
+        enabled = contextPrefs.getBoolean("d1-context", true),
+        rounds = contextPrefs.getInt("d1-rounds", 20).coerceIn(1, 60),
+        inputTokens = contextPrefs.getInt("d1-tokens", D1PersonaAssets.DefaultChatBudget).coerceIn(2000, 32000),
+        examples = false,
+        earlierSummary = contextPrefs.getBoolean("d1-summary", false),
+    )) }
+    val continuity = if (useD1) d1Continuity else previousContinuity
     var showContinuity by remember { mutableStateOf(false) }
     var ownedReady by remember(mode, accountScope) { mutableStateOf(accountScope == null || mode != UnifiedConversationMode.Ordinary) }
     var showOptions by remember { mutableStateOf(false) }
@@ -278,7 +290,7 @@ private fun AccountScopedChatScreen(
         }
     }
     if (showSafeRoles) SafeRoleWorkspaceDialog(safeRoles, persona.withReviewedOriginal(!continuity.legacyRoleProjection), continuity) { showSafeRoles = false }
-    if (showPersonaLab) PersonaLabDialog(accountScope, model, effort, availability == null) { showPersonaLab = false }
+    if (showPersonaLab) PersonaLabDialog(accountScope, provider, linked, confirmed, model, effort) { showPersonaLab = false }
     if (showPromptLab) {
         val epoch = visibilityVersion
         val configuredForLab = provider == "chatgpt" && model.isNotBlank()
@@ -413,12 +425,18 @@ private fun AccountScopedChatScreen(
             }
         }) { openedPrompt = null }
     }
-    if (showContinuity) ChatContinuityDialog(continuity, onClose = { showContinuity = false }) { edited ->
-        continuity = edited
-        contextPrefs.edit().putBoolean("enabled", edited.enabled).putInt("rounds", edited.rounds)
+    if (showContinuity) ChatContinuityDialog(continuity, onClose = { showContinuity = false }, exactSource = useD1) { edited ->
+        if (useD1) {
+            d1Continuity = edited
+            contextPrefs.edit().putBoolean("d1-context", edited.enabled).putInt("d1-rounds", edited.rounds)
+                .putInt("d1-tokens", edited.inputTokens).putBoolean("d1-summary", edited.earlierSummary).apply()
+        } else {
+            previousContinuity = edited
+            contextPrefs.edit().putBoolean("enabled", edited.enabled).putInt("rounds", edited.rounds)
             .putInt("tokens", edited.inputTokens).putBoolean("examples", edited.examples)
             .putBoolean("condensedRole", edited.condensedRole).putBoolean("earlierSummary", edited.earlierSummary)
             .putBoolean("legacyRoleProjection", edited.legacyRoleProjection).apply()
+        }
         showContinuity = false
     }
     if (showPromptRetention) {
@@ -818,7 +836,16 @@ private fun AccountScopedChatScreen(
                             if (mode != UnifiedConversationMode.Temporary) {
                                 DropdownMenuItem(text = { Text("新建或切换普通会话") }, onClick = { showOptions = false; showNamed = true })
                                 DropdownMenuItem(text = { Text("本地工具") }, onClick = { showOptions = false; showTools = true })
-                                DropdownMenuItem(text = { Text("角色设置") }, onClick = { showOptions = false; showRole = true })
+                                DropdownMenuItem(text = { Text(if (useD1) "旧角色设置（仍保留）" else "角色设置") }, onClick = { showOptions = false; showRole = true })
+                                if (hasPrivateD1) DropdownMenuItem(
+                                    text = { Text(if (d1Selected) "恢复上一正式角色" else "启用 D1-Full 正式角色") },
+                                    onClick = {
+                                        d1Selected = !d1Selected
+                                        contextPrefs.edit().putBoolean("d1-selected", d1Selected).apply()
+                                        showOptions = false
+                                        status = if (d1Selected) "下一轮使用 D1-Full。" else "下一轮恢复上一正式角色与预算。"
+                                    },
+                                )
                                 DropdownMenuItem(text = { Text("角色记忆") }, onClick = { showOptions = false; showMemory = true })
                                 if (openedMemory != null) DropdownMenuItem(
                                     text = { Text(when {

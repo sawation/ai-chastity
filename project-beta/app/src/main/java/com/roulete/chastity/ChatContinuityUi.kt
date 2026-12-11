@@ -19,7 +19,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 
 @Composable
-internal fun ChatContinuityDialog(current: ChatContinuity, onClose: () -> Unit, onSave: (ChatContinuity) -> Unit) {
+internal fun ChatContinuityDialog(current: ChatContinuity, onClose: () -> Unit, exactSource: Boolean = false, onSave: (ChatContinuity) -> Unit) {
     var enabled by remember { mutableStateOf(current.enabled) }
     var condensed by remember { mutableStateOf(current.condensedRole) }
     var examples by remember { mutableStateOf(current.examples) }
@@ -44,6 +44,8 @@ internal fun ChatContinuityDialog(current: ChatContinuity, onClose: () -> Unit, 
                     Text("发送同会话相关的较早用语摘录")
                 }
                 Text("默认关闭。开启后在本机摘录至多两句相关旧话，不改写近期对话或保存为记忆。")
+                if (exactSource) Text("正式角色 D1-Full 使用原文内嵌示例。此预算与实验预算独立。")
+                else {
                 Row {
                     Switch(checked = examples, onCheckedChange = { examples = it })
                     Text("参考相关的本机风格示例")
@@ -57,6 +59,7 @@ internal fun ChatContinuityDialog(current: ChatContinuity, onClose: () -> Unit, 
                     Text("使用上一版短角色投影做对照")
                 }
                 Text("默认使用通过原稿校验的角色正文及安全选段；缺少原版社交意图，明确使用项目模块。")
+                }
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     listOf(10, 20, 40, 60).forEach { value ->
                         FilterChip(selected = count == value, onClick = { rounds = value.toString() }, label = { Text("$value") })
@@ -64,7 +67,7 @@ internal fun ChatContinuityDialog(current: ChatContinuity, onClose: () -> Unit, 
                 }
                 OutlinedTextField(rounds, { rounds = it.filter(Char::isDigit).take(2) }, label = { Text("近期轮数（1–60）") })
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
-                    DialogueInputPresets.forEach { value ->
+                    (DialogueInputPresets + 16000).distinct().sorted().forEach { value ->
                         FilterChip(selected = budget == value, onClick = { tokens = value.toString() }, label = { Text("$value") })
                     }
                 }

@@ -45,25 +45,58 @@ internal fun labWire(bytes: ByteArray, settings: LabSettings): JSONObject {
 
 internal class PersonaLabRunner(private val repository: PersonaLabRepository, private val chat: UnifiedChat) {
     private val fixedTurns = LabTurnSource { scene, turn, _ -> scene.turns[turn] }
-    /** One invocation always owns at most one turn and never schedules its successor. */
+    /** A saved confirmation is consumed once. This never schedules another turn. */
     suspend fun sendOne(
-        id: UUID,
-        slot: LabSlot,
-        retry: Boolean,
-        authorizedForeground: () -> Boolean,
+        ticket: LabSendTicket,
+        gate: () -> LabDispatchStep?,
+        progress: (LabDispatchStep) -> Unit = {},
         endpoint: (LabSettings, PromptRequestCapture) -> DialogueTextEndpoint,
     ): LabWorkspace {
-        check(authorizedForeground()) { "仅可在前台使用已确认的模型手动发送" }
-        val (run, row) = repository.claim(id, slot, retry)
+        fun rejected(step: LabDispatchStep): Nothing {
+            runCatching { repository.noteDispatch(ticket.runId, step, ticket) }
+            throw LabDispatchRejected(step)
+        }
+        gate()?.let(::rejected)
+        val (run, row) = try {
+            repository.claim(ticket)
+        } catch (failure: LabDispatchRejected) {
+            rejected(failure.step)
+        } catch (_: Exception) {
+            rejected(LabDispatchStep.StorageFailure)
+        }
+        progress(LabDispatchStep.Preparing)
+        val slot = ticket.slot
         val scene = run.scene(slot)
         val started = System.nanoTime()
         var actualBody: JSONObject? = null
-        val capture = PromptRequestCapture(beforeProjection = { bytes -> actualBody = labWire(bytes, run.settings) }, beforeRequest = { record ->
-            check(authorizedForeground())
-            repository.recordWire(id, row.id, checkNotNull(actualBody), record)
-        })
-        fun finish(status: LabStatus, reply: String? = null) = repository.finish(id, row.id, status, reply, capture.snapshot,
-            ((System.nanoTime() - started) / 1_000_000).coerceAtLeast(0))
+        var bodyWritten = false
+        var boundaryGate: LabDispatchStep? = null
+        var terminalObserved = false
+        var savedTerminal: LabWorkspace? = null
+        var terminalWrite: ((String, ReplyPromptSnapshot) -> Unit)? = null
+        val capture = PromptRequestCapture(
+            beforeProjection = { bytes -> actualBody = labWire(bytes, run.settings) },
+            beforeRequest = { record ->
+                boundaryGate = gate()
+                boundaryGate?.let { throw LabDispatchRejected(it) }
+                repository.recordWire(run.id, row.id, checkNotNull(actualBody), record)
+                progress(LabDispatchStep.Connecting)
+            },
+            onBodyWritten = { bodyWritten = true; progress(LabDispatchStep.AwaitingSse) },
+            onStreamCompleted = { reply, snapshot -> terminalWrite?.invoke(reply, snapshot) },
+        )
+        fun finish(status: LabStatus, step: LabDispatchStep, reply: String? = null, snapshot: ReplyPromptSnapshot? = capture.snapshot,
+            requiredTokens: Int? = null) = repository.finish(
+            run.id, row.id, status, reply, snapshot, ((System.nanoTime() - started) / 1_000_000).coerceAtLeast(0), step, bodyWritten, requiredTokens,
+        )
+        fun saveOutput(reply: String, snapshot: ReplyPromptSnapshot): LabWorkspace =
+            if (reply.length > 16_384 || !LabText.accepts(reply) || !DialogueTextBoundary.acceptsReply(reply)) {
+                finish(LabStatus.Blocked, LabDispatchStep.OutputRejected, LabText.redact(reply).take(16_384), snapshot)
+            } else finish(LabStatus.Completed, LabDispatchStep.Completed, reply, snapshot)
+        terminalWrite = { reply, snapshot ->
+            terminalObserved = true
+            savedTerminal = saveOutput(reply, snapshot)
+        }
         val prompt = try {
             val history = run.completed.filter { it.slot.scene == slot.scene && it.slot.role == slot.role }
                 .sortedBy { it.slot.turn }.map { previous ->
@@ -71,33 +104,43 @@ internal class PersonaLabRunner(private val repository: PersonaLabRepository, pr
                 }
             check(history.size == slot.turn)
             chat.experimentPrompt(fixedTurns.userTurn(scene, slot.turn, history), history, run.persona(slot).role(), run.settings)
+        } catch (budget: LabBudgetExceeded) {
+            return finish(LabStatus.Blocked, LabDispatchStep.BudgetTooSmall, requiredTokens = budget.requiredTokens)
         } catch (_: Exception) {
-            return finish(LabStatus.Blocked)
+            return finish(LabStatus.Blocked, LabDispatchStep.PromptRejected)
         }
         val output = try {
             currentCoroutineContext().ensureActive()
-            check(authorizedForeground())
+            gate()?.let { throw LabDispatchRejected(it) }
             endpoint(run.settings, capture).completePrompt(prompt).also { currentCoroutineContext().ensureActive() }
         } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) { finish(LabStatus.Uncertain) }
+            if (!terminalObserved) withContext(NonCancellable) { finish(LabStatus.Uncertain, LabDispatchStep.Incomplete) }
             throw cancelled
+        } catch (rejection: LabDispatchRejected) {
+            return finish(LabStatus.Failed, rejection.step)
+        } catch (_: SiwcIncompleteResponse) {
+            return finish(LabStatus.Failed, LabDispatchStep.ProviderIncomplete)
+        } catch (_: SiwcEmptyResponse) {
+            return finish(LabStatus.Blocked, LabDispatchStep.OutputRejected)
+        } catch (_: PromptJournalException) {
+            val step = boundaryGate ?: if (actualBody == null) LabDispatchStep.PromptRejected else LabDispatchStep.StorageFailure
+            return finish(if (step == LabDispatchStep.PromptRejected) LabStatus.Blocked else LabStatus.Failed, step)
         } catch (_: Exception) {
+            if (terminalObserved) return savedTerminal ?: repository.recover()
             val code = capture.snapshot?.httpStatus
-            return finish(when {
-                code in setOf(400, 403, 404) -> LabStatus.Blocked
-                code != null && code !in 200..299 -> LabStatus.Failed
-                actualBody != null -> LabStatus.Uncertain
-                else -> LabStatus.Blocked
-            })
+            return when {
+                code in setOf(400, 403, 404) -> finish(LabStatus.Blocked, LabDispatchStep.ProviderError)
+                code != null && code !in 200..299 -> finish(LabStatus.Failed, LabDispatchStep.ProviderError)
+                actualBody != null -> finish(LabStatus.Uncertain, LabDispatchStep.Incomplete)
+                else -> finish(LabStatus.Blocked, LabDispatchStep.PromptRejected)
+            }
         }
-        if (!authorizedForeground()) return finish(LabStatus.Uncertain)
+        savedTerminal?.let { return it }
+        if (gate() != null) return finish(LabStatus.Uncertain, LabDispatchStep.Incomplete)
         val record = capture.snapshot
-        if (record?.outcome != PromptWireOutcome.Completed || record.httpStatus?.let { it in 200..299 } != true) {
-            return finish(LabStatus.Uncertain)
+        if (!bodyWritten || record?.outcome != PromptWireOutcome.Completed || record.httpStatus?.let { it in 200..299 } != true) {
+            return finish(LabStatus.Uncertain, LabDispatchStep.Incomplete)
         }
-        if (output.length > 16_384 || !LabText.accepts(output) || !DialogueTextBoundary.acceptsReply(output)) {
-            return finish(LabStatus.Blocked, LabText.redact(output).take(16_384))
-        }
-        return finish(LabStatus.Completed, output)
+        return saveOutput(output, record)
     }
 }

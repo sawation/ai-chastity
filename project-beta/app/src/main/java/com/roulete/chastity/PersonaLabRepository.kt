@@ -7,16 +7,38 @@ import org.json.JSONObject
 internal class PersonaLabRepository(private val file: File, private val protection: PromptBodyProtection) {
     private val path = file.absolutePath
     private val binding = "project-beta-persona-lab-v1:${file.name}".toByteArray()
+    private val terminal = File(file.path + ".completed")
+    private val terminalBinding = binding + ":SSE-terminal".toByteArray()
 
     fun read(): LabWorkspace = synchronized(lock) { readLocal() }
 
-    fun recover(): LabWorkspace = edit { workspace ->
+    fun recover(): LabWorkspace = synchronized(lock) {
+        recoverTerminal()
+        edit { workspace ->
         workspace.copy(runs = workspace.runs.map { run ->
             val interrupted = run.attempts.any { it.status == LabStatus.InFlight && flights[path] != it.id }
-            if (!interrupted) run else run.copy(state = LabRunState.Paused, attempts = run.attempts.map { row ->
+            if (!interrupted) run else run.copy(state = LabRunState.Paused, dispatch = LabDispatch(LabDispatchStep.Incomplete), attempts = run.attempts.map { row ->
                 if (row.status == LabStatus.InFlight) row.copy(status = LabStatus.Uncertain) else row
             })
         })
+        }
+    }
+
+    private fun recoverTerminal() {
+        if (!terminal.exists()) return
+        check(terminal.length() in 28..LabStoreLimit)
+        val plain = protection.open(terminal.readBytes(), terminalBinding)
+        val receipt = try { JSONObject(plain.toString(Charsets.UTF_8)) } finally { plain.fill(0) }
+        val id = UUID.fromString(receipt.getString("attempt"))
+        update(UUID.fromString(receipt.getString("run"))) { run ->
+            val row = run.attempts.single { it.id == id }
+            if (row.status == LabStatus.Completed) run else run.changeAttempt(id) {
+                check(it.request != null)
+                it.copy(status = LabStatus.Completed, reply = receipt.getString("reply"),
+                    snapshot = receipt.getJSONObject("snapshot").decodePromptSnapshot(), elapsed = receipt.getLong("elapsed"), bodyWritten = true)
+            }.copy(dispatch = LabDispatch(LabDispatchStep.Completed))
+        }
+        terminal.delete()
     }
 
     fun applyImport(input: LabImport): LabWorkspace = edit { current ->
@@ -28,11 +50,16 @@ internal class PersonaLabRepository(private val file: File, private val protecti
         })
     }
 
+    fun installD1(versions: List<LabVersion>): LabWorkspace = edit { current ->
+        val known = current.versions.map(LabVersion::id).toSet()
+        current.copy(versions = current.versions + versions.filterNot { it.id in known })
+    }
+
     fun start(roles: Set<UUID>, scenes: Set<String>, settings: LabSettings): LabExperiment {
         val id = UUID.randomUUID()
         return edit { current ->
             require(current.runs.size < 12) { "最多保存 12 个冻结实验" }
-            val versions = current.versions.filter { it.id in roles }
+            val versions = current.versions.filter { it.id in roles && !it.archived }
             val cases = current.scenes.filter { it.id in scenes }
             require(versions.size == roles.size && versions.size in 1..6 && cases.size == scenes.size && cases.isNotEmpty()) {
                 "请选择 1–6 个角色和至少一个场景"
@@ -53,18 +80,31 @@ internal class PersonaLabRepository(private val file: File, private val protecti
         run.copy(pilotApproved = true)
     }
 
-    fun claim(id: UUID, expected: LabSlot, retry: Boolean): Pair<LabExperiment, LabAttempt> = synchronized(lock) {
-        check(flights[path] == null) { "已有一轮请求正在处理" }
-        val row = LabAttempt(UUID.randomUUID(), expected, System.currentTimeMillis(), LabStatus.InFlight)
-        val run = update(id) { run ->
-            check(run.state == LabRunState.Ready && run.next == expected) { "实验状态已改变，请重新确认" }
-            val earlier = run.recentAttempt(expected)
-            check(if (retry) earlier?.status in setOf(LabStatus.Failed, LabStatus.Uncertain) else earlier == null) {
-                "失败或不确定的轮次须由用户明确重试"
-            }
-            check(run.attempts.size < 240) { "本实验达到尝试记录上限" }
-            run.copy(attempts = run.attempts + row)
-        }.runs.single { it.id == id }
+    fun requestConfirmation(id: UUID, slot: LabSlot, retry: Boolean): LabSendTicket = synchronized(lock) {
+        if (flights[path] != null) throw LabDispatchRejected(LabDispatchStep.Busy)
+        val ticket = LabSendTicket(UUID.randomUUID(), id, slot, retry)
+        update(id) { run ->
+            checkQueue(run, ticket)
+            run.copy(dispatch = LabDispatch(LabDispatchStep.AwaitingConfirmation, confirmation = ticket.id))
+        }
+        ticket
+    }
+
+    fun noteDispatch(id: UUID, step: LabDispatchStep, ticket: LabSendTicket? = null): LabWorkspace = update(id) { run ->
+        val activeFlight = run.attempts.any { it.id == flights[path] }
+        if (activeFlight || (ticket != null && run.dispatch?.confirmation != ticket.id)) run
+        else run.copy(dispatch = LabDispatch(step))
+    }
+
+    fun claim(ticket: LabSendTicket): Pair<LabExperiment, LabAttempt> = synchronized(lock) {
+        recoverTerminal()
+        if (flights[path] != null) throw LabDispatchRejected(LabDispatchStep.Busy)
+        val row = LabAttempt(UUID.randomUUID(), ticket.slot, System.currentTimeMillis(), LabStatus.InFlight)
+        val run = update(ticket.runId) { run ->
+            if (run.dispatch?.confirmation != ticket.id) throw LabDispatchRejected(LabDispatchStep.QueueChanged)
+            checkQueue(run, ticket)
+            run.copy(attempts = run.attempts + row, dispatch = LabDispatch(LabDispatchStep.Preparing))
+        }.runs.single { it.id == ticket.runId }
         flights[path] = row.id
         run to row
     }
@@ -72,20 +112,38 @@ internal class PersonaLabRepository(private val file: File, private val protecti
     fun recordWire(runId: UUID, id: UUID, wire: JSONObject, snapshot: ReplyPromptSnapshot) = update(runId) { run ->
         check(flights[path] == id && run.state == LabRunState.Ready)
         run.changeAttempt(id) { row -> row.copy(request = wire, snapshot = snapshot) }
+            .copy(dispatch = LabDispatch(LabDispatchStep.Connecting))
     }
 
-    fun finish(runId: UUID, id: UUID, status: LabStatus, reply: String?, snapshot: ReplyPromptSnapshot?, elapsed: Long): LabWorkspace = synchronized(lock) {
+    fun finish(runId: UUID, id: UUID, status: LabStatus, reply: String?, snapshot: ReplyPromptSnapshot?, elapsed: Long,
+        step: LabDispatchStep, bodyWritten: Boolean, requiredTokens: Int? = null): LabWorkspace = synchronized(lock) {
         try {
             check(flights[path] == id && status != LabStatus.InFlight)
-            update(runId) { run ->
+            if (status == LabStatus.Completed) {
+                val replyBytes = JSONObject().put("attempt", id.toString()).put("run", runId.toString()).put("elapsed", elapsed)
+                    .put("reply", checkNotNull(reply)).put("snapshot", checkNotNull(snapshot).encodePromptSnapshot()).toString().toByteArray()
+                try { writeDialogueLocalFile(terminal, protection.seal(replyBytes, terminalBinding), LabStoreLimit) }
+                finally { replyBytes.fill(0) }
+            }
+            val saved = update(runId) { run ->
                 val changed = run.changeAttempt(id) { row ->
                     check(status != LabStatus.Completed || row.request != null && snapshot != null && reply != null)
-                    row.copy(snapshot = snapshot ?: row.snapshot, status = status, reply = reply, elapsed = elapsed)
-                }
+                    row.copy(snapshot = snapshot ?: row.snapshot, status = status, reply = reply, elapsed = elapsed, bodyWritten = bodyWritten)
+                }.copy(dispatch = LabDispatch(step, requiredTokens = requiredTokens))
                 if (status == LabStatus.Completed || changed.state == LabRunState.Cancelled) changed else changed.copy(state = LabRunState.Paused)
             }
+            if (status == LabStatus.Completed) terminal.delete()
+            saved
         } finally {
             if (flights[path] == id) flights.remove(path)
+        }
+    }
+
+    private fun checkQueue(run: LabExperiment, ticket: LabSendTicket) {
+        val earlier = run.recentAttempt(ticket.slot)
+        val mayTry = if (ticket.retry) earlier?.status in setOf(LabStatus.Failed, LabStatus.Uncertain) else earlier == null
+        if (run.state != LabRunState.Ready || run.next != ticket.slot || !mayTry || run.attempts.size >= 240) {
+            throw LabDispatchRejected(LabDispatchStep.QueueChanged)
         }
     }
 

@@ -21,12 +21,19 @@ internal object LabText {
     fun accepts(text: String) = redact(text) == text && text.none { it.isISOControl() && it !in "\n\r\t" }
 }
 
-internal data class LabVersion(val id: UUID, val label: String, val pack: SafeRolePack) {
+internal data class LabVersion(val id: UUID, val label: String, val pack: SafeRolePack,
+    val archived: Boolean = Regex("^(A1|B1|C1)(?:$|[-_ ·])").containsMatchIn(label),
+    val exactSource: Boolean = false,
+) {
     init { require(label.isNotBlank() && label.length <= 64 && LabText.accepts(label)) { "角色名称无效" } }
-    fun role() = SafeRoleVersion(id, 0, pack)
+    fun role() = SafeRoleVersion(id, 0, pack, exactSource)
     fun json() = JSONObject().put("id", id.toString()).put("label", label).put("pack", pack.packageJson())
+        .put("archived", archived).put("exactSource", exactSource)
     companion object {
-        fun from(row: JSONObject) = LabVersion(row.uuid("id"), row.getString("label"), SafeRolePack.fromJson(row.getJSONObject("pack")))
+        fun from(row: JSONObject): LabVersion {
+            val parsed = LabVersion(row.uuid("id"), row.getString("label"), SafeRolePack.fromJson(row.getJSONObject("pack")))
+            return parsed.copy(archived = row.optBoolean("archived", parsed.archived), exactSource = row.optBoolean("exactSource"))
+        }
     }
 }
 
@@ -96,14 +103,15 @@ internal enum class LabStatus { InFlight, Uncertain, Failed, Blocked, Completed 
 internal data class LabAttempt(
     val id: UUID, val slot: LabSlot, val started: Long, val status: LabStatus,
     val request: JSONObject? = null, val snapshot: ReplyPromptSnapshot? = null,
-    val reply: String? = null, val elapsed: Long? = null,
+    val reply: String? = null, val elapsed: Long? = null, val bodyWritten: Boolean? = null,
 ) {
     fun json() = JSONObject().put("id", id.toString()).put("slot", slot.json()).put("started", started).put("status", status.name)
         .put("request", request).put("snapshot", snapshot?.encodePromptSnapshot()).put("reply", reply).put("elapsed", elapsed)
+        .put("bodyWritten", bodyWritten)
     companion object {
         fun from(row: JSONObject) = LabAttempt(row.uuid("id"), LabSlot.from(row.getJSONObject("slot")), row.getLong("started"),
             LabStatus.valueOf(row.getString("status")), row.optJSONObject("request"), row.optJSONObject("snapshot")?.decodePromptSnapshot(),
-            row.opt("reply") as? String, (row.opt("elapsed") as? Number)?.toLong())
+            row.opt("reply") as? String, (row.opt("elapsed") as? Number)?.toLong(), row.opt("bodyWritten") as? Boolean)
     }
 }
 
@@ -112,6 +120,7 @@ internal data class LabExperiment(
     val id: UUID, val created: Long, val roles: List<LabVersion>, val scenes: List<LabScene>, val settings: LabSettings,
     val pilot: Boolean, val pilotApproved: Boolean = false, val state: LabRunState = LabRunState.Ready,
     val attempts: List<LabAttempt> = emptyList(), val reviews: List<LabHumanReview> = emptyList(),
+    val dispatch: LabDispatch? = null,
 ) {
     val allSlots get() = scenes.flatMap { scene -> roles.flatMap { role -> scene.turns.indices.map { LabSlot(role.id, scene.id, it) } } }
     val allowedSlots get() = allSlots.filter { !pilot || pilotApproved || it.scene == "R01" }
@@ -124,12 +133,13 @@ internal data class LabExperiment(
         .put("mode", "fixed-user-turns").put("roles", JSONArray(roles.map(LabVersion::json))).put("scenes", JSONArray(scenes.map(LabScene::json)))
         .put("settings", settings.json()).put("pilot", pilot).put("pilotApproved", pilotApproved).put("state", state.name)
         .put("attempts", JSONArray(attempts.map(LabAttempt::json))).put("humanReviews", JSONArray(reviews.map(LabHumanReview::json)))
+        .put("dispatch", dispatch?.json())
     companion object {
         fun from(row: JSONObject) = LabExperiment(row.uuid("id"), row.getLong("created"),
             row.getJSONArray("roles").objects().map(LabVersion::from), row.getJSONArray("scenes").objects().map(LabScene::from),
             LabSettings.from(row.getJSONObject("settings")), row.getBoolean("pilot"), row.getBoolean("pilotApproved"),
             LabRunState.valueOf(row.getString("state")), row.getJSONArray("attempts").objects().map(LabAttempt::from),
-            row.getJSONArray("humanReviews").objects().map(LabHumanReview::from))
+            row.getJSONArray("humanReviews").objects().map(LabHumanReview::from), row.optJSONObject("dispatch")?.let(LabDispatch::from))
     }
 }
 

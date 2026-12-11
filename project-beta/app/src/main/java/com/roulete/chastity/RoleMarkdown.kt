@@ -3,8 +3,8 @@ package com.roulete.chastity
 import java.text.Normalizer
 import java.util.Locale
 
-internal const val RoleMarkdownModuleLimit = 2400
-internal const val RoleMarkdownPackTokens = 6000
+internal const val RoleMarkdownModuleLimit = 12000
+internal const val RoleMarkdownPackTokens = 28000
 internal const val UserRoleMarkdownLabel = "$RurikoChatPack/local-markdown"
 
 internal fun roleMarkdownPath(module: RurikoV4TextModule): String = when (module) {

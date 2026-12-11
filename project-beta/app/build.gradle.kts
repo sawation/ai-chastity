@@ -6,6 +6,7 @@ plugins {
 }
 
 val siwcPreview = providers.gradleProperty("siwcPreview").map(String::toBoolean).orElse(false)
+val privateD1Assets = providers.gradleProperty("privateD1Assets").orNull?.let(::file)
 
 android {
     namespace = "com.roulete.chastity"
@@ -15,10 +16,15 @@ android {
         applicationId = "com.roulete.chastity"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
+        versionCode = 5
         versionName = "0.1.3"
         manifestPlaceholders["launcherLabel"] = "@string/app_name"
         buildConfigField("boolean", "ENABLE_DEBUG_TOOLS", "false")
+    }
+
+    if (privateD1Assets != null) {
+        check(privateD1Assets.canonicalFile.isDirectory && !privateD1Assets.canonicalFile.toPath().startsWith(rootDir.canonicalFile.toPath()))
+        sourceSets.getByName("debug").assets.srcDir(privateD1Assets)
     }
 
     lint {

@@ -29,6 +29,8 @@ internal class RurikoSkillRouter private constructor(
 ) {
     constructor(readAsset: (String) -> String) : this(null, false, readAsset)
 
+    val exactSource: Boolean get() = workingCopy?.exactSource == true
+
     val usesLocalMarkdown: Boolean get() = workingCopy?.pack?.markdown != null
 
     val versionLabel: String get() = when {
@@ -42,7 +44,7 @@ internal class RurikoSkillRouter private constructor(
     fun withReviewedOriginal(enabled: Boolean): RurikoSkillRouter = RurikoSkillRouter(workingCopy, enabled, readAsset)
 
     fun provenance(module: RurikoV4TextModule): String = when {
-        usesLocalDocument(module) -> "${roleMarkdownPath(module)} · 本机用户版本"
+        usesLocalDocument(module) -> "${roleMarkdownPath(module)} · ${if (exactSource) "D1 原文" else "本机用户版本"}"
         reviewedOriginal && RurikoReviewedOriginal.hasSource(module) -> "${module.reviewedSource} · 校验原稿选段"
         module == RurikoV4TextModule.SocialIntent -> "项目社交意图（原包无独立文件）"
         else -> "${module.reviewedSource} · 项目安全投影"
@@ -81,7 +83,7 @@ internal class RurikoSkillRouter private constructor(
         val local = workingCopy?.pack?.markdown
         if (local != null && module in requiredModules) {
             val body = local[module] ?: throw PersonaConfigurationException("${roleMarkdownPath(module)} 缺少本机正文")
-            return withStyle(module, body)
+            return if (exactSource) body else withStyle(module, body)
         }
         return loadBuiltIn(module)?.let { withStyle(module, it) }
     }
@@ -141,7 +143,7 @@ internal object RurikoExampleRetriever {
     }
 }
 
-internal fun isKnownRurikoPack(label: String): Boolean = listOf(RurikoChatPack, RurikoReviewedOriginal.label, UserRoleMarkdownLabel).any { base ->
+internal fun isKnownRurikoPack(label: String): Boolean = listOf(RurikoChatPack, RurikoReviewedOriginal.label, UserRoleMarkdownLabel, "$RurikoChatPack/d1-source").any { base ->
     label == base || (label.startsWith("$base/") && runCatching {
         val id = label.removePrefix("$base/")
         java.util.UUID.fromString(id).toString() == id

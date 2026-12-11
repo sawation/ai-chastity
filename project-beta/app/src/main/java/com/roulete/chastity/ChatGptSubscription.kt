@@ -235,6 +235,7 @@ internal object ChatGptSubscription {
         capture: PromptRequestCapture? = null,
         expectedScope: String? = chatScope(context),
         maySend: () -> Boolean = { true },
+        onAuthorizationUnavailable: () -> Unit = {},
         beforeSend: suspend () -> Unit,
     ): DialogueTextEndpoint {
         val selected = lazy { bitmaps.map { it.scaledForUpload() } }
@@ -245,7 +246,7 @@ internal object ChatGptSubscription {
             capture = capture,
         ) { body ->
             beforeSend()
-            sendCompletion(context, model, body, capture) { check(maySend() && chatScope(context) == expectedScope) }
+            sendCompletion(context, model, body, capture, onAuthorizationUnavailable) { check(maySend() && chatScope(context) == expectedScope) }
         }
     }
 
@@ -253,16 +254,20 @@ internal object ChatGptSubscription {
         sendCompletion(context, model, SiwcResponses.request(model, effort, content).toString().toByteArray(Charsets.UTF_8))
 
     private fun sendCompletion(context: Context, model: String, body: ByteArray, capture: PromptRequestCapture? = null,
+        onAuthorizationUnavailable: () -> Unit = {},
         checkScope: () -> Unit = {}): String {
         if (!confirmed(context)) throw IllegalStateException("先在设置里确认会使用 ChatGPT 订阅额度。")
         if (model.isBlank()) throw IllegalStateException("先在设置里选择 ChatGPT 模型。")
         checkScope()
-        val access = accessToken(context)
+        val access = try { accessToken(context) }
+        catch (failure: Exception) { onAuthorizationUnavailable(); throw failure }
         checkScope()
         val response = send(
             "$Resource/responses", "POST", body,
             "application/json", access, "text/event-stream",
-            readSuccess = { reader -> SiwcResponses.read(reader) { capture?.completedUsage(it) } },
+            readSuccess = { reader -> SiwcResponses.read(reader, { capture?.completedUsage(it) }) { reply, usage ->
+                capture?.streamCompleted(reply, usage)
+            } },
             afterBody = { capture?.bodyWritten() },
             onStatus = { capture?.httpStatus(it) },
         )

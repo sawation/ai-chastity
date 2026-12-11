@@ -139,8 +139,12 @@ internal data class SafeRolePack(
     }
 }
 
-internal data class SafeRoleVersion(val id: UUID, val at: Long, val pack: SafeRolePack) {
-    val label: String get() = "${if (pack.markdown == null) RurikoChatPack else UserRoleMarkdownLabel}/$id"
+internal data class SafeRoleVersion(val id: UUID, val at: Long, val pack: SafeRolePack, val exactSource: Boolean = false) {
+    val label: String get() = "${when {
+        exactSource -> "$RurikoChatPack/d1-source"
+        pack.markdown != null -> UserRoleMarkdownLabel
+        else -> RurikoChatPack
+    }}/$id"
 }
 
 internal data class SafeRoleDiff(val before: List<String>, val after: List<String>)

@@ -189,6 +189,8 @@ internal class UnifiedChat(
             } else selectedPersona
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (invalid: PersonaConfigurationException) {
+            return UnifiedChatResult.Rejected("角色配置无法加载：${invalid.asset}。本次未发送。")
         } catch (invalid: RoleMarkdownException) {
             return UnifiedChatResult.Rejected("角色配置无法加载：${invalid.detail}。本次未发送。")
         } catch (_: Exception) {

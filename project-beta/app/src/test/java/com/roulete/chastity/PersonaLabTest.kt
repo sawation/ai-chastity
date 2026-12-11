@@ -39,7 +39,7 @@ class PersonaLabTest {
         suspend fun drive(expected: LabExperiment): LabExperiment {
             val next = checkNotNull(expected.next)
             val runner = PersonaLabRunner(scope, chat)
-            val result = runner.sendOne(expected.id, next, false, { true }) { locked, capture ->
+            val result = runner.sendOne(scope.requestConfirmation(expected.id, next, false), { null }) { locked, capture ->
                 assertEquals(settings, locked)
                 SiwcResponses.dialogueEndpoint(locked.model, locked.effort, capture = capture) { bytes ->
                     val wire = JSONObject(bytes.toString(Charsets.UTF_8))
@@ -115,19 +115,19 @@ class PersonaLabTest {
             }
         }
         val early = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"SENTINEL_PARTIAL\"}\n\n"
-        val uncertain = runner.sendOne(run.id, first, false, { true }, response(200, early)).runs.single()
+        val uncertain = runner.sendOne(repo.requestConfirmation(run.id, first, false), { null }, endpoint = response(200, early)).runs.single()
         assertEquals(LabStatus.Uncertain, uncertain.attempts.single().status)
         assertNull(uncertain.attempts.single().reply)
         assertEquals(LabRunState.Paused, uncertain.state)
         repo.setState(run.id, LabRunState.Ready)
-        assertThrows(IllegalStateException::class.java) { repo.claim(run.id, first, retry = false) }
-        val limited = runner.sendOne(run.id, first, true, { true }, response(429, early)).runs.single()
+        assertThrows(IllegalStateException::class.java) { repo.requestConfirmation(run.id, first, retry = false) }
+        val limited = runner.sendOne(repo.requestConfirmation(run.id, first, true), { null }, endpoint = response(429, early)).runs.single()
         assertEquals(LabStatus.Failed, limited.attempts.last().status)
         assertEquals(429, limited.attempts.last().snapshot?.httpStatus)
         assertEquals(LabRunState.Paused, limited.state)
         repo.setState(run.id, LabRunState.Ready)
-        assertEquals(1, runner.sendOne(run.id, first, true, { true }, response(200, completedStream())).runs.single().completed.size)
-        assertThrows(IllegalStateException::class.java) { PersonaLabRepository(durable, protection).claim(run.id, first, retry = true) }
+        assertEquals(1, runner.sendOne(repo.requestConfirmation(run.id, first, true), { null }, endpoint = response(200, completedStream())).runs.single().completed.size)
+        assertThrows(IllegalStateException::class.java) { PersonaLabRepository(durable, protection).requestConfirmation(run.id, first, retry = true) }
         assertEquals(3, callbacks)
         val second = checkNotNull(repo.read().runs.single().next)
         val base = repo.read()
@@ -168,11 +168,11 @@ class PersonaLabTest {
                 capture.bodyWritten()
                 throw CancellationException("foreground lost")
             }
-        try { runner.sendOne(run.id, slot, false, { false }, ::endpoint); fail("background should be rejected") }
+        try { runner.sendOne(repo.requestConfirmation(run.id, slot, false), { LabDispatchStep.ForegroundRequired }, endpoint = ::endpoint); fail("background should be rejected") }
         catch (_: IllegalStateException) { }
         assertFalse(reached)
         assertTrue(repo.read().runs.single().attempts.isEmpty())
-        try { runner.sendOne(run.id, slot, false, { true }, ::endpoint); fail("cancellation should propagate") }
+        try { runner.sendOne(repo.requestConfirmation(run.id, slot, false), { null }, endpoint = ::endpoint); fail("cancellation should propagate") }
         catch (_: CancellationException) { }
         assertTrue(reached)
         val saved = PersonaLabRepository(durable, protection).recover().runs.single()

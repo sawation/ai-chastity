@@ -17,7 +17,7 @@ internal data class PromptWirePart(
 )
 internal data class PromptWireMessage(val role: PromptWireRole, val parts: List<PromptWirePart>, val atMillis: Long? = null)
 internal data class PromptImageSize(val width: Int, val height: Int)
-internal data class PromptUsage(val input: Int?, val output: Int?, val total: Int?)
+internal data class PromptUsage(val input: Int?, val output: Int?, val total: Int?, val reasoning: Int? = null)
 internal data class ReplyPromptKey(val conversationId: String, val messageId: String, val version: Int)
 internal data class ReplyPromptSnapshot(
     val requestId: UUID,
@@ -26,7 +26,7 @@ internal data class ReplyPromptSnapshot(
     val model: String?,
     val effort: String?,
     val pack: String?,
-    val limit: Int,
+    val limit: Int?,
     val httpStatus: Int?,
     val outcome: PromptWireOutcome,
     val usage: PromptUsage?,
@@ -61,6 +61,8 @@ internal class PromptRequestCapture(
     private val afterRequest: ((ReplyPromptSnapshot) -> Unit)? = null,
     private val capturePrivateText: Boolean = false,
     private val beforeProjection: ((ByteArray) -> Unit)? = null,
+    private val onBodyWritten: (() -> Unit)? = null,
+    private val onStreamCompleted: ((String, ReplyPromptSnapshot) -> Unit)? = null,
 ) {
     private var prepared: ReplyPromptSnapshot? = null
     private var committed: ReplyPromptSnapshot? = null
@@ -142,7 +144,7 @@ internal class PromptRequestCapture(
                 UUID.randomUUID(), 0, 0,
                 safeIdentifier(final.opt("model") as? String),
                 (final.optJSONObject("reasoning")?.opt("effort") as? String)?.takeIf { it in allowedEfforts },
-                diagnostics.personaVersion?.takeIf(::isKnownRurikoPack), diagnostics.characterLimit,
+                diagnostics.personaVersion?.takeIf(::isKnownRurikoPack), diagnostics.characterLimit.takeIf { diagnostics.inputTokenBudget == null },
                 null, PromptWireOutcome.Unfinished, null, order, skipped, diagnostics.inputTokenBudget,
                 diagnostics.outputTokenReserve, diagnostics.estimatedInputTokens,
             )
@@ -167,18 +169,27 @@ internal class PromptRequestCapture(
         committed = projected.copy(sentAt = journalEntry?.sentAt ?: clock())
         prepared = null
         if (journalEntry == null) startedNanos = ticker()
+        onBodyWritten?.invoke()
     }
 
     fun httpStatus(value: Int) { if (value in 100..599) status = value }
     fun completedUsage(value: PromptUsage?) { usage = value }
 
-    fun finish(outcome: PromptWireOutcome) {
-        val completed = (committed ?: journalEntry)?.copy(
+    fun streamCompleted(reply: String, value: PromptUsage?) {
+        usage = value
+        val final = projectOutcome(PromptWireOutcome.Completed)
+        if (final?.httpStatus?.let { it in 200..299 } == true && committed != null) onStreamCompleted?.invoke(reply, final)
+    }
+
+    private fun projectOutcome(outcome: PromptWireOutcome): ReplyPromptSnapshot? = (committed ?: journalEntry)?.copy(
             elapsedMillis = ((ticker() - startedNanos) / 1_000_000).coerceAtLeast(0),
             httpStatus = status,
             outcome = if (status?.let { it !in 200..299 } == true) PromptWireOutcome.HttpFailure else outcome,
             usage = usage,
         )
+
+    fun finish(outcome: PromptWireOutcome) {
+        val completed = projectOutcome(outcome)
         snapshot = completed
         if (journalEntry != null && completed != null) {
             storageFailed = runCatching { afterRequest?.invoke(completed) }.isFailure
@@ -232,8 +243,10 @@ internal fun JSONObject.promptUsage(): PromptUsage? {
     fun count(field: String): Int? = opt(field).let { value ->
         (value as? Number)?.toDouble()?.takeIf { it >= 0 && it <= Int.MAX_VALUE && it % 1 == 0.0 }?.toInt()
     }
-    val value = PromptUsage(count("input_tokens"), count("output_tokens"), count("total_tokens"))
-    return value.takeIf { it.input != null || it.output != null || it.total != null }
+    val reasoning = optJSONObject("output_tokens_details")?.opt("reasoning_tokens") as? Number
+    val value = PromptUsage(count("input_tokens"), count("output_tokens"), count("total_tokens"),
+        reasoning?.toDouble()?.takeIf { it >= 0 && it <= Int.MAX_VALUE && it % 1 == 0.0 }?.toInt())
+    return value.takeIf { it.input != null || it.output != null || it.total != null || it.reasoning != null }
 }
 
 internal fun redactPromptPreview(text: String): String = text.trimStart('\n').lineSequence().joinToString("\n") { line ->
@@ -247,7 +260,7 @@ internal fun ReplyPromptSnapshot.encodePromptSnapshot(): JSONObject = JSONObject
     .put("model", model)
     .put("effort", effort)
     .put("pack", pack)
-    .put("limit", limit)
+    .put("legacyCharacterLimit", limit?.takeIf { tokenLimit == null })
     .put("tokenLimit", tokenLimit)
     .put("outputReserve", outputReserve)
     .put("inputEstimate", inputEstimate)
@@ -255,6 +268,7 @@ internal fun ReplyPromptSnapshot.encodePromptSnapshot(): JSONObject = JSONObject
     .put("result", outcome.name)
     .put("usage", usage?.let {
         JSONObject().put("input_tokens", it.input).put("output_tokens", it.output).put("total_tokens", it.total)
+            .put("output_tokens_details", it.reasoning?.let { reason -> JSONObject().put("reasoning_tokens", reason) })
     })
     .put("messages", JSONArray(messages.map { message ->
         JSONObject().put("role", message.role.name).put("chatAt", message.atMillis).put("parts", JSONArray(message.parts.map { part ->
@@ -267,7 +281,8 @@ internal fun ReplyPromptSnapshot.encodePromptSnapshot(): JSONObject = JSONObject
 internal fun JSONObject.decodePromptSnapshot(): ReplyPromptSnapshot = ReplyPromptSnapshot(
     UUID.fromString(getString("request")), getLong("sent"), getLong("elapsed"),
     safeIdentifier(opt("model") as? String), (opt("effort") as? String)?.takeIf { it in allowedEfforts },
-    (opt("pack") as? String)?.takeIf(::isKnownRurikoPack), getInt("limit"), (opt("status") as? Number)?.toInt(),
+    (opt("pack") as? String)?.takeIf(::isKnownRurikoPack),
+    ((opt("legacyCharacterLimit") ?: opt("limit")) as? Number)?.toInt()?.takeIf { !has("tokenLimit") }, (opt("status") as? Number)?.toInt(),
     PromptWireOutcome.valueOf(getString("result")), optJSONObject("usage")?.promptUsage(),
     getJSONArray("messages").objects(122).map { message ->
         PromptWireMessage(PromptWireRole.valueOf(message.getString("role")), message.getJSONArray("parts").objects(40).map { part ->
@@ -385,10 +400,10 @@ private fun ReplyPromptSnapshot.reviewedText(allowLocalText: Boolean = false): S
     appendLine("请求 ${requestId}")
     appendLine("发送时间 ${java.time.Instant.ofEpochMilli(sentAt)} · ${elapsedMillis} 毫秒 · ${outcome.name}")
     appendLine("HTTP ${httpStatus ?: "未提供"} · 模型 ${model ?: "未捕获"} · 角色版本 ${pack ?: "未捕获"} · 推理级别 ${effort ?: "未捕获"}")
-    appendLine("预算 ${tokenLimit?.let { "$it 输入 tokens" } ?: "$limit 字符"} · 逐段估算 ${messages.sumOf { it.parts.sumOf(PromptWirePart::tokens) }} tokens")
+    appendLine("预算 ${tokenLimit?.let { "$it 输入 tokens" } ?: limit?.let { "$it 字符（旧版）" } ?: "未知"} · 逐段估算 ${messages.sumOf { it.parts.sumOf(PromptWirePart::tokens) }} tokens")
     if (inputEstimate != null) appendLine("组装估算 $inputEstimate tokens（含消息包装余量）")
     if (outputReserve != null) appendLine("本机输出预留 $outputReserve tokens · 服务上下文上限未验证，无服务端预留保证")
-    appendLine("实际 tokens · 输入 ${usage?.input ?: "未提供"} · 输出 ${usage?.output ?: "未提供"} · 合计 ${usage?.total ?: "未提供"}")
+    appendLine("实际 tokens · 输入 ${usage?.input ?: "未提供"} · 输出 ${usage?.output ?: "未提供"} · 推理 ${usage?.reasoning ?: "未提供"} · 合计 ${usage?.total ?: "未提供"}")
     messages.forEachIndexed { index, message ->
         appendLine()
         appendLine("${index + 1} · ${message.role.name.lowercase()}${message.atMillis?.let { " · ${java.time.Instant.ofEpochMilli(it)}" }.orEmpty()}")

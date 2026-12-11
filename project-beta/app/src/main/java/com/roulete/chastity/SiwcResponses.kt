@@ -4,6 +4,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 
+internal class SiwcIncompleteResponse : IllegalStateException("ChatGPT 生成的回复未完成，请重试。")
+internal class SiwcEmptyResponse : IllegalStateException("ChatGPT 没有返回可显示的文字。")
+
 internal object SiwcResponses {
     fun text(prompt: String): JSONObject = JSONObject().put("type", "input_text").put("text", prompt)
 
@@ -69,7 +72,9 @@ internal object SiwcResponses {
 
     fun read(reader: BufferedReader): String = read(reader) { }
 
-    fun read(reader: BufferedReader, onUsage: (PromptUsage?) -> Unit): String {
+    fun read(reader: BufferedReader, onUsage: (PromptUsage?) -> Unit): String = read(reader, onUsage) { _, _ -> }
+
+    fun read(reader: BufferedReader, onUsage: (PromptUsage?) -> Unit, onCompleted: (String, PromptUsage?) -> Unit): String {
         val data = StringBuilder()
         val deltas = StringBuilder()
         while (true) {
@@ -88,14 +93,21 @@ internal object SiwcResponses {
                 "response.completed" -> {
                     val response = event.getJSONObject("response")
                     val reply = replyText(response).ifBlank { deltas.toString() }
-                    onUsage(response.optJSONObject("usage")?.promptUsage())
-                    return reply.ifBlank { throw IllegalStateException("ChatGPT 没有返回可显示的文字。") }
+                    val usage = response.optJSONObject("usage")?.promptUsage()
+                    onUsage(usage)
+                    if (reply.isBlank()) throw SiwcEmptyResponse()
+                    onCompleted(reply, usage)
+                    return reply
                 }
                 "response.failed", "error" -> {
                     val error = event.optJSONObject("response") ?: event
+                    error.optJSONObject("usage")?.promptUsage()?.let(onUsage)
                     throw IllegalStateException(failure(null, error))
                 }
-                "response.incomplete" -> throw IllegalStateException("ChatGPT 生成的回复未完成，请重试。")
+                "response.incomplete" -> {
+                    event.optJSONObject("response")?.optJSONObject("usage")?.promptUsage()?.let(onUsage)
+                    throw SiwcIncompleteResponse()
+                }
             }
         }
         throw IllegalStateException("ChatGPT 回复连接提前结束，请重试。")
