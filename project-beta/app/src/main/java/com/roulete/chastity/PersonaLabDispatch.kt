@@ -31,11 +31,11 @@ internal enum class LabDispatchStep(val message: String) {
 internal class LabDispatchRejected(val step: LabDispatchStep) : IllegalStateException(step.message)
 
 internal data class LabDispatch(val step: LabDispatchStep, val at: Long = System.currentTimeMillis(), val confirmation: UUID? = null,
-    val requiredTokens: Int? = null) {
-    fun json() = JSONObject().put("step", step.name).put("at", at).put("confirmation", confirmation?.toString()).put("requiredTokens", requiredTokens)
+    val requiredTokens: Int? = null, val detail: String? = null) {
+    fun json() = JSONObject().put("step", step.name).put("at", at).put("confirmation", confirmation?.toString()).put("requiredTokens", requiredTokens).put("detail", detail)
     companion object {
         fun from(row: JSONObject) = LabDispatch(LabDispatchStep.valueOf(row.getString("step")), row.getLong("at"),
-            (row.opt("confirmation") as? String)?.let(UUID::fromString), (row.opt("requiredTokens") as? Number)?.toInt())
+            (row.opt("confirmation") as? String)?.let(UUID::fromString), (row.opt("requiredTokens") as? Number)?.toInt(), row.opt("detail") as? String)
     }
 }
 

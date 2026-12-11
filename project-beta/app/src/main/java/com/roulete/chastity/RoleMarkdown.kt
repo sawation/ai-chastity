@@ -40,6 +40,7 @@ internal object RoleMarkdown {
         required.forEach { module ->
             val text = documents.getValue(module)
             if (text.length > RoleMarkdownModuleLimit) throw RoleMarkdownException("${roleMarkdownPath(module)} 超过 $RoleMarkdownModuleLimit 字符")
+            if (!Charsets.UTF_8.newEncoder().canEncode(text)) throw RoleMarkdownException("${roleMarkdownPath(module)} 含无效 Unicode")
             text.lineSequence().forEachIndexed { index, line ->
                 val normalized = Normalizer.normalize(line, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
                 val compact = normalized.filter(Char::isLetterOrDigit)

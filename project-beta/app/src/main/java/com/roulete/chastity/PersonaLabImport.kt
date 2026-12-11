@@ -6,7 +6,9 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.zip.ZipFile
 
-internal data class LabImport(val versions: List<Pair<String, SafeRolePack>> = emptyList(), val scenes: List<LabScene> = emptyList())
+internal data class LabImport(val versions: List<Pair<String, SafeRolePack>> = emptyList(), val scenes: List<LabScene> = emptyList(),
+    val libraryVersions: List<LabVersion> = emptyList(),
+)
 
 internal fun InputStream.readLabText(): String {
     val bytes = readLabBytes(PersonaLabImportLimit)

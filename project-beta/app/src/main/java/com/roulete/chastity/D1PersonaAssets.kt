@@ -18,7 +18,7 @@ internal class D1PersonaAssets(private val readAsset: (String) -> String) {
             check(hash == manifest.getJSONObject("packs").getString(label))
             val pack = SafeRolePack.importPackage(raw)
             check(pack.markdown?.size == 7 && pack.lines.isEmpty() && pack.styles.isEmpty())
-            return LabVersion(UUID.nameUUIDFromBytes("d1:$hash".toByteArray()), label, pack, exactSource = true)
+            return LabVersion(UUID.nameUUIDFromBytes("d1:$hash".toByteArray()), label, pack, exactSource = true, origin = PersonaOrigin.OfficialD1).seal()
         } catch (invalid: RoleMarkdownException) {
             throw PersonaConfigurationException("$label · ${invalid.detail}")
         } catch (_: Exception) {

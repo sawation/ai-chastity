@@ -58,6 +58,9 @@ internal fun PersonaLabDialog(
     currentEffort: String,
     memorySource: (() -> List<RoleMemoryFact>)? = null,
     expressionSource: (suspend (String) -> List<DialogueStyleHint>)? = null,
+    libraryBase: PersonaLibraryBase? = null,
+    reviewBudget: (PersonaSelection) -> Int? = { null },
+    onOfficialChange: (LabWorkspace) -> Unit = {},
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current.applicationContext
@@ -67,10 +70,7 @@ internal fun PersonaLabDialog(
     var resumed by remember { mutableStateOf(foreground.get()) }
     val liveProgress = remember { MutableStateFlow<LabDispatchStep?>(null) }
     val currentProgress by liveProgress.collectAsState()
-    val repo = remember(accountScope) {
-        val localPartition = dialogueFingerprint("persona-lab-install-scope:${accountScope ?: "offline"}")
-        PersonaLabRepository(File(context.noBackupFilesDir, "persona-lab/$localPartition.bin"), PersonaLabDeviceProtection)
-    }
+    val repo = remember(context, accountScope) { personaLabRepository(context, accountScope) }
     val persona = remember(context) {
         RurikoSkillRouter { path -> context.assets.open(path).bufferedReader().use { it.readText() } }.withReviewedOriginal(true)
     }
@@ -102,6 +102,7 @@ internal fun PersonaLabDialog(
     var elapsedSeconds by remember(repo) { mutableIntStateOf(0) }
     var importKind by remember { mutableStateOf(LabFile.Role) }
     var editRole by remember { mutableStateOf<LabVersion?>(null) }
+    var showVersionLibrary by remember { mutableStateOf(false) }
     var confirm by remember(repo) { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     var sendTicket by remember(repo) { mutableStateOf<LabSendTicket?>(null) }
     var inspect by remember(repo) { mutableStateOf<LabAttempt?>(null) }
@@ -114,7 +115,7 @@ internal fun PersonaLabDialog(
         options = draft.settings.context ?: LabContextOptions(legacyExamples = draft.settings.examples)
         planMode = draft.mode; repeats = draft.repeats; order = draft.order; turnLimit = draft.turnLimit; freeInput = draft.freeInput
     }
-    val roleChoices = (retainedRoles + workspace?.versions.orEmpty()).distinctBy(LabVersion::id)
+    val roleChoices = (workspace?.versions.orEmpty() + retainedRoles).distinctBy(LabVersion::id)
     val sceneChoices = (retainedScenes + workspace?.scenes.orEmpty()).distinctBy(LabScene::id)
     fun settingsDraft() = LabSettings(model, effort, tokens.toIntOrNull() ?: 0, options.legacyExamples, options)
     fun activeDraft() = LabPlanDraft(roleChoices.filter { it.id in roles }, sceneChoices.filter { it.id in scenes }, settingsDraft(),
@@ -149,7 +150,8 @@ internal fun PersonaLabDialog(
         try {
             workspace = withContext(Dispatchers.IO) {
                 val current = repo.recover()
-                if (!d1.present()) current else try { repo.installD1(d1.versions()) }
+                if (libraryBase != null) repo.installCatalog(libraryBase.seeds)
+                else if (!d1.present()) current else try { repo.installD1(d1.versions()) }
                 catch (invalid: PersonaConfigurationException) {
                     withContext(Dispatchers.Main) { notice = invalid.asset }
                     current
@@ -176,9 +178,7 @@ internal fun PersonaLabDialog(
     val imports = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) operation {
             val imported = loadExperimentDocument(context, uri, importKind)
-            repo.applyImport(imported.copy(versions = imported.versions.map { (label, pack) ->
-                label to if (pack.markdown != null) pack else pack.copy(markdown = persona.required().toMap())
-            }))
+            repo.applyImport(imported)
         }
     }
     val exportText = rememberReviewedDocumentExport(context) { saved -> notice = if (saved) "文件已导出。" else "无法导出文件。" }
@@ -212,13 +212,13 @@ internal fun PersonaLabDialog(
     )
 
     fun showDraftPreviews(allD1: Boolean) {
-        val candidates = if (allD1) D1PersonaAssets.names.mapNotNull { label -> roleChoices.firstOrNull { it.exactSource && it.label == label } }
+        val candidates = if (allD1) libraryBase?.seeds.orEmpty().filter { it.exactSource }.mapNotNull { seed -> roleChoices.firstOrNull { it.id == seed.id } }
             else roleChoices.filter { it.id in roles }
         if (candidates.isEmpty() || allD1 && candidates.size != 3) { notice = "请先选择角色或打开包含三版 D1 的私有 APK。"; return }
         val settings = runCatching(::settingsDraft).getOrElse { notice = "请检查模型、推理和预算。"; return }
         val input = probe()
         operation {
-            val result = candidates.map { previewPrompt(assembler, input, emptyList(), it, settings) }
+            val result = candidates.map { previewPrompt(assembler, input, emptyList(), it.seal(), settings) }
             withContext(Dispatchers.Main) { previews = result }
             repo.read()
         }
@@ -303,13 +303,20 @@ internal fun PersonaLabDialog(
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } })
         return
     }
+    if (showVersionLibrary && libraryBase != null) {
+        PersonaVersionLibraryDialog(repo, libraryBase, { SafeRolePack(markdown = persona.required().toMap()) },
+            persona::resolveLegacyDraft, reviewBudget, { accountScope == null || ChatGptSubscription.chatScope(context) == accountScope },
+            onChange = { workspace = it; onOfficialChange(it) }, onClose = { showVersionLibrary = false })
+        return
+    }
     if (previews.isNotEmpty()) {
         LabPreviewDialog(previews, onClose = { previews = emptyList() }, onExport = exportText)
         return
     }
     editRole?.let { version ->
         LabRoleEditor(version, onClose = { editRole = null }, onlyDraft = { label, pack ->
-            val temporary = LabVersion(UUID.randomUUID(), label, pack, archived = false)
+            val temporary = LabVersion(UUID.randomUUID(), label, pack, archived = false, at = System.currentTimeMillis(),
+                origin = PersonaOrigin.Draft, parent = version.id.takeIf { id -> workspace?.versions.orEmpty().any { it.id == id } }).seal()
             retainedRoles = retainedRoles.filterNot { it.id == version.id } + temporary
             roles = roles - version.id + temporary.id
             editRole = null
@@ -318,7 +325,7 @@ internal fun PersonaLabDialog(
             exportText(ReviewedDocument(ReviewedDocumentType.Json, "persona-role.json", pack.packageJson().toString(2)))
         }) { label, pack ->
             editRole = null
-            operation { repo.applyImport(LabImport(versions = listOf(label to pack))) }
+            operation { repo.saveVersion(version.id.takeIf { id -> repo.read().versions.any { it.id == id } }, label, pack, "") }
         }
         return
     }
@@ -329,7 +336,7 @@ internal fun PersonaLabDialog(
         return
     }
 
-    AlertDialog(onDismissRequest = { val ticket = sendTicket; if (ticket != null) dismissSend(ticket) else if (!busy) onClose() }, properties = secureLabDialog, title = { Text("Persona Lab V2.0") },
+    AlertDialog(onDismissRequest = { val ticket = sendTicket; if (ticket != null) dismissSend(ticket) else if (!busy) onClose() }, properties = secureLabDialog, title = { Text("Persona Lab V2.2") },
         text = {
             val scroll = key(page) { rememberScrollState() }
             Column(Modifier.heightIn(max = 540.dp).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -340,6 +347,7 @@ internal fun PersonaLabDialog(
                 if (busy) Text(if (liveJob != null) "本轮处理中 · ${elapsedSeconds} 秒" else "正在处理…")
                 if (page == LabPage.Compare) {
                     (currentProgress ?: active?.dispatch?.step)?.let { Text(it.message) }
+                    active?.dispatch?.detail?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
                 sendTicket?.let { ticket -> active?.takeIf { it.id == ticket.runId }?.let { run ->
                     Text("待确认 ${run.persona(ticket.slot).label} · ${ticket.slot.scene} 第 ${ticket.slot.turn + 1} 轮 · 第 ${ticket.slot.repeat + 1} 次" +
@@ -361,6 +369,7 @@ internal fun PersonaLabDialog(
                                 }) { Text(label) }
                             }
                         }
+                        TextButton(enabled = !busy && libraryBase != null, onClick = { showVersionLibrary = true }) { Text("角色版本库") }
                         TextButton(enabled = !busy, onClick = {
                             try { editRole = LabVersion(UUID.randomUUID(), "新角色", SafeRolePack(markdown = persona.required().toMap())) }
                             catch (_: Exception) { notice = "无法读取内置安全角色模板。" }
@@ -369,7 +378,7 @@ internal fun PersonaLabDialog(
                         roleChoices.filter { !it.archived || it.id in roles }.forEach { item ->
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 FilterChip(item.id in roles, { roles = if (item.id in roles) roles - item.id else roles + item.id }, { Text(item.label + if (item.archived) "（归档）" else "") }, enabled = !busy)
-                                TextButton(enabled = !busy && !item.archived, onClick = { editRole = item }) { Text("查看／另存") }
+                                TextButton(enabled = !busy && !item.archived && item.pack.markdown != null, onClick = { editRole = item }) { Text("查看／另存") }
                             }
                         }
                         if (roles.size >= 2) {
@@ -452,8 +461,10 @@ internal fun PersonaLabDialog(
                         Text("已计划 $planned 次请求。角色 ${roles.size} 个 · ${if (planMode == LabMode.Fixed) "场景 ${scenes.size} 个、重复 $repeats 次" else "自由输入"}。每次发送都需重新确认。")
                         TextButton(enabled = !busy, onClick = {
                             if (!validBudget) { notice = "预算无效：请输入 2,000–32,000。"; return@TextButton }
-                            val locked = runCatching(::activeDraft).getOrElse {
-                                notice = "模型、预算或草稿输入无效。"
+                            val locked = runCatching {
+                                activeDraft().let { draft -> draft.copy(roles = draft.roles.map(LabVersion::seal)) }
+                            }.getOrElse {
+                                notice = it.message ?: "模型、预算或草稿输入无效。"
                                 return@TextButton
                             }
                             if (locked.roles.isEmpty() || (locked.mode == LabMode.Fixed && locked.scenes.isEmpty())) {
@@ -533,6 +544,7 @@ internal fun PersonaLabDialog(
                                     }
                                 }) { Text("导出实验 ZIP") }
                             }
+                            run.dispatch?.detail?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                             run.attempts.asReversed().forEach { attempt ->
                                 TextButton(enabled = !busy && sendTicket == null, onClick = { inspect = attempt }) {
                                     Text("${attempt.slot.scene} / ${run.persona(attempt.slot).label} / ${attempt.slot.turn + 1} · ${attempt.status.name} · HTTP ${attempt.snapshot?.httpStatus ?: "—"} · ${attempt.elapsed ?: "—"} ms")
@@ -584,7 +596,7 @@ private fun loadExperimentDocument(context: Context, uri: Uri, kind: LabFile): L
     }
     return checkNotNull(context.contentResolver.openInputStream(uri)).use { stream ->
         when (kind) {
-            LabFile.Role -> LabImport(versions = listOf((name?.substringBeforeLast('.') ?: "导入角色").take(64) to SafeRolePack.importPackage(stream.readLabText())))
+            LabFile.Role -> LabImport(libraryVersions = listOf(importPersona(stream.readLabText(), (name?.substringBeforeLast('.') ?: "导入角色").take(64))))
             LabFile.Scene -> LabImport(scenes = parseLabScenes(stream.readLabText()))
             LabFile.Zip -> {
                 val file = File.createTempFile("persona-import-", ".zip", context.cacheDir)

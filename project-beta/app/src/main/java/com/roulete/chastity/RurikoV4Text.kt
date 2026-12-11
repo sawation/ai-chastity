@@ -29,7 +29,9 @@ internal class RurikoSkillRouter private constructor(
 ) {
     constructor(readAsset: (String) -> String) : this(null, false, readAsset)
 
-    val exactSource: Boolean get() = workingCopy?.exactSource == true
+    val exactSource: Boolean get() = workingCopy?.exactSource == true || manifest != null
+
+    val manifest: PersonaManifest? get() = workingCopy?.manifest
 
     val usesLocalMarkdown: Boolean get() = workingCopy?.pack?.markdown != null
 
@@ -44,7 +46,7 @@ internal class RurikoSkillRouter private constructor(
     fun withReviewedOriginal(enabled: Boolean): RurikoSkillRouter = RurikoSkillRouter(workingCopy, enabled, readAsset)
 
     fun provenance(module: RurikoV4TextModule): String = when {
-        usesLocalDocument(module) -> "${roleMarkdownPath(module)} · ${if (exactSource) "D1 原文" else "本机用户版本"}"
+        usesLocalDocument(module) -> "${roleMarkdownPath(module)} · ${if (workingCopy?.exactSource == true) "D1 原文" else "本机用户版本"}"
         reviewedOriginal && RurikoReviewedOriginal.hasSource(module) -> "${module.reviewedSource} · 校验原稿选段"
         module == RurikoV4TextModule.SocialIntent -> "项目社交意图（原包无独立文件）"
         else -> "${module.reviewedSource} · 项目安全投影"
@@ -63,6 +65,10 @@ internal class RurikoSkillRouter private constructor(
     }
 
     fun labModule(module: RurikoV4TextModule): String? = load(module)
+
+    fun resolveLegacyDraft(version: LabVersion): SafeRolePack = SafeRolePack(
+        markdown = withWorkingCopy(version.role(legacy = true)).required().toMap(),
+    )
 
     fun relevantContinuityExample(input: String): ContinuityExample? =
         ContinuityExamples.match(input, ContinuityExamples.load(readAsset))

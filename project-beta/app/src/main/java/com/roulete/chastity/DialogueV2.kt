@@ -153,6 +153,7 @@ internal data class DialoguePromptDiagnostics(
     val outputTokenReserve: Int? = null,
     val estimatedInputTokens: Int? = null,
     val hasEarlierSummary: Boolean = false,
+    val personaManifest: PersonaManifest? = null,
 )
 
 internal data class DialoguePrompt(
@@ -464,10 +465,10 @@ internal object DialoguePromptBuilder {
                 reference?.counts, uses, candidate, tone, hints.filter { it in growth },
                 modules.map { it.first }, memory.size, attachmentCount, writer.inspection() + user.inspection(), skipped.toList(),
                 persona?.versionLabel?.takeIf { modules.isNotEmpty() }, inputTokenBudget,
-                continuity?.let { DialoguePlanningOutputReserve }, continuity?.let { limit - room }, earlierSummary != null,
+                continuity?.let { DialoguePlanningOutputReserve }, continuity?.let { limit - room }, earlierSummary != null, persona?.manifest.takeIf { lab == null },
             ),
             nativeRecent, earlierSummary,
-        )
+        ).also { verifyPersonaInstructions(it.instructions, it.diagnostics) }
     }
 
     private fun hintLine(hint: DialogueStyleHint): String = "\n语气参考：${hint.guidance}"

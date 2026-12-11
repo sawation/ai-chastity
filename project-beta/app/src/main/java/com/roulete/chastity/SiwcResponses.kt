@@ -40,7 +40,12 @@ internal object SiwcResponses {
         prompt.earlierSummary?.let { content.put(text(it)) }
         content.put(text(prompt.userContent))
         images.forEach { content.put(image(it)) }
-        return request(model, effort, content, instructions = prompt.instructions, history = prompt.nativeHistory).toString().toByteArray(Charsets.UTF_8)
+        val bytes = request(model, effort, content, instructions = prompt.instructions, history = prompt.nativeHistory)
+            .toString().toByteArray(Charsets.UTF_8)
+        if (prompt.diagnostics.personaManifest != null) {
+            verifyPersonaInstructions(JSONObject(bytes.toString(Charsets.UTF_8)).getString("instructions"), prompt.diagnostics)
+        }
+        return bytes
     }
 
     fun dialogueEndpoint(

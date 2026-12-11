@@ -98,10 +98,29 @@ private fun AccountScopedChatScreen(
     }
     val contextPrefs = remember(context) { context.getSharedPreferences("dialogue-continuity", android.content.Context.MODE_PRIVATE) }
     val d1 = remember(context) { D1PersonaAssets { path -> context.assets.open(path).bufferedReader().use { it.readText() } } }
-    val hasPrivateD1 = remember(d1) { d1.present() }
-    var d1Selected by remember(contextPrefs, hasPrivateD1) { mutableStateOf(hasPrivateD1 && contextPrefs.getBoolean("d1-selected", true)) }
-    val send = remember(context, persona, safeRoles, d1Selected) {
-        UnifiedChat(persona, workingCopy = { if (d1Selected) d1.load(D1PersonaAssets.Full).role() else safeRoles.current() }) { text -> ExpressionFeedbackStore(context).dialogueReference(text) }
+    val personaRepo = remember(context, accountScope) { personaLabRepository(context, accountScope) }
+    var libraryBase by remember(personaRepo) { mutableStateOf<PersonaLibraryBase?>(null) }
+    var official by remember(personaRepo) { mutableStateOf<PersonaSelection?>(null) }
+    var libraryFailure by remember(personaRepo) { mutableStateOf<String?>(null) }
+    LaunchedEffect(personaRepo) {
+        try {
+            val (base, selected) = withContext(Dispatchers.IO) {
+                val base = personaLibraryBase(safeRoles.history(), {
+                    val reviewed = !contextPrefs.getBoolean("legacyRoleProjection", false)
+                    SafeRolePack(markdown = persona.withReviewedOriginal(reviewed).required().toMap())
+                }, if (d1.present()) d1.versions() else emptyList(), contextPrefs.getBoolean("d1-selected", true))
+                base to personaRepo.read().personaSelection(base.initial)
+            }
+            libraryBase = base
+            official = selected
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (failure: Exception) { libraryFailure = failure.message ?: "无法读取本机角色版本库。" }
+    }
+    val send = remember(context, persona, official) {
+        val selected = official
+        UnifiedChat(persona, workingCopy = {
+            selected?.role() ?: if (selected == null) throw PersonaConfigurationException("正式角色尚未加载") else null
+        }) { text -> ExpressionFeedbackStore(context).dialogueReference(text) }
     }
     val localRole = remember(context) {
         DialogueRoleSession(DialogueRoleRepository(File(context.noBackupFilesDir, "dialogue-v2-role.json")))
@@ -133,7 +152,6 @@ private fun AccountScopedChatScreen(
         contextPrefs.getBoolean("earlierSummary", false),
         contextPrefs.getBoolean("legacyRoleProjection", false),
     )) }
-    val useD1 = d1Selected && mode != UnifiedConversationMode.Temporary
     var d1Continuity by remember(contextPrefs) { mutableStateOf(ChatContinuity(
         enabled = contextPrefs.getBoolean("d1-context", true),
         rounds = contextPrefs.getInt("d1-rounds", 20).coerceIn(1, 60),
@@ -141,7 +159,18 @@ private fun AccountScopedChatScreen(
         examples = false,
         earlierSummary = contextPrefs.getBoolean("d1-summary", false),
     )) }
-    val continuity = if (useD1) d1Continuity else previousContinuity
+    val useD1Preferences = libraryBase?.initial?.profile == PersonaProfile.D1 && mode != UnifiedConversationMode.Temporary
+    fun continuityFor(selected: PersonaSelection?): ChatContinuity {
+        val prefs = if (useD1Preferences) d1Continuity else previousContinuity
+        return when (selected?.profile) {
+            PersonaProfile.D1, PersonaProfile.Published -> prefs.copy(condensedRole = false, legacyRoleProjection = false)
+            PersonaProfile.Legacy -> prefs.copy(examples = previousContinuity.examples,
+                condensedRole = previousContinuity.condensedRole, legacyRoleProjection = previousContinuity.legacyRoleProjection)
+            null -> previousContinuity
+        }
+    }
+    val continuity = continuityFor(official.takeIf { mode != UnifiedConversationMode.Temporary })
+    val roleAvailable = mode == UnifiedConversationMode.Temporary || official != null
     var showContinuity by remember { mutableStateOf(false) }
     var ownedReady by remember(mode, accountScope) { mutableStateOf(accountScope == null || mode != UnifiedConversationMode.Ordinary) }
     var showOptions by remember { mutableStateOf(false) }
@@ -281,22 +310,38 @@ private fun AccountScopedChatScreen(
         )
     }
 
+    val baseForVersionLibrary = libraryBase
     if (showRole && mode != UnifiedConversationMode.Temporary) {
         ChatPanel(onDismiss = { showRole = false }) {
             DialogueRoleScreen(
                 localRole, onBack = { showRole = false }, showReminders = false,
-                onSafeSkills = { showRole = false; showSafeRoles = true },
+                onSafeSkills = baseForVersionLibrary?.let { { showRole = false; showSafeRoles = true } },
             )
         }
     }
-    if (showSafeRoles) SafeRoleWorkspaceDialog(safeRoles, persona.withReviewedOriginal(!continuity.legacyRoleProjection), continuity) { showSafeRoles = false }
+    val versionTemplate = { SafeRolePack(markdown = persona.withReviewedOriginal(true).required().toMap()) }
+    val reviewBudget = { selection: PersonaSelection ->
+        val settings = continuityFor(selection)
+        DialoguePromptBuilder.build("你好。", emptyList(), useRecentContext = false, reference = null,
+            persona = persona.withReviewedOriginal(!settings.legacyRoleProjection).withWorkingCopy(selection.role()),
+            continuity = settings).diagnostics.estimatedInputTokens
+    }
+    val verifyRoleScope = { accountScope == null || ChatGptSubscription.chatScope(context) == accountScope }
+    if (showSafeRoles && baseForVersionLibrary != null) {
+        PersonaVersionLibraryDialog(personaRepo, baseForVersionLibrary, versionTemplate,
+            persona.withReviewedOriginal(true)::resolveLegacyDraft, reviewBudget, verifyRoleScope,
+            onChange = { official = it.personaSelection(baseForVersionLibrary.initial) }, onClose = { showSafeRoles = false })
+    }
     if (showPersonaLab) {
         val permittedMemory = openedMemory?.takeIf { useMemory && mode != UnifiedConversationMode.Temporary && (encryptedHistory?.allowsMemory(it) != false) }
         val memorySource: (() -> List<RoleMemoryFact>)? = permittedMemory?.let { source -> { source.reviewedFactsFor(RurikoMemoryRole) } }
         val expressionSource: (suspend (String) -> List<DialogueStyleHint>)? = if (mode == UnifiedConversationMode.Ordinary && useExpressions) {
             { text -> ExpressionFeedbackStore(context).dialogueReference(text).hints }
         } else null
-        PersonaLabDialog(accountScope, provider, linked, confirmed, model, effort, memorySource, expressionSource) { showPersonaLab = false }
+        PersonaLabDialog(accountScope, provider, linked, confirmed, model, effort, memorySource, expressionSource,
+            libraryBase = baseForVersionLibrary, reviewBudget = reviewBudget,
+            onOfficialChange = { if (baseForVersionLibrary != null) official = it.personaSelection(baseForVersionLibrary.initial) },
+        ) { showPersonaLab = false }
     }
     if (showPromptLab) {
         val epoch = visibilityVersion
@@ -306,7 +351,9 @@ private fun AccountScopedChatScreen(
             if (configuredForLab) effort else "",
             availability == null,
         )
-        val activePack = remember(promptScope, safeRoles) { runCatching { safeRoles.current() } }
+        val activePack = remember(promptScope, official) { runCatching {
+            if (mode == UnifiedConversationMode.Temporary) null else checkNotNull(official).role()
+        } }
         val lab = remember(promptScope, labModel, persona, activePack, continuity.legacyRoleProjection) {
             PromptLabSession(labModel.copy(sendAvailable = labModel.sendAvailable && activePack.isSuccess),
                 persona.withReviewedOriginal(!continuity.legacyRoleProjection), activePack.getOrNull())
@@ -432,11 +479,18 @@ private fun AccountScopedChatScreen(
             }
         }) { openedPrompt = null }
     }
-    if (showContinuity) ChatContinuityDialog(continuity, onClose = { showContinuity = false }, exactSource = useD1) { edited ->
-        if (useD1) {
+    if (showContinuity) ChatContinuityDialog(continuity, onClose = { showContinuity = false },
+        exactSource = mode != UnifiedConversationMode.Temporary && official?.profile in setOf(PersonaProfile.D1, PersonaProfile.Published)) { edited ->
+        if (useD1Preferences) {
             d1Continuity = edited
             contextPrefs.edit().putBoolean("d1-context", edited.enabled).putInt("d1-rounds", edited.rounds)
                 .putInt("d1-tokens", edited.inputTokens).putBoolean("d1-summary", edited.earlierSummary).apply()
+            if (official?.profile == PersonaProfile.Legacy) {
+                previousContinuity = previousContinuity.copy(examples = edited.examples,
+                    condensedRole = edited.condensedRole, legacyRoleProjection = edited.legacyRoleProjection)
+                contextPrefs.edit().putBoolean("examples", edited.examples).putBoolean("condensedRole", edited.condensedRole)
+                    .putBoolean("legacyRoleProjection", edited.legacyRoleProjection).apply()
+            }
         } else {
             previousContinuity = edited
             contextPrefs.edit().putBoolean("enabled", edited.enabled).putInt("rounds", edited.rounds)
@@ -666,7 +720,7 @@ private fun AccountScopedChatScreen(
     val sheet = replySheet
     if (sheet != null) {
         fun changeVersion(index: Int?, publicPrompt: String = "") {
-            if (busy || (index == null && availability != null)) return
+            if (busy || (index == null && (availability != null || !roleAvailable))) return
             val selectedMode = mode
             val epoch = visibilityVersion
             val selectedContinuity = continuity
@@ -778,7 +832,7 @@ private fun AccountScopedChatScreen(
             }
         }
         ChatReplyVersionsDialog(
-            sheet, busy, availability == null, replyError,
+            sheet, busy, availability == null && roleAvailable, replyError,
             onDismiss = { replySheet = null }, onChoose = { changeVersion(it) },
             onPrompt = { version -> replySheet = null; openReplyPrompt(sheet.row, version) },
             onGenerate = { changeVersion(null, it) },
@@ -788,8 +842,8 @@ private fun AccountScopedChatScreen(
         CompanionChatScreen(
             messages = lines,
             busy = busy,
-            status = status ?: availability,
-            sendAvailable = availability == null && ownedReady && !showingOldHistory && (!mode.encrypted || archiveView != null),
+            status = status ?: availability ?: libraryFailure.takeIf { !roleAvailable },
+            sendAvailable = availability == null && roleAvailable && ownedReady && !showingOldHistory && (!mode.encrypted || archiveView != null),
             attachmentsAllowed = availability == null && !mode.encrypted && !showingOldHistory,
             feedbackEnabled = mode == UnifiedConversationMode.Ordinary && !showingOldHistory,
             historyOnly = showingOldHistory,
@@ -843,16 +897,9 @@ private fun AccountScopedChatScreen(
                             if (mode != UnifiedConversationMode.Temporary) {
                                 DropdownMenuItem(text = { Text("新建或切换普通会话") }, onClick = { showOptions = false; showNamed = true })
                                 DropdownMenuItem(text = { Text("本地工具") }, onClick = { showOptions = false; showTools = true })
-                                DropdownMenuItem(text = { Text(if (useD1) "旧角色设置（仍保留）" else "角色设置") }, onClick = { showOptions = false; showRole = true })
-                                if (hasPrivateD1) DropdownMenuItem(
-                                    text = { Text(if (d1Selected) "恢复上一正式角色" else "启用 D1-Full 正式角色") },
-                                    onClick = {
-                                        d1Selected = !d1Selected
-                                        contextPrefs.edit().putBoolean("d1-selected", d1Selected).apply()
-                                        showOptions = false
-                                        status = if (d1Selected) "下一轮使用 D1-Full。" else "下一轮恢复上一正式角色与预算。"
-                                    },
-                                )
+                                DropdownMenuItem(text = { Text("角色设置") }, onClick = { showOptions = false; showRole = true })
+                                DropdownMenuItem(text = { Text("角色版本库") }, enabled = baseForVersionLibrary != null,
+                                    onClick = { showOptions = false; showSafeRoles = true })
                                 DropdownMenuItem(text = { Text("角色记忆") }, onClick = { showOptions = false; showMemory = true })
                                 if (openedMemory != null) DropdownMenuItem(
                                     text = { Text(when {
@@ -938,7 +985,7 @@ private fun AccountScopedChatScreen(
                 }
             },
             onSend = { input, photos ->
-                if (availability == null && ownedReady && !busy && roomHistory == null) {
+                if (availability == null && roleAvailable && ownedReady && !busy && roomHistory == null) {
                     val selectedMode = mode
                     val selectedHistory = encryptedHistory
                     val selectedMemory = openedMemory.takeIf { useMemory && selectedMode != UnifiedConversationMode.Temporary }

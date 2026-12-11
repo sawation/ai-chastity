@@ -20,7 +20,7 @@ internal data class LabRequestPreview(
         return JSONObject().put("mode", "offline-no-dispatch").put("role", role.label).put("roleVersion", role.id.toString())
             .put("revision", revision.json()).put("inputLimit", diagnostics.inputTokenBudget)
             .put("outputReserve", diagnostics.outputTokenReserve).put("inputEstimate", diagnostics.estimatedInputTokens)
-            .put("actualUsage", JSONObject.NULL).put("sections", JSONArray(sections))
+            .put("personaIntegrity", diagnostics.personaManifest?.json()).put("actualUsage", JSONObject.NULL).put("sections", JSONArray(sections))
             .put("skipped", JSONArray(diagnostics.skippedSections.map { JSONObject().put("source", it.name).put("reason", it.reason) }))
             .put("request", request)
     }

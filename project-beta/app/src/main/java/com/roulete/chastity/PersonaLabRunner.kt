@@ -26,10 +26,12 @@ internal fun labWire(bytes: ByteArray, settings: LabSettings): JSONObject {
         check(item.getString("role") == if (index % 2 == 0) "user" else "assistant")
         val text = if (index == messages.length() - 1) {
             val parts = item.getJSONArray("content")
-            check(parts.length() == 1)
-            val part = parts.getJSONObject(0)
-            check(part.keys().asSequence().toSet() == setOf("type", "text") && part.getString("type") == "input_text")
-            part.get("text") as String
+            check(parts.length() == 1 || (parts.length() == 2 && settings.context?.earlierSummary == true))
+            List(parts.length()) { partIndex ->
+                val part = parts.getJSONObject(partIndex)
+                check(part.keys().asSequence().toSet() == setOf("type", "text") && part.getString("type") == "input_text")
+                part.get("text") as String
+            }.joinToString("\n")
         } else item.get("content") as String
         check(LabText.accepts(text)) { "消息含无法保存的内容" }
     }
@@ -91,8 +93,8 @@ internal class PersonaLabRunner(private val repository: PersonaLabRepository, pr
             onStreamCompleted = { reply, snapshot -> terminalWrite?.invoke(reply, snapshot) },
         )
         fun finish(status: LabStatus, step: LabDispatchStep, reply: String? = null, snapshot: ReplyPromptSnapshot? = capture.snapshot,
-            requiredTokens: Int? = null) = repository.finish(
-            run.id, row.id, status, reply, snapshot, ((System.nanoTime() - started) / 1_000_000).coerceAtLeast(0), step, bodyWritten, requiredTokens,
+            requiredTokens: Int? = null, detail: String? = null) = repository.finish(
+            run.id, row.id, status, reply, snapshot, ((System.nanoTime() - started) / 1_000_000).coerceAtLeast(0), step, bodyWritten, requiredTokens, detail,
         )
         fun saveOutput(reply: String, snapshot: ReplyPromptSnapshot): LabWorkspace =
             if (reply.length > 16_384 || !LabText.accepts(reply) || !DialogueTextBoundary.acceptsReply(reply)) {
@@ -106,6 +108,10 @@ internal class PersonaLabRunner(private val repository: PersonaLabRepository, pr
             chat.experimentPrompt(run.input(slot), history(run, slot), run.persona(slot).role(), settings)
         } catch (budget: LabBudgetExceeded) {
             return finish(LabStatus.Blocked, LabDispatchStep.BudgetTooSmall, requiredTokens = budget.requiredTokens)
+        } catch (invalid: RoleMarkdownException) {
+            return finish(LabStatus.Blocked, LabDispatchStep.PromptRejected, detail = invalid.detail)
+        } catch (invalid: PersonaConfigurationException) {
+            return finish(LabStatus.Blocked, LabDispatchStep.PromptRejected, detail = invalid.asset)
         } catch (_: Exception) {
             return finish(LabStatus.Blocked, LabDispatchStep.PromptRejected)
         }
@@ -122,6 +128,8 @@ internal class PersonaLabRunner(private val repository: PersonaLabRepository, pr
             return finish(LabStatus.Failed, LabDispatchStep.ProviderIncomplete)
         } catch (_: SiwcEmptyResponse) {
             return finish(LabStatus.Blocked, LabDispatchStep.OutputRejected)
+        } catch (invalid: PersonaConfigurationException) {
+            return finish(LabStatus.Blocked, LabDispatchStep.PromptRejected, detail = invalid.asset)
         } catch (_: PromptJournalException) {
             val step = boundaryGate ?: if (actualBody == null) LabDispatchStep.PromptRejected else LabDispatchStep.StorageFailure
             return finish(if (step == LabDispatchStep.PromptRejected) LabStatus.Blocked else LabStatus.Failed, step)

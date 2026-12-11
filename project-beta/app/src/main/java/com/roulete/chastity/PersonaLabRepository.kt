@@ -42,17 +42,83 @@ internal class PersonaLabRepository(private val file: File, private val protecti
     }
 
     fun applyImport(input: LabImport): LabWorkspace = edit { current ->
-        require(current.versions.size + input.versions.size <= 24) { "此空间最多保存 24 个角色版本" }
         val merged = (current.scenes + input.scenes).associateBy(LabScene::id).values.toList()
         require(merged.size <= 24) { "此空间最多保存 24 个场景" }
-        current.copy(scenes = merged, versions = current.versions + input.versions.map { (label, pack) ->
-            LabVersion(UUID.randomUUID(), label, pack)
+        val imported = input.versions.map { (label, pack) ->
+            LabVersion(UUID.randomUUID(), label, pack, at = System.currentTimeMillis(), origin = PersonaOrigin.Import).seal()
+        } + input.libraryVersions
+        current.copy(scenes = merged, versions = appendVersions(current.versions, imported))
+    }
+
+    fun installD1(versions: List<LabVersion>): LabWorkspace = installCatalog(versions)
+
+    fun installCatalog(seeds: List<LabVersion>): LabWorkspace = edit { current ->
+        val seeded = seeds.associateBy(LabVersion::id)
+        val old = current.versions.map { version ->
+            val known = seeded[version.id]
+            if (known == null) {
+                val migrated = version.copy(archived = version.archived || version.retiredLegacy)
+                if (migrated.manifest == null) migrated.seal() else migrated
+            }
+            else {
+                check(known.checkedManifest() == version.checkedManifest()) { "内置角色与已存版本的哈希不一致。" }
+                version.copy(origin = known.origin, exactSource = known.exactSource, builtIn = known.builtIn).seal()
+            }
+        }
+        val knownIds = old.map(LabVersion::id).toSet()
+        val now = System.currentTimeMillis()
+        current.copy(versions = old + seeds.filterNot { it.id in knownIds }.map { row ->
+            if (row.origin == PersonaOrigin.OfficialD1 && row.at == 0L) row.copy(at = now).seal() else row.seal()
         })
     }
 
-    fun installD1(versions: List<LabVersion>): LabWorkspace = edit { current ->
-        val known = current.versions.map(LabVersion::id).toSet()
-        current.copy(versions = current.versions + versions.filterNot { it.id in known })
+    private fun appendVersions(current: List<LabVersion>, newRows: List<LabVersion>): List<LabVersion> {
+        require(current.size + newRows.size <= 48) { "本机版本库最多容纳 48 个版本。" }
+        val all = current + newRows.map(LabVersion::seal)
+        check(all.map(LabVersion::id).distinct().size == all.size) { "角色版本 ID 重复。" }
+        return all
+    }
+
+    fun saveVersion(parent: UUID?, label: String, pack: SafeRolePack, notes: String, copy: Boolean = false): LabWorkspace = edit { current ->
+        if (parent != null) check(current.versions.any { it.id == parent }) { "父版本已不可用。" }
+        val child = LabVersion(UUID.randomUUID(), label, pack, at = System.currentTimeMillis(),
+            origin = if (copy) PersonaOrigin.Copy else PersonaOrigin.Edited, parent = parent, notes = notes)
+        current.copy(versions = appendVersions(current.versions, listOf(child)))
+    }
+
+    fun renameVersion(id: UUID, label: String, notes: String) = changeVersion(id) { it.copy(label = label, notes = notes) }
+
+    fun archiveVersion(id: UUID, archived: Boolean, initial: PersonaSelection) = edit { current ->
+        val version = current.versions.single { it.id == id }
+        check(current.personaSelection(initial).version.id != id) { "当前正式版本不能归档。" }
+        check(archived || !version.retiredLegacy) { "A1 / B1 / C1 保持归档。" }
+        current.copy(versions = current.versions.map { if (it.id == id) version.copy(archived = archived) else it })
+    }
+
+    fun deleteVersion(id: UUID, initial: PersonaSelection) = edit { current ->
+        val version = current.versions.single { it.id == id }
+        check(version.origin !in setOf(PersonaOrigin.OfficialD1, PersonaOrigin.PreviousOfficial) &&
+            current.personaSelection(initial).version.id != id && current.publications.none { it.version == id } &&
+            current.versions.none { it.parent == id } && current.draft?.roles.orEmpty().none { it.id == id || it.parent == id } &&
+            current.runs.none { run -> run.roles.any { it.id == id || it.parent == id } }) {
+            "被草稿、实验、派生版本或发布历史引用的角色不能删除。请用归档。"
+        }
+        current.copy(versions = current.versions.filterNot { it.id == id })
+    }
+
+    private fun changeVersion(id: UUID, change: (LabVersion) -> LabVersion) = edit { current ->
+        check(current.versions.any { it.id == id }) { "角色版本已不可用。" }
+        current.copy(versions = current.versions.map { if (it.id == id) change(it) else it })
+    }
+
+    fun confirmPublication(intent: PersonaPublicationIntent, initial: PersonaSelection, now: Long = System.currentTimeMillis()) = edit { current ->
+        val review = current.reviewPersona(intent.target, initial, intent.rollback)
+        check(review.intent == intent) { "当前或目标版本已改变，请重新审核。" }
+        val previous = if (current.publications.isNotEmpty()) current.publications else
+            listOf(PersonaPublication(review.current.version.id, review.current.profile, now))
+        val seed = if (current.versions.any { it.id == review.current.version.id }) emptyList() else listOf(review.current.version.seal())
+        val receipt = PersonaPublication(review.target.version.id, review.target.profile, now)
+        current.copy(versions = current.versions + seed, publications = previous + receipt)
     }
 
     fun saveDraft(draft: LabPlanDraft): LabWorkspace = edit { it.copy(draft = draft) }
@@ -81,7 +147,15 @@ internal class PersonaLabRepository(private val file: File, private val protecti
         val id = UUID.randomUUID()
         return edit { current ->
             require(current.runs.size < 12) { "最多保存 12 个冻结实验" }
-            val versions = draft.roles
+            val versions = draft.roles.map { selected ->
+                val stored = current.versions.firstOrNull { it.id == selected.id }
+                if (stored != null) {
+                    check(!stored.archived && stored.checkedManifest() == selected.checkedManifest()) {
+                        "角色已归档或完整性不一致，请重新选择。"
+                    }
+                }
+                selected.seal()
+            }
             require(versions.size in 1..6 && versions.none(LabVersion::archived) && versions.distinctBy(LabVersion::id).size == versions.size) {
                 "请选择 1–6 个未归档角色"
             }
@@ -150,7 +224,7 @@ internal class PersonaLabRepository(private val file: File, private val protecti
     }
 
     fun finish(runId: UUID, id: UUID, status: LabStatus, reply: String?, snapshot: ReplyPromptSnapshot?, elapsed: Long,
-        step: LabDispatchStep, bodyWritten: Boolean, requiredTokens: Int? = null): LabWorkspace = synchronized(lock) {
+        step: LabDispatchStep, bodyWritten: Boolean, requiredTokens: Int? = null, detail: String? = null): LabWorkspace = synchronized(lock) {
         try {
             check(flights[path] == id && status != LabStatus.InFlight)
             if (status == LabStatus.Completed) {
@@ -163,7 +237,7 @@ internal class PersonaLabRepository(private val file: File, private val protecti
                 val changed = run.changeAttempt(id) { row ->
                     check(status != LabStatus.Completed || row.request != null && snapshot != null && reply != null)
                     row.copy(snapshot = snapshot ?: row.snapshot, status = status, reply = reply, elapsed = elapsed, bodyWritten = bodyWritten)
-                }.copy(dispatch = LabDispatch(step, requiredTokens = requiredTokens))
+                }.copy(dispatch = LabDispatch(step, requiredTokens = requiredTokens, detail = detail))
                 if (status == LabStatus.Completed || changed.state == LabRunState.Cancelled) changed else changed.copy(state = LabRunState.Paused)
             }
             if (status == LabStatus.Completed) terminal.delete()

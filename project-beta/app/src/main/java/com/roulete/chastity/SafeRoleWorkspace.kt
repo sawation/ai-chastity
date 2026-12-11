@@ -90,6 +90,7 @@ internal data class SafeRolePack(
     companion object {
         fun importPackage(raw: String): SafeRolePack {
             require(raw.toByteArray(Charsets.UTF_8).size <= SafeRolePackLimit)
+            requirePersonaJson(raw, SafeRolePackLimit)
             return fromJson(JSONObject(raw))
         }
 
@@ -104,7 +105,8 @@ internal data class SafeRolePack(
                 throw RoleMarkdownException("角色包缺少必要字段或含有额外字段")
             }
             val modules = json.getJSONObject("modules")
-            require(modules.keys().asSequence().all { key -> RurikoV4TextModule.entries.any { it.file == key } })
+            val unknown = modules.keys().asSequence().filter { key -> RurikoV4TextModule.entries.none { it.file == key } }.toList()
+            if (unknown.isNotEmpty()) throw unknownPersonaModules(unknown)
             val lines = RurikoV4TextModule.entries.flatMap { module ->
                 if (!modules.has(module.file)) return@flatMap emptyList()
                 val list = modules.getJSONArray(module.file)
@@ -126,6 +128,8 @@ internal data class SafeRolePack(
                 }
             }
             val markdown = json.optJSONObject("markdown")?.let { body ->
+                val extra = body.keys().asSequence().filter { key -> RurikoSkillRouter.requiredModules.none { it.file == key } }.toList()
+                if (extra.isNotEmpty()) throw unknownPersonaModules(extra)
                 body.keys().asSequence().associate { key ->
                     val module = RurikoSkillRouter.requiredModules.firstOrNull { it.file == key }
                         ?: throw RoleMarkdownException("出现不可编辑的角色模块")
@@ -139,7 +143,9 @@ internal data class SafeRolePack(
     }
 }
 
-internal data class SafeRoleVersion(val id: UUID, val at: Long, val pack: SafeRolePack, val exactSource: Boolean = false) {
+internal data class SafeRoleVersion(val id: UUID, val at: Long, val pack: SafeRolePack, val exactSource: Boolean = false,
+    val manifest: PersonaManifest? = null,
+) {
     val label: String get() = "${when {
         exactSource -> "$RurikoChatPack/d1-source"
         pack.markdown != null -> UserRoleMarkdownLabel

@@ -21,18 +21,55 @@ internal object LabText {
     fun accepts(text: String) = redact(text) == text && text.none { it.isISOControl() && it !in "\n\r\t" }
 }
 
+internal fun retiredLabLabel(label: String) = Regex("^(A1|B1|C1)(?:$|[-_ ·])").containsMatchIn(label)
+
 internal data class LabVersion(val id: UUID, val label: String, val pack: SafeRolePack,
-    val archived: Boolean = Regex("^(A1|B1|C1)(?:$|[-_ ·])").containsMatchIn(label),
+    val archived: Boolean = retiredLabLabel(label),
     val exactSource: Boolean = false,
+    val at: Long = 0,
+    val origin: PersonaOrigin = PersonaOrigin.PreviousLab,
+    val parent: UUID? = null,
+    val notes: String = "",
+    val importedFrom: UUID? = null,
+    val importedSource: PersonaImportSource? = null,
+    val manifest: PersonaManifest? = null,
+    val builtIn: Boolean = false,
+    val retiredLegacy: Boolean = retiredLabLabel(label),
 ) {
-    init { require(label.isNotBlank() && label.length <= 64 && LabText.accepts(label)) { "角色名称无效" } }
-    fun role() = SafeRoleVersion(id, 0, pack, exactSource)
+    init {
+        require(label.isNotBlank() && label.length <= 64 && LabText.accepts(label)) { "角色名称无效" }
+        require(notes.length <= 800 && LabText.accepts(notes)) { "版本说明过长或含敏感内容。" }
+    }
+    fun role(legacy: Boolean = false): SafeRoleVersion {
+        val check = checkedManifest()
+        val pinned = !legacy && manifest != null && check.modules.size == RurikoSkillRouter.requiredModules.size &&
+            pack.lines.isEmpty() && pack.styles.isEmpty()
+        if (pinned) {
+            val duplicates = preflight(check)
+            if (duplicates.isNotEmpty()) throw RoleMarkdownException(duplicates.joinToString("\n"))
+        }
+        return SafeRoleVersion(id, at, pack, exactSource, if (pinned || exactSource) check else null)
+    }
     fun json() = JSONObject().put("id", id.toString()).put("label", label).put("pack", pack.packageJson())
-        .put("archived", archived).put("exactSource", exactSource)
+        .put("archived", archived).put("exactSource", exactSource).apply {
+            if (at != 0L) put("at", at)
+            if (origin != PersonaOrigin.PreviousLab) put("origin", origin.name)
+            if (notes.isNotEmpty()) put("notes", notes)
+            put("parent", parent?.toString()).put("importedFrom", importedFrom?.toString()).put("integrity", manifest?.json())
+            put("importedSource", importedSource?.json())
+            if (builtIn) put("builtIn", true)
+            if (retiredLegacy != retiredLabLabel(label)) put("retiredLegacy", retiredLegacy)
+        }
     companion object {
         fun from(row: JSONObject): LabVersion {
             val parsed = LabVersion(row.uuid("id"), row.getString("label"), SafeRolePack.fromJson(row.getJSONObject("pack")))
-            return parsed.copy(archived = row.optBoolean("archived", parsed.archived), exactSource = row.optBoolean("exactSource"))
+            return parsed.copy(archived = row.optBoolean("archived", parsed.archived), exactSource = row.optBoolean("exactSource"),
+                at = row.optLong("at"), origin = (row.opt("origin") as? String)?.let(PersonaOrigin::valueOf) ?: PersonaOrigin.PreviousLab,
+                parent = (row.opt("parent") as? String)?.let(UUID::fromString), notes = row.optString("notes"),
+                importedFrom = (row.opt("importedFrom") as? String)?.let(UUID::fromString),
+                importedSource = row.optJSONObject("importedSource")?.let(PersonaImportSource::from),
+                manifest = row.optJSONObject("integrity")?.let(PersonaManifest::from), builtIn = row.optBoolean("builtIn"),
+                retiredLegacy = row.optBoolean("retiredLegacy", parsed.retiredLegacy))
         }
     }
 }
@@ -205,14 +242,17 @@ private fun LabSlot.sameLane(other: LabSlot) = role == other.role && scene == ot
 internal data class LabWorkspace(
     val versions: List<LabVersion> = emptyList(), val scenes: List<LabScene> = emptyList(), val runs: List<LabExperiment> = emptyList(),
     val draft: LabPlanDraft? = null,
+    val publications: List<PersonaPublication> = emptyList(),
 ) {
     fun json() = JSONObject().put("format", 1).put("versions", JSONArray(versions.map(LabVersion::json)))
         .put("scenes", JSONArray(scenes.map(LabScene::json))).put("runs", JSONArray(runs.map(LabExperiment::json))).put("draft", draft?.json())
+        .put("publications", JSONArray(publications.map(PersonaPublication::json)))
     companion object {
         fun from(row: JSONObject): LabWorkspace {
             check(row.getInt("format") == 1)
             return LabWorkspace(row.getJSONArray("versions").objects().map(LabVersion::from),
-                row.getJSONArray("scenes").objects().map(LabScene::from), row.getJSONArray("runs").objects().map(LabExperiment::from), row.optJSONObject("draft")?.let(LabPlanDraft::from))
+                row.getJSONArray("scenes").objects().map(LabScene::from), row.getJSONArray("runs").objects().map(LabExperiment::from),
+                row.optJSONObject("draft")?.let(LabPlanDraft::from), row.optJSONArray("publications")?.objects()?.map(PersonaPublication::from).orEmpty())
         }
     }
 }

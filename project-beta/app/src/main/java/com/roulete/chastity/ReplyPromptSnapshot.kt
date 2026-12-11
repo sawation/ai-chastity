@@ -35,6 +35,7 @@ internal data class ReplyPromptSnapshot(
     val tokenLimit: Int? = null,
     val outputReserve: Int? = null,
     val inputEstimate: Int? = null,
+    val personaIntegrity: PersonaManifest? = null,
 ) {
     fun retainedAt(now: Long): Boolean = sentAt in (now - PromptSnapshotRetentionMillis)..now
 }
@@ -147,6 +148,7 @@ internal class PromptRequestCapture(
                 diagnostics.personaVersion?.takeIf(::isKnownRurikoPack), diagnostics.characterLimit.takeIf { diagnostics.inputTokenBudget == null },
                 null, PromptWireOutcome.Unfinished, null, order, skipped, diagnostics.inputTokenBudget,
                 diagnostics.outputTokenReserve, diagnostics.estimatedInputTokens,
+                diagnostics.personaManifest?.let { verifyPersonaInstructions(final.getString("instructions"), diagnostics) },
             )
         }.getOrNull()
     }
@@ -264,6 +266,7 @@ internal fun ReplyPromptSnapshot.encodePromptSnapshot(): JSONObject = JSONObject
     .put("tokenLimit", tokenLimit)
     .put("outputReserve", outputReserve)
     .put("inputEstimate", inputEstimate)
+    .put("personaIntegrity", personaIntegrity?.json())
     .put("status", httpStatus)
     .put("result", outcome.name)
     .put("usage", usage?.let {
@@ -296,6 +299,7 @@ internal fun JSONObject.decodePromptSnapshot(): ReplyPromptSnapshot = ReplyPromp
     (opt("tokenLimit") as? Number)?.toInt(),
     (opt("outputReserve") as? Number)?.toInt(),
     (opt("inputEstimate") as? Number)?.toInt(),
+    optJSONObject("personaIntegrity")?.let(PersonaManifest::from),
 )
 
 internal fun ReplyPromptSnapshot.encodeLocalText(): JSONArray = JSONArray(messages.map { message ->
@@ -401,6 +405,12 @@ private fun ReplyPromptSnapshot.reviewedText(allowLocalText: Boolean = false): S
     appendLine("发送时间 ${java.time.Instant.ofEpochMilli(sentAt)} · ${elapsedMillis} 毫秒 · ${outcome.name}")
     appendLine("HTTP ${httpStatus ?: "未提供"} · 模型 ${model ?: "未捕获"} · 角色版本 ${pack ?: "未捕获"} · 推理级别 ${effort ?: "未捕获"}")
     appendLine("预算 ${tokenLimit?.let { "$it 输入 tokens" } ?: limit?.let { "$it 字符（旧版）" } ?: "未知"} · 逐段估算 ${messages.sumOf { it.parts.sumOf(PromptWirePart::tokens) }} tokens")
+    personaIntegrity?.let { proof ->
+        appendLine("已序列化的七模块校验通过 · ${proof.content}")
+        RurikoSkillRouter.requiredModules.forEach { module ->
+            proof.modules[module.file]?.let { appendLine("${module.file} · $it") }
+        }
+    }
     if (inputEstimate != null) appendLine("组装估算 $inputEstimate tokens（含消息包装余量）")
     if (outputReserve != null) appendLine("本机输出预留 $outputReserve tokens · 服务上下文上限未验证，无服务端预留保证")
     appendLine("实际 tokens · 输入 ${usage?.input ?: "未提供"} · 输出 ${usage?.output ?: "未提供"} · 推理 ${usage?.reasoning ?: "未提供"} · 合计 ${usage?.total ?: "未提供"}")
