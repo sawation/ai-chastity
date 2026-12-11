@@ -42,9 +42,22 @@ internal object ChatGptSubscription {
     private const val Model = "model"
     private const val Effort = "effort"
     private const val Confirmed = "confirmed"
+    private const val ChatScope = "verified_chat_scope"
     private val clientPattern = Regex("^oaiapp_[A-Za-z0-9_-]{1,200}$")
 
     fun isLinked(context: Context): Boolean = prefs(context).getString(Refresh, null).orEmpty().isNotBlank()
+
+    private val chatScopeLock = Any()
+
+    // Already-linked installations did not retain a verified subject. Keep that authorization
+    // isolated under a random local scope until a future verified sign-in.
+    fun chatScope(context: Context): String? = synchronized(chatScopeLock) {
+        val store = prefs(context)
+        store.getString(ChatScope, null)?.takeIf(::validChatScope)?.let { return@synchronized it }
+        if (!isLinked(context)) return@synchronized null
+        val provisional = dialogueFingerprint("project-beta:siwc:prior-session:${UUID.randomUUID()}")
+        if (store.edit().putString(ChatScope, provisional).commit()) provisional else null
+    }
 
     fun model(context: Context): String = prefs(context).getString(Model, null).orEmpty()
 
@@ -73,8 +86,10 @@ internal object ChatGptSubscription {
                 }
             }
         }
-        store.edit().clear().apply()
-        if (host != null) store.edit().putString(Host, host).apply()
+        synchronized(chatScopeLock) {
+            store.edit().clear().apply()
+            if (host != null) store.edit().putString(Host, host).apply()
+        }
     }
 
     suspend fun signIn(context: Context) {
@@ -118,8 +133,8 @@ internal object ChatGptSubscription {
         }
         val json = JSONObject(token.second)
         val identity = json.optString("id_token")
-        verifyIdentity(identity, nonce, client)
-        saveSession(context, client, json, requireScope = true)
+        val subject = verifyIdentity(identity, nonce, client)
+        saveSession(context, client, json, requireScope = true, chatScope = verifiedSiwcChatScope(subject))
     }
 
     private fun authorizationUrl(
@@ -218,6 +233,7 @@ internal object ChatGptSubscription {
         effort: String,
         bitmaps: List<Bitmap> = emptyList(),
         capture: PromptRequestCapture? = null,
+        expectedScope: String? = chatScope(context),
         beforeSend: suspend () -> Unit,
     ): DialogueTextEndpoint {
         val selected = lazy { bitmaps.map { it.scaledForUpload() } }
@@ -228,19 +244,23 @@ internal object ChatGptSubscription {
             capture = capture,
         ) { body ->
             beforeSend()
-            sendCompletion(context, model, body, capture)
+            sendCompletion(context, model, body, capture) { check(chatScope(context) == expectedScope) }
         }
     }
 
     private fun complete(context: Context, model: String, effort: String, content: JSONArray): String =
         sendCompletion(context, model, SiwcResponses.request(model, effort, content).toString().toByteArray(Charsets.UTF_8))
 
-    private fun sendCompletion(context: Context, model: String, body: ByteArray, capture: PromptRequestCapture? = null): String {
+    private fun sendCompletion(context: Context, model: String, body: ByteArray, capture: PromptRequestCapture? = null,
+        checkScope: () -> Unit = {}): String {
         if (!confirmed(context)) throw IllegalStateException("先在设置里确认会使用 ChatGPT 订阅额度。")
         if (model.isBlank()) throw IllegalStateException("先在设置里选择 ChatGPT 模型。")
+        checkScope()
+        val access = accessToken(context)
+        checkScope()
         val response = send(
             "$Resource/responses", "POST", body,
-            "application/json", accessToken(context), "text/event-stream",
+            "application/json", access, "text/event-stream",
             readSuccess = { reader -> SiwcResponses.read(reader) { capture?.completedUsage(it) } },
             afterBody = { capture?.bodyWritten() },
             onStatus = { capture?.httpStatus(it) },
@@ -250,6 +270,7 @@ internal object ChatGptSubscription {
     }
 
     private fun accessToken(context: Context): String {
+        val expectedScope = chatScope(context)
         val store = prefs(context)
         val expiry = store.getLong(ExpiresAt, 0L)
         val current = store.getString(Access, null).orEmpty()
@@ -267,10 +288,10 @@ internal object ChatGptSubscription {
             ),
         )
         if (response.first !in 200..299) throw IllegalStateException(failure(response.first, response.second))
-        return saveSession(context, client, JSONObject(response.second), requireScope = false)
+        return saveSession(context, client, JSONObject(response.second), requireScope = false, chatScope = expectedScope)
     }
 
-    private fun saveSession(context: Context, client: String, json: JSONObject, requireScope: Boolean): String {
+    private fun saveSession(context: Context, client: String, json: JSONObject, requireScope: Boolean, chatScope: String? = null): String {
         val access = json.optString("access_token")
         val refresh = json.optString("refresh_token").ifBlank { prefs(context).getString(Refresh, null).orEmpty() }
         val scope = json.optString("scope")
@@ -279,16 +300,22 @@ internal object ChatGptSubscription {
             throw IllegalStateException("这个 ChatGPT 账号没有授予订阅用量。")
         }
         val expiresIn = json.optLong("expires_in", 3600L).coerceAtLeast(60L)
-        prefs(context).edit()
-            .putString(ClientId, client)
-            .putString(Access, access)
-            .putString(Refresh, refresh)
-            .putLong(ExpiresAt, System.currentTimeMillis() + expiresIn * 1000L)
-            .apply()
+        synchronized(chatScopeLock) {
+            if (!requireScope && this.chatScope(context) != chatScope) {
+                throw IllegalStateException("ChatGPT 会话已切换。")
+            }
+            prefs(context).edit()
+                .putString(ClientId, client)
+                .putString(Access, access)
+                .putString(Refresh, refresh)
+                .putLong(ExpiresAt, System.currentTimeMillis() + expiresIn * 1000L)
+                .apply { if (requireScope) putString(ChatScope, chatScope) }
+                .apply()
+        }
         return access
     }
 
-    private fun verifyIdentity(jwt: String, nonce: String, clientId: String) {
+    private fun verifyIdentity(jwt: String, nonce: String, clientId: String): String {
         val parts = jwt.split('.')
         if (parts.size != 3) throw IllegalStateException("ChatGPT 身份凭据无效。")
         val header = JSONObject(String(base64UrlDecode(parts[0])))
@@ -330,7 +357,7 @@ internal object ChatGptSubscription {
         }
         val subject = claims.optString("sub")
         if (subject.isBlank()) throw IllegalStateException("ChatGPT 身份里没有账号编号。")
-        // subject is checked for presence; re-login may rotate the dynamic client.
+        return subject
     }
 
     private fun failure(status: Int, body: String): String =

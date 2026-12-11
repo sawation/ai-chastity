@@ -65,11 +65,13 @@ internal object DialogueContextBuilder {
         """(?i)bearer\s+|authorization|(?:api|access|refresh)[_ -]?(?:key|token)|cookie|data:|凭据|密码|口令|私密""",
     )
 
-    fun turns(rows: List<ChatLine>): List<DialogueV2Turn> = rows.takeLast(8).zipWithNext().mapNotNull { (user, reply) ->
+    fun turns(rows: List<ChatLine>, limit: Int = 4): List<DialogueV2Turn> = rows.takeLast(limit * 2).zipWithNext().mapNotNull { (user, reply) ->
         val paired = user.role == "user" && reply.role == "assistant"
         val textOnly = user.imagePath == null && reply.imagePath == null &&
             "张照片）" !in user.text
-        if (paired && textOnly) DialogueV2Turn(user.text, reply.chosenReply().text) else null
+        if (paired && textOnly && user.at == reply.at) {
+            DialogueV2Turn(user.text, listOf(reply.chosenReply().text), atMillis = user.at.takeIf { it > 0 })
+        } else null
     }
 
     fun relevant(input: String, turns: List<DialogueV2Turn>): List<DialogueV2Turn> {
@@ -110,6 +112,9 @@ internal class UnifiedChat(
         approvedRecentTurns: List<DialogueV2Turn> = emptyList(),
         savePromptFrom: PromptRequestCapture? = null,
         workingPersonaForCandidate: Boolean = false,
+        continuity: ChatContinuity? = null,
+        accountScope: String? = null,
+        replyId: UUID = UUID.randomUUID(),
     ): UnifiedChatResult {
         val text = input.trim()
         if (endpoint == null) return UnifiedChatResult.Rejected("当前模型没有已确认的对话入口。")
@@ -149,7 +154,11 @@ internal class UnifiedChat(
             localOrNull { memory.relevantFacts(RurikoMemoryRole, text) }.orEmpty()
         } else emptyList()
 
-        val relevantRecent = if (useLocalReferences && !candidate) {
+        val relevantRecent = if (continuity != null && !candidate) {
+            if (!continuity.enabled) emptyList()
+            else if (snapshot == null) approvedRecentTurns
+            else snapshot.turns.filter { accountScope != null && it.contextOwner == accountScope }
+        } else if (useLocalReferences && !candidate) {
             DialogueContextBuilder.relevant(text, approvedRecentTurns)
         } else emptyList()
         val routedPersona = try {
@@ -173,6 +182,7 @@ internal class UnifiedChat(
                 attachmentCount = attachmentCount,
                 candidate = candidate,
                 studyPractice = studyPractice.takeIf { useLocalReferences },
+                continuity = continuity,
             )
         } catch (invalid: PersonaConfigurationException) {
             return UnifiedChatResult.Rejected("角色配置无法加载：${invalid.asset}。本次未发送。")
@@ -183,16 +193,19 @@ internal class UnifiedChat(
             endpoint.completePrompt(prompt).trim()
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: PromptJournalException) {
+            return UnifiedChatResult.Rejected("无法保存请求快照，本次未发送。", prompt.diagnostics)
         } catch (_: Exception) {
             return UnifiedChatResult.Rejected("本次未收到回复，可稍后重试。", prompt.diagnostics)
         }
         if (reply.length > DialogueV2ReplyLimit || !DialogueTextBoundary.acceptsReply(reply)) {
             return UnifiedChatResult.Rejected("模型没有返回可显示的普通文字。", prompt.diagnostics)
         }
-        val messageId = UUID.randomUUID()
+        val messageId = replyId
         if (archive != null && snapshot != null) {
             val savedPrompt = savePromptFrom?.snapshot?.let { mapOf(0 to it) }.orEmpty()
-            val appended = snapshot.turns + DialogueV2Turn(text, listOf(reply), promptMessageId = messageId, promptSnapshots = savedPrompt)
+            val appended = snapshot.turns + DialogueV2Turn(text, listOf(reply), promptMessageId = messageId,
+                promptSnapshots = savedPrompt, atMillis = at, contextOwner = accountScope)
             val turns = if (mode == UnifiedConversationMode.Archive) appended.takeLast(DialogueV2HistoryLimit) else appended
             if (localOrNull { archive.save(snapshot.revision, turns) } == null) {
                 return UnifiedChatResult.Rejected("未能将回复保存到档案，请重新打开档案后再试。", prompt.diagnostics)
@@ -224,11 +237,12 @@ internal class UnifiedChat(
         publicPrompt: String,
         endpoint: DialogueTextEndpoint,
         savePromptFrom: PromptRequestCapture? = null,
+        replyId: UUID = UUID.randomUUID(),
     ): UnifiedChatResult {
         val turn = localOrNull { archive.readTurn(target) }
             ?: return UnifiedChatResult.Rejected("这个档案已更新，请重新打开回复版本。")
         if (turn.versions.size >= DialogueV2VersionLimit) {
-            return UnifiedChatResult.Rejected("这个问题已有两条候选回复。")
+            return UnifiedChatResult.Rejected("这个问题已有三条候选回复。")
         }
         val supplied = publicPrompt.trim()
         val normalized = DialogueAntiSlop.fingerprint(supplied)
@@ -242,7 +256,7 @@ internal class UnifiedChat(
         if (result !is UnifiedChatResult.Sent) return result
         val added = archiveVersionList(turn).added(turn.versions.first(), ChatReplyVersion(result.reply.text, null, null))
             ?: return UnifiedChatResult.Rejected("新回复和已有版本相同。", result.reply.diagnostics)
-        val messageId = turn.promptMessageId ?: UUID.randomUUID()
+        val messageId = turn.promptMessageId ?: replyId
         val version = turn.versions.size
         val extraPrompt = savePromptFrom?.snapshot?.let { mapOf(version to it) }.orEmpty()
         val saved = localOrNull {

@@ -88,7 +88,7 @@ data class TokenTransactionEntity(
     val timestampMillis: Long,
 )
 
-@Entity(tableName = "chat_messages", indices = [Index(value = ["messageId"], unique = true)])
+@Entity(tableName = "chat_messages", indices = [Index(value = ["messageId"], unique = true), Index(value = ["contextOwner", "sequence"])])
 data class ChatMessageEntity(
     @PrimaryKey(autoGenerate = true) val sequence: Long = 0,
     val messageId: String,
@@ -100,6 +100,7 @@ data class ChatMessageEntity(
     val expressionModel: String? = null,
     val legacyOriginalId: String? = null,
     val replyVersions: String? = null,
+    val contextOwner: String? = null,
 )
 
 @Entity(tableName = "chat_memory")
@@ -144,10 +145,13 @@ interface BetalockerDao {
 
     @Query("""
         SELECT * FROM chat_messages
-        WHERE role IN ('user', 'assistant') AND (:beforeSequence IS NULL OR sequence < :beforeSequence)
+        WHERE contextOwner IS NULL AND role IN ('user', 'assistant') AND (:beforeSequence IS NULL OR sequence < :beforeSequence)
         ORDER BY sequence DESC LIMIT :limit
     """)
     fun getLegacyConversationPage(beforeSequence: Long?, limit: Int): List<ChatMessageEntity>
+
+    @Query("SELECT * FROM chat_messages WHERE contextOwner = :owner ORDER BY sequence DESC LIMIT :limit")
+    fun getOwnedChat(owner: String, limit: Int): List<ChatMessageEntity>
 
     @Query("SELECT messageId FROM chat_messages ORDER BY sequence DESC LIMIT 1")
     fun getLatestChatId(): String?
@@ -247,18 +251,20 @@ interface BetalockerDao {
         ProofLogEntity::class,
         TokenTransactionEntity::class,
         ChatMessageEntity::class,
+        PromptJournalRow::class,
         ChatMemoryEntity::class,
         ChatMemorySuggestionEntity::class,
         ExpressionFeedbackEntity::class,
         ExpressionLabelEntity::class,
         ExpressionPreferenceEntity::class,
     ],
-    version = 9,
+    version = 10,
     exportSchema = false,
 )
 abstract class BetalockerDatabase : RoomDatabase() {
     abstract fun dao(): BetalockerDao
     abstract fun expressionFeedback(): ExpressionFeedbackDao
+    abstract fun promptJournal(): PromptJournalDao
 
     companion object {
         @Volatile private var instance: BetalockerDatabase? = null
@@ -283,6 +289,15 @@ abstract class BetalockerDatabase : RoomDatabase() {
             }
         }
 
+        private val addOwnedChatContext = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN contextOwner TEXT")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_chat_messages_contextOwner_sequence ON chat_messages (contextOwner, sequence)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS reply_prompt_journal (requestId TEXT NOT NULL PRIMARY KEY, owner TEXT NOT NULL, conversation TEXT NOT NULL, message TEXT NOT NULL, version INTEGER NOT NULL, capturedAt INTEGER NOT NULL, attached INTEGER NOT NULL, projection TEXT NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_reply_prompt_journal_owner_conversation_message_version_capturedAt ON reply_prompt_journal (owner, conversation, message, version, capturedAt)")
+            }
+        }
+
         fun get(context: Context): BetalockerDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -294,7 +309,7 @@ abstract class BetalockerDatabase : RoomDatabase() {
                         addChatPoints, addChatMemory, addMemorySuggestions, addExpressionFeedback,
                         addExpressionLibrary, addExpressionPreferenceScene,
                         addOriginalLegacyMessageId,
-                        addChatReplyVersions,
+                        addChatReplyVersions, addOwnedChatContext,
                     )
                     .allowMainThreadQueries()
                     .build()

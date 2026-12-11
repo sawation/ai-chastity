@@ -9,13 +9,18 @@ internal object SiwcResponses {
 
     fun image(url: String): JSONObject = JSONObject().put("type", "input_image").put("image_url", url)
 
-    fun request(model: String, effort: String, content: JSONArray, instructions: String? = null): JSONObject {
+    fun request(model: String, effort: String, content: JSONArray, instructions: String? = null, history: List<DialogueV2Turn> = emptyList()): JSONObject {
         val message = JSONObject().put("type", "message").put("role", "user").put("content", content)
+        val input = JSONArray()
+        history.forEach { turn ->
+            input.put(JSONObject().put("type", "message").put("role", "user").put("content", turn.user))
+            input.put(JSONObject().put("type", "message").put("role", "assistant").put("content", turn.reply))
+        }
         return JSONObject()
             .put("model", model)
             .put("store", false)
             .put("stream", true)
-            .put("input", JSONArray().put(message))
+            .put("input", input.put(message))
             .apply {
                 if (effort.isNotBlank()) put("reasoning", JSONObject().put("effort", effort))
                 if (instructions != null) put("instructions", instructions)
@@ -30,7 +35,7 @@ internal object SiwcResponses {
     ): ByteArray {
         val content = JSONArray().put(text(prompt.userContent))
         images.forEach { content.put(image(it)) }
-        return request(model, effort, content, instructions = prompt.instructions).toString().toByteArray(Charsets.UTF_8)
+        return request(model, effort, content, instructions = prompt.instructions, history = prompt.nativeHistory).toString().toByteArray(Charsets.UTF_8)
     }
 
     fun dialogueEndpoint(
@@ -46,8 +51,9 @@ internal object SiwcResponses {
 
         override suspend fun completePrompt(prompt: DialoguePrompt): String {
             val bytes = dialogueBody(model, effort, prompt, images())
-            capture?.prepare(bytes, prompt.diagnostics, imageSizes())
+            capture?.prepare(bytes, prompt.diagnostics, imageSizes(), prompt.nativeHistory.map { it.atMillis })
             return try {
+                capture?.beforeTransport()
                 send(bytes).also { capture?.finish(PromptWireOutcome.Completed) }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 capture?.finish(PromptWireOutcome.Cancelled)

@@ -66,7 +66,10 @@ internal fun DialogueRoleScreen(
         item {
             TextButton(onClick = onBack) { Text("返回聊天") }
             Text("本地角色设置", style = MaterialTheme.typography.headlineSmall)
-            if (onSafeSkills != null) TextButton(onClick = onSafeSkills) { Text("安全聊天 Skill 与版本") }
+            if (onSafeSkills != null) {
+                Text("当前发送使用七项已审核的安全角色投影。原 V4 包保留在本机，缺少独立的 social-intent 文件，原 SYSTEM 含与普通聊天隔离的内容。")
+                TextButton(onClick = onSafeSkills) { Text("安全聊天 Skill 与版本") }
+            }
             state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             saved?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
         }

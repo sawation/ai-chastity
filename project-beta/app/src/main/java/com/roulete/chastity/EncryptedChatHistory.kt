@@ -55,6 +55,8 @@ internal fun readSealedTurns(rows: JSONArray, limit: Int): List<DialogueV2Turn> 
             feedback = row.optJSONArray("feedback").readArchiveFeedback(),
             promptMessageId = (row.opt("promptMessageId") as? String)?.let { runCatching { UUID.fromString(it) }.getOrNull() },
             promptSnapshots = row.readReplyPromptSnapshots(replies.length()),
+            atMillis = (row.opt("chatAt") as? Number)?.toLong()?.takeIf { it > 0 },
+            contextOwner = (row.opt("contextOwner") as? String)?.takeIf(::validChatScope),
         ).also(::validateSealedTurn)
     }
 }
@@ -69,6 +71,8 @@ internal fun writeSealedTurns(turns: List<DialogueV2Turn>, limit: Int): JSONArra
             .apply {
                 if (turn.feedback.isNotEmpty()) put("feedback", turn.feedback.encodeArchiveFeedback())
                 turn.promptMessageId?.let { put("promptMessageId", it.toString()) }
+                turn.atMillis?.let { put("chatAt", it) }
+                turn.contextOwner?.let { put("contextOwner", it) }
                 if (turn.promptSnapshots.isNotEmpty()) put("promptSnapshots", JSONObject().apply {
                     turn.promptSnapshots.forEach { (index, record) -> put(index.toString(), record.encodePromptSnapshot()) }
                 })

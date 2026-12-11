@@ -18,6 +18,7 @@ internal data class ChatLine(
     val expressionModel: String? = null,
     val replyVersions: String? = null,
     val promptMessageId: String? = null,
+    val contextOwner: String? = null,
 )
 
 internal class ReplyEffects {

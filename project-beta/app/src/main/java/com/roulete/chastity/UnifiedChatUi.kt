@@ -94,7 +94,16 @@ internal fun UnifiedChatScreen(
     var pageRows by remember(mode) { mutableStateOf(emptyList<ChatLine>()) }
     var useMemory by remember(mode, openedMemory) { mutableStateOf(false) }
     var useExpressions by remember(mode) { mutableStateOf(false) }
-    var shareRecentOnce by remember(mode, selectedNamed?.info?.id) { mutableStateOf(false) }
+    val accountScope = remember(context, linked, provider) {
+        if (linked && provider == "chatgpt") ChatGptSubscription.chatScope(context) else null
+    }
+    val contextPrefs = remember(context) { context.getSharedPreferences("dialogue-continuity", android.content.Context.MODE_PRIVATE) }
+    var continuity by remember(contextPrefs) { mutableStateOf(ChatContinuity(
+        contextPrefs.getBoolean("enabled", true), contextPrefs.getInt("rounds", 20).coerceIn(1, 60),
+        contextPrefs.getInt("tokens", 6000).coerceIn(2000, 32000),
+    )) }
+    var showContinuity by remember { mutableStateOf(false) }
+    var ownedReady by remember(mode, accountScope) { mutableStateOf(accountScope == null || mode != UnifiedConversationMode.Ordinary) }
     var showOptions by remember { mutableStateOf(false) }
     var showArchives by remember { mutableStateOf(false) }
     var showNamed by remember { mutableStateOf(false) }
@@ -111,6 +120,18 @@ internal fun UnifiedChatScreen(
     var archiveMaintenance by remember(mode) { mutableStateOf<ArchiveMaintenance?>(null) }
     var latestSpokenReplyId by remember(mode, selectedNamed?.info?.id) { mutableStateOf<String?>(null) }
     var status by remember(mode, selectedNamed?.info?.id) { mutableStateOf<String?>(null) }
+    LaunchedEffect(mode, accountScope) {
+        val owner = accountScope ?: return@LaunchedEffect
+        if (mode == UnifiedConversationMode.Ordinary) {
+            try {
+                pageRows = withContext(Dispatchers.IO) {
+                    BetalockerDatabase.get(context).dao().getOwnedChat(owner, 120).asReversed().map { it.toChatLine() }
+                }
+                ownedReady = true
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { status = "无法读取当前账号的本机对话。" }
+        }
+    }
     var busy by remember { mutableStateOf(false) }
     var visibilityVersion by remember { mutableStateOf(0) }
     val tools = remember(mode, encryptedHistory, visibilityVersion) { ChatLocalTools(mode, SystemClock::elapsedRealtime) }
@@ -125,7 +146,24 @@ internal fun UnifiedChatScreen(
     var showPromptLab by remember(promptScope) { mutableStateOf(false) }
     var latestWire by remember(promptScope) { mutableStateOf<ReplyPromptSnapshot?>(null) }
     var openedPrompt by remember(promptScope) { mutableStateOf<OpenReplyPrompt?>(null) }
-    var savePrompts by remember(promptScope) { mutableStateOf(false) }
+    val journal = remember(accountScope, mode, archiveView?.id) {
+        val conversation = if (mode.encrypted) archiveView?.id else if (mode == UnifiedConversationMode.Ordinary) "ordinary" else null
+        if (accountScope != null && conversation != null) {
+            PersistentPromptJournal(BetalockerDatabase.get(context).promptJournal(), accountScope, conversation)
+        } else null
+    }
+    LaunchedEffect(journal) {
+        if (journal != null && latestWire == null) {
+            latestWire = withContext(Dispatchers.IO) { runCatching { journal.latest() }.getOrNull() }
+        }
+    }
+    var savePrompts by remember(promptScope, journal) {
+        mutableStateOf(journal != null && contextPrefs.getBoolean("persistSnapshots", true))
+    }
+    fun updateSnapshotPreference(enabled: Boolean) {
+        savePrompts = enabled
+        if (journal != null) contextPrefs.edit().putBoolean("persistSnapshots", enabled).apply()
+    }
     var consentPromptSaving by remember(promptScope) { mutableStateOf(false) }
     var clearPrompts by remember(promptScope) { mutableStateOf(false) }
     var showPromptRetention by remember(promptScope) { mutableStateOf(false) }
@@ -144,7 +182,7 @@ internal fun UnifiedChatScreen(
     }
     val onStop by rememberUpdatedState {
         visibilityVersion++
-        shareRecentOnce = false
+        showContinuity = false
         promptMemory.clear()
         showTools = false
         showArchives = false
@@ -330,17 +368,24 @@ internal fun UnifiedChatScreen(
     }
     if (viewVersions) archiveView?.let { ImportedConversationDialog(it, { viewVersions = false }, "档案中的回复版本") }
     openedPrompt?.let { ReplyPromptDialog(it, exportPrompt) { openedPrompt = null } }
-    if (showPromptRetention && encryptedHistory != null) {
+    if (showContinuity) ChatContinuityDialog(continuity, onClose = { showContinuity = false }) { edited ->
+        continuity = edited
+        contextPrefs.edit().putBoolean("enabled", edited.enabled).putInt("rounds", edited.rounds)
+            .putInt("tokens", edited.inputTokens).apply()
+        showContinuity = false
+    }
+    if (showPromptRetention && (journal != null || encryptedHistory != null)) {
         AlertDialog(
             onDismissRequest = { showPromptRetention = false },
             title = { Text("当前会话的提示词留存") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(if (savePrompts) "后续脱敏快照将随本会话加密保存。" else "后续快照仅保留在本页内存。")
-                    Text("最多 12 条、32 KiB，7 天后隐藏并在下次打开或写入时清理。离开会话后，新记录的保存开关关闭。")
+                    Text(if (savePrompts) "本机正在保存脱敏的请求快照。" else "后续快照仅保留在本页内存。")
+                    Text(if (journal != null) "此账户的快照默认留存，不自动清理。可随时手动删除当前会话的记录。"
+                        else "旧档案内最多保存 12 条或 32 KiB，保留 7 天。离开会话后重新选择是否保存。")
                     TextButton(onClick = {
                         showPromptRetention = false
-                        if (savePrompts) savePrompts = false else consentPromptSaving = true
+                        if (savePrompts) updateSnapshotPreference(false) else consentPromptSaving = true
                     }) { Text(if (savePrompts) "停止保存新记录" else "启用加密保存") }
                 }
             },
@@ -348,12 +393,13 @@ internal fun UnifiedChatScreen(
             dismissButton = { TextButton(onClick = { showPromptRetention = false; clearPrompts = true }) { Text("清除已有记录") } },
         )
     }
-    if (consentPromptSaving && encryptedHistory != null) {
+    if (consentPromptSaving && (journal != null || encryptedHistory != null)) {
         AlertDialog(
             onDismissRequest = { consentPromptSaving = false },
             title = { Text("在本会话保存提示词快照？") },
-            text = { Text("仅保存接下来成功回复的脱敏记录。快照随本会话加密，最多 12 条，保留 7 天。本次退出即停止保存。") },
-            confirmButton = { TextButton(onClick = { savePrompts = true; consentPromptSaving = false }) { Text("确认保存") } },
+            text = { Text(if (journal != null) "将保存后续脱敏请求与状态，直至手动清除。"
+                else "将保存接下来成功回复的脱敏记录，最多 12 条，保留 7 天。") },
+            confirmButton = { TextButton(onClick = { updateSnapshotPreference(true); consentPromptSaving = false }) { Text("确认保存") } },
             dismissButton = { TextButton(onClick = { consentPromptSaving = false }) { Text("取消") } },
         )
     }
@@ -367,14 +413,17 @@ internal fun UnifiedChatScreen(
                 promptMemory.clear()
                 latestWire = null
                 val history = encryptedHistory
-                if (history != null) {
+                if (history != null || journal != null) {
                     val epoch = visibilityVersion
                     busy = true
                     scope.launch {
                         try {
                             val updated = withContext(Dispatchers.IO) {
-                                checkNotNull(history.clearPromptSnapshots())
-                                conversations.loadHistory(ConversationHistorySource.UnlockedArchive(history))
+                                journal?.clear()
+                                history?.let {
+                                    checkNotNull(it.clearPromptSnapshots())
+                                    conversations.loadHistory(ConversationHistorySource.UnlockedArchive(it))
+                                }
                             }
                             if (visibilityVersion == epoch) archiveView = updated
                         } catch (cancelled: CancellationException) {
@@ -440,6 +489,7 @@ internal fun UnifiedChatScreen(
                     scope.launch {
                         try {
                             val updated = withContext(Dispatchers.IO) {
+                                journal?.clear()
                                 if (deleting) {
                                     openedArchive.history.delete()
                                     null
@@ -501,7 +551,7 @@ internal fun UnifiedChatScreen(
         val messageId = if (history != null) row.promptMessageId else row.id
         val key = messageId?.let { ReplyPromptKey(promptScope, it, version) }
         val local = key?.let { promptMemory.get(it) }
-        if (local != null || history == null || messageId == null) {
+        if (local != null || (history == null && journal == null) || messageId == null) {
             openedPrompt = OpenReplyPrompt(title, local)
             return
         }
@@ -509,7 +559,9 @@ internal fun UnifiedChatScreen(
         busy = true
         scope.launch {
             try {
-                val record = withContext(Dispatchers.IO) { history.promptSnapshot(messageId, version) }
+                val record = withContext(Dispatchers.IO) {
+                    journal?.forReply(messageId, version) ?: history?.promptSnapshot(messageId, version)
+                }
                 if (visibilityVersion == epoch) openedPrompt = OpenReplyPrompt(title, record)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -528,22 +580,30 @@ internal fun UnifiedChatScreen(
             val epoch = visibilityVersion
             busy = true
             replyError = null
-            val capture = if (index == null) PromptRequestCapture() else null
-            val persist = savePrompts
+            val replyId = sheet.row.promptMessageId?.let { UUID.fromString(it) } ?: UUID.randomUUID()
+            val journalId = if (encryptedHistory == null) sheet.row.id else replyId.toString()
+            val persistJournal = savePrompts && journal != null
+            val capture = if (index == null) {
+                journal?.takeIf { persistJournal }?.capture(journalId, sheet.versions.alternatives.size + 1) ?: PromptRequestCapture()
+            } else null
+            val persist = savePrompts && journal == null
             scope.launch {
                 try {
                     val result = withContext(Dispatchers.IO) {
-                        val endpoint = ChatGptSubscription.dialogueEndpoint(context, model, effort, capture = capture) {
+                        val endpoint = ChatGptSubscription.dialogueEndpoint(context, model, effort, capture = capture, expectedScope = accountScope) {
                             check(withContext(Dispatchers.Main.immediate) { visibilityVersion == epoch && mode == selectedMode })
                         }
                         val target = sheet.archiveTarget
                         if (encryptedHistory != null && target != null) {
                             var messageId: String? = null
                             if (index == null) {
-                                val generated = send.generateArchiveCandidate(encryptedHistory, target, publicPrompt, endpoint, capture.takeIf { persist })
+                                val generated = send.generateArchiveCandidate(encryptedHistory, target, publicPrompt, endpoint, capture.takeIf { persist }, replyId)
                                 when (generated) {
                                     is UnifiedChatResult.Rejected -> return@withContext ReplyUpdate(error = generated.message)
-                                    is UnifiedChatResult.Sent -> messageId = generated.reply.messageId
+                                    is UnifiedChatResult.Sent -> {
+                                        messageId = generated.reply.messageId
+                                        capture?.snapshot?.let { if (persistJournal) journal?.attach(it) }
+                                    }
                                 }
                             } else if (!send.chooseArchiveVersion(encryptedHistory, target, index)) {
                                 return@withContext ReplyUpdate(error = "档案已有更新，请重新打开版本。")
@@ -570,9 +630,12 @@ internal fun UnifiedChatScreen(
                         val variants = if (index != null) sheet.versions.choosing(index) else {
                             sheet.versions.added(sheet.original.text, ChatReplyVersion(checkNotNull(generated).text, provider, model))
                         } ?: return@withContext ReplyUpdate(error = "没有新的可用版本。")
-                        if (repository != null && !repository.updateReplyVersions(sheet.row.id, sheet.row.replyVersions, variants)) {
-                            return@withContext ReplyUpdate(error = "保存时记录已有更新，请重试。")
-                        }
+                        val saved = if (repository != null) BetalockerDatabase.get(context).runInTransaction(java.util.concurrent.Callable {
+                            repository.updateReplyVersions(sheet.row.id, sheet.row.replyVersions, variants).also { updated ->
+                                if (updated && generated != null && persistJournal) capture?.snapshot?.let { journal?.attach(it) }
+                            }
+                        }) else true
+                        if (!saved) return@withContext ReplyUpdate(error = "保存时记录已有更新，请重试。")
                         ReplyUpdate(
                             variants = variants,
                             promptMessageId = sheet.row.id.takeIf { index == null },
@@ -580,7 +643,7 @@ internal fun UnifiedChatScreen(
                         )
                     }
                     if (epoch == visibilityVersion && selectedMode == mode) {
-                        replyError = result.error
+                        replyError = result.error ?: if (capture?.storageFailed == true) "已收到回复，快照状态未能更新。" else null
                         capture?.snapshot?.let { wire ->
                             latestWire = wire
                             val message = result.promptMessageId
@@ -626,7 +689,7 @@ internal fun UnifiedChatScreen(
             messages = lines,
             busy = busy,
             status = status ?: availability,
-            sendAvailable = availability == null && !showingOldHistory && (!mode.encrypted || archiveView != null),
+            sendAvailable = availability == null && ownedReady && !showingOldHistory && (!mode.encrypted || archiveView != null),
             attachmentsAllowed = availability == null && !mode.encrypted && !showingOldHistory,
             feedbackEnabled = mode == UnifiedConversationMode.Ordinary && !showingOldHistory,
             historyOnly = showingOldHistory,
@@ -691,12 +754,10 @@ internal fun UnifiedChatScreen(
                                     onClick = { useMemory = !useMemory; showOptions = false },
                                 )
                             }
-                            if (!showingOldHistory && mode in setOf(UnifiedConversationMode.Ordinary, UnifiedConversationMode.NamedOrdinary)) {
-                                DropdownMenuItem(
-                                    text = { Text(if (shareRecentOnce) "取消发送相关近轮" else "仅下次发送随附相关近轮") },
-                                    onClick = { shareRecentOnce = !shareRecentOnce; showOptions = false },
-                                )
-                            }
+                            if (!showingOldHistory) DropdownMenuItem(
+                                text = { Text("会话连续与输入预算") },
+                                onClick = { showOptions = false; showContinuity = true },
+                            )
                             if (mode == UnifiedConversationMode.Ordinary) {
                                 DropdownMenuItem(text = { Text("表达库") }, onClick = { showOptions = false; showExpressions = true })
                                 DropdownMenuItem(
@@ -737,15 +798,15 @@ internal fun UnifiedChatScreen(
                                 onClick = {
                                     showOptions = false
                                     openedPrompt = OpenReplyPrompt("最近请求 · 提示词", latestWire?.takeIf {
-                                        it.retainedAt(System.currentTimeMillis())
+                                        journal != null || it.retainedAt(System.currentTimeMillis())
                                     })
                                 },
                             )
-                            if (encryptedHistory != null) DropdownMenuItem(
+                            if (encryptedHistory != null || journal != null) DropdownMenuItem(
                                 text = { Text("提示词留存设置") },
                                 onClick = { showOptions = false; showPromptRetention = true },
                             )
-                            if (encryptedHistory == null && latestWire != null) DropdownMenuItem(
+                            if (encryptedHistory == null && journal == null && latestWire != null) DropdownMenuItem(
                                 text = { Text("清除提示词记录") },
                                 onClick = { showOptions = false; clearPrompts = true },
                             )
@@ -764,18 +825,22 @@ internal fun UnifiedChatScreen(
                 }
             },
             onSend = { input, photos ->
-                if (availability == null && !busy && roomHistory == null) {
+                if (availability == null && ownedReady && !busy && roomHistory == null) {
                     val selectedMode = mode
                     val selectedHistory = encryptedHistory
                     val selectedMemory = openedMemory.takeIf { useMemory && selectedMode != UnifiedConversationMode.Temporary }
                     val allowExpressions = useExpressions
-                    val recent = if (shareRecentOnce) DialogueContextBuilder.turns(lines) else emptyList()
-                    shareRecentOnce = false
+                    val recent = if (continuity.enabled && !selectedMode.encrypted) {
+                        DialogueContextBuilder.turns(pageRows, continuity.rounds)
+                    } else emptyList()
+                    val selectedContinuity = continuity
                     val selectedPractice = tools.allowedPractice(studyPractice)
                     studyPractice = null
                     val requestedVersion = visibilityVersion
-                    val capture = PromptRequestCapture()
-                    val persist = savePrompts
+                    val replyId = UUID.randomUUID()
+                    val persistJournal = savePrompts && journal != null
+                    val persist = savePrompts && journal == null
+                    val capture = journal?.takeIf { persistJournal }?.capture(replyId.toString(), 0) ?: PromptRequestCapture()
                     busy = true
                     status = null
                     scope.launch {
@@ -783,7 +848,7 @@ internal fun UnifiedChatScreen(
                             val result = withContext(Dispatchers.IO) {
                                 val answer = send.send(
                                     selectedMode, input, photos.size, photos.isNotEmpty(), allowExpressions,
-                                    selectedMemory, ChatGptSubscription.dialogueEndpoint(context, model, effort, photos, capture) {
+                                    selectedMemory, ChatGptSubscription.dialogueEndpoint(context, model, effort, photos, capture, expectedScope = accountScope) {
                                         check(withContext(Dispatchers.Main.immediate) { visibilityVersion == requestedVersion })
                                     },
                                     archive = selectedHistory,
@@ -791,14 +856,33 @@ internal fun UnifiedChatScreen(
                                     else localRole.guidance(DialoguePolicy.choose(input)),
                                     studyPractice = selectedPractice, approvedRecentTurns = recent,
                                     savePromptFrom = capture.takeIf { persist },
+                                    continuity = selectedContinuity, accountScope = accountScope, replyId = replyId,
                                 )
+                                val newRows = (answer as? UnifiedChatResult.Sent)?.reply?.let { reply ->
+                                    if (selectedMode.encrypted) emptyList() else {
+                                        val owner = accountScope.takeIf { selectedMode == UnifiedConversationMode.Ordinary }
+                                        listOf(
+                                            ChatLine("user", reply.userText, at = reply.at, contextOwner = owner),
+                                            ChatLine("assistant", reply.text, at = reply.at, id = reply.messageId,
+                                                expressionProvider = provider, expressionModel = model, contextOwner = owner),
+                                        )
+                                    }
+                                }.orEmpty()
+                                if (newRows.isNotEmpty() && selectedMode == UnifiedConversationMode.Ordinary && accountScope != null) {
+                                    val database = BetalockerDatabase.get(context)
+                                    database.runInTransaction {
+                                        database.dao().insertChatMessages(newRows.map { it.toChatEntity() })
+                                        if (persistJournal) capture.snapshot?.let { journal?.attach(it) }
+                                    }
+                                }
                                 if (answer is UnifiedChatResult.Sent && selectedMode != UnifiedConversationMode.Temporary) {
+                                    if (selectedMode.encrypted && persistJournal) capture.snapshot?.let { journal?.attach(it) }
                                     localRole.recordCompletedTurn(answer.reply.diagnostics.scene)
                                 }
                                 val updated = if (answer is UnifiedChatResult.Sent && selectedHistory != null) {
                                     conversations.loadHistory(ConversationHistorySource.UnlockedArchive(selectedHistory))
                                 } else null
-                                answer to updated
+                                Triple(answer, updated, newRows)
                             }
                             if (mode == selectedMode && visibilityVersion == requestedVersion) when (val answer = result.first) {
                                 is UnifiedChatResult.Rejected -> {
@@ -807,6 +891,7 @@ internal fun UnifiedChatScreen(
                                 }
                                 is UnifiedChatResult.Sent -> {
                                     val reply = answer.reply
+                                    if (capture.storageFailed) status = "回复已收到，请求快照的完成状态未能写入。"
                                     capture.snapshot?.let { wire ->
                                         latestWire = wire
                                         promptMemory.put(ReplyPromptKey(promptScope, reply.messageId, 0), wire)
@@ -816,11 +901,8 @@ internal fun UnifiedChatScreen(
                                         latestSpokenReplyId = visibleUnifiedChatLines(selectedMode, emptyList(), null, result.second)
                                             .lastOrNull()?.id
                                     } else {
-                                        val additions = listOf(
-                                            ChatLine("user", reply.userText, at = reply.at),
-                                            ChatLine("assistant", reply.text, at = reply.at, id = reply.messageId, expressionProvider = provider, expressionModel = model),
-                                        )
-                                        pageRows = (pageRows + additions).takeLast(ChatHistoryWindow)
+                                        val additions = result.third
+                                        pageRows = (pageRows + additions).takeLast(120)
                                         latestSpokenReplyId = additions.last().id
                                         if (selectedMode == UnifiedConversationMode.Ordinary) saveOrdinary(additions)
                                     }
