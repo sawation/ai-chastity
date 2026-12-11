@@ -234,6 +234,7 @@ internal object ChatGptSubscription {
         bitmaps: List<Bitmap> = emptyList(),
         capture: PromptRequestCapture? = null,
         expectedScope: String? = chatScope(context),
+        maySend: () -> Boolean = { true },
         beforeSend: suspend () -> Unit,
     ): DialogueTextEndpoint {
         val selected = lazy { bitmaps.map { it.scaledForUpload() } }
@@ -244,7 +245,7 @@ internal object ChatGptSubscription {
             capture = capture,
         ) { body ->
             beforeSend()
-            sendCompletion(context, model, body, capture) { check(chatScope(context) == expectedScope) }
+            sendCompletion(context, model, body, capture) { check(maySend() && chatScope(context) == expectedScope) }
         }
     }
 

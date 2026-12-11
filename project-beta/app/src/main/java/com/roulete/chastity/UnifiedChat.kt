@@ -110,6 +110,13 @@ internal class UnifiedChat(
     private val workingCopy: (() -> SafeRoleVersion?)? = null,
     private val expressions: suspend (String) -> DialogueReference = { DialogueReference() },
 ) {
+    /** The lab injects only a frozen role and this lane's confirmed turns. No chat or reference repository is consulted. */
+    fun experimentPrompt(input: String, history: List<DialogueV2Turn>, role: SafeRoleVersion, settings: LabSettings): DialoguePrompt =
+        DialoguePromptBuilder.build(input, history, useRecentContext = true, reference = null,
+            persona = persona.withWorkingCopy(role),
+            continuity = ChatContinuity(rounds = 20, inputTokens = settings.tokens, examples = settings.examples),
+            allowSceneModules = false)
+
     suspend fun send(
         mode: UnifiedConversationMode,
         input: String,

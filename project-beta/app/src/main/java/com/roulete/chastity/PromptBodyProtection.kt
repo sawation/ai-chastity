@@ -33,17 +33,16 @@ internal class AesPromptBodyProtection(private val key: () -> SecretKey) : Promp
     private fun cipher() = Cipher.getInstance("AES/GCM/NoPadding")
 }
 
-internal object DevicePromptBodyProtection : PromptBodyProtection by AesPromptBodyProtection(::promptKey)
+internal object DevicePromptBodyProtection : PromptBodyProtection by AesPromptBodyProtection({ deviceKey("project-beta-prompt-inspector-v1") })
+internal object PersonaLabDeviceProtection : PromptBodyProtection by AesPromptBodyProtection({ deviceKey("project-beta-persona-lab-v1") })
 
 private val promptKeyLock = Any()
-private const val PromptKeyAlias = "project-beta-prompt-inspector-v1"
-
-private fun promptKey(): SecretKey = synchronized(promptKeyLock) {
+private fun deviceKey(alias: String): SecretKey = synchronized(promptKeyLock) {
     val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-    (store.getKey(PromptKeyAlias, null) as? SecretKey) ?: KeyGenerator.getInstance(
+    (store.getKey(alias, null) as? SecretKey) ?: KeyGenerator.getInstance(
         KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore",
     ).run {
-        init(KeyGenParameterSpec.Builder(PromptKeyAlias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+        init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
             .setKeySize(256)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)

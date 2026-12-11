@@ -172,6 +172,8 @@ private fun AccountScopedChatScreen(
     val promptScope = remember(mode, encryptedHistory, visibilityVersion, accountScope) { UUID.randomUUID().toString() }
     val promptMemory = remember(promptScope) { PromptMemory() }
     var showPromptLab by remember(promptScope) { mutableStateOf(false) }
+    // The document picker may stop the activity. Keep the lab mounted to receive its result.
+    var showPersonaLab by remember(accountScope) { mutableStateOf(false) }
     var latestWire by remember(promptScope) { mutableStateOf<ReplyPromptSnapshot?>(null) }
     var openedPrompt by remember(promptScope) { mutableStateOf<OpenReplyPrompt?>(null) }
     val journal = remember(accountScope, mode, encryptedHistory, archiveView?.id) {
@@ -276,6 +278,7 @@ private fun AccountScopedChatScreen(
         }
     }
     if (showSafeRoles) SafeRoleWorkspaceDialog(safeRoles, persona.withReviewedOriginal(!continuity.legacyRoleProjection), continuity) { showSafeRoles = false }
+    if (showPersonaLab) PersonaLabDialog(accountScope, model, effort, availability == null) { showPersonaLab = false }
     if (showPromptLab) {
         val epoch = visibilityVersion
         val configuredForLab = provider == "chatgpt" && model.isNotBlank()
@@ -844,6 +847,10 @@ private fun AccountScopedChatScreen(
                                     },
                                 )
                             }
+                            DropdownMenuItem(
+                                text = { Text("Persona Lab") },
+                                onClick = { showOptions = false; showPersonaLab = true },
+                            )
                             DropdownMenuItem(
                                 text = { Text("Prompt Lab") },
                                 onClick = { showOptions = false; showPromptLab = true },

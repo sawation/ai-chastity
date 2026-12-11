@@ -60,6 +60,7 @@ internal class PromptRequestCapture(
     private val beforeRequest: ((ReplyPromptSnapshot) -> Unit)? = null,
     private val afterRequest: ((ReplyPromptSnapshot) -> Unit)? = null,
     private val capturePrivateText: Boolean = false,
+    private val beforeProjection: ((ByteArray) -> Unit)? = null,
 ) {
     private var prepared: ReplyPromptSnapshot? = null
     private var committed: ReplyPromptSnapshot? = null
@@ -80,6 +81,7 @@ internal class PromptRequestCapture(
         usage = null
         snapshot = null
         prepared = runCatching {
+            beforeProjection?.invoke(bytes)
             val final = JSONObject(bytes.toString(Charsets.UTF_8))
             val sections = diagnostics.inspectedSections
             val privateKinds = setOf(PromptSectionKind.CurrentInput, PromptSectionKind.History)

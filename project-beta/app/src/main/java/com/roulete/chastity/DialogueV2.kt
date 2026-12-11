@@ -186,9 +186,10 @@ internal object DialoguePromptBuilder {
         attachmentCount: Int = 0,
         studyPractice: StudyPractice? = null,
         continuity: ChatContinuity? = null,
+        allowSceneModules: Boolean = true,
     ): DialoguePrompt = assemble(
         input, history, useRecentContext, reference, budget, candidate, role,
-        memoryFacts, persona, attachmentCount, studyPractice, continuity = continuity,
+        memoryFacts, persona, attachmentCount, studyPractice, continuity = continuity, allowSceneModules = allowSceneModules,
     )
 
     fun experiment(
@@ -216,6 +217,7 @@ internal object DialoguePromptBuilder {
         studyPractice: StudyPractice?,
         lab: PromptLabPlan? = null,
         continuity: ChatContinuity? = null,
+        allowSceneModules: Boolean = true,
     ): DialoguePrompt {
         val customLab = lab != null && persona?.usesLocalMarkdown == true && lab.modules.any(persona::usesLocalDocument)
         val inputTokenBudget = continuity?.inputTokens ?: if (customLab) ChatContinuity().inputTokens else null
@@ -270,7 +272,7 @@ internal object DialoguePromptBuilder {
         }
         val modules = core.toMutableList()
         fun loadOptionalModules() {
-            if (persona == null) return
+            if (persona == null || !allowSceneModules) return
             persona.optional(scene).forEach { (module, guidance) ->
                 val line = guidance?.let { moduleLine(module, it) }
                 when {
