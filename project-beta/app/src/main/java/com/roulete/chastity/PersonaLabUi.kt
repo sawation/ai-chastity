@@ -45,7 +45,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private enum class LabFile { Role, Scene, Zip }
-private enum class LabPage(val title: String) { Setup("资料与计划"), Run("队列与请求"), Review("真人盲审") }
+private enum class LabPage(val title: String) { Setup("资料与计划"), Run("队列与请求"), Compare("横向对比"), Review("真人盲审") }
 private val secureLabDialog = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
 
 @Composable
@@ -56,6 +56,8 @@ internal fun PersonaLabDialog(
     confirmed: Boolean,
     currentModel: String,
     currentEffort: String,
+    memorySource: (() -> List<RoleMemoryFact>)? = null,
+    expressionSource: (suspend (String) -> List<DialogueStyleHint>)? = null,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current.applicationContext
@@ -73,7 +75,8 @@ internal fun PersonaLabDialog(
         RurikoSkillRouter { path -> context.assets.open(path).bufferedReader().use { it.readText() } }.withReviewedOriginal(true)
     }
     val d1 = remember(context) { D1PersonaAssets { path -> context.assets.open(path).bufferedReader().use { it.readText() } } }
-    val runner = remember(repo, persona) { PersonaLabRunner(repo, UnifiedChat(persona)) }
+    val assembler = remember(persona) { UnifiedChat(persona) }
+    val runner = remember(repo, assembler) { PersonaLabRunner(repo, assembler) }
     var workspace by remember(repo) { mutableStateOf<LabWorkspace?>(null) }
     var notice by remember(repo) { mutableStateOf<String?>(null) }
     var busy by remember(repo) { mutableStateOf(false) }
@@ -86,13 +89,43 @@ internal fun PersonaLabDialog(
     var model by remember(currentModel) { mutableStateOf(currentModel.ifBlank { "gpt-synthetic-model" }) }
     var effort by remember(currentEffort) { mutableStateOf(currentEffort) }
     var tokens by remember { mutableStateOf("6000") }
-    var examples by remember { mutableStateOf(false) }
+    var options by remember(repo) { mutableStateOf(LabContextOptions()) }
+    var planMode by remember(repo) { mutableStateOf(LabMode.Fixed) }
+    var repeats by remember(repo) { mutableIntStateOf(1) }
+    var order by remember(repo) { mutableStateOf(LabOrder.RoundFirst) }
+    var turnLimit by remember(repo) { mutableIntStateOf(20) }
+    var freeInput by remember(repo) { mutableStateOf("") }
+    var probeInput by remember(repo) { mutableStateOf("") }
+    var retainedRoles by remember(repo) { mutableStateOf(emptyList<LabVersion>()) }
+    var retainedScenes by remember(repo) { mutableStateOf(emptyList<LabScene>()) }
+    var previews by remember(repo) { mutableStateOf(emptyList<LabRequestPreview>()) }
+    var elapsedSeconds by remember(repo) { mutableIntStateOf(0) }
     var importKind by remember { mutableStateOf(LabFile.Role) }
     var editRole by remember { mutableStateOf<LabVersion?>(null) }
     var confirm by remember(repo) { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     var sendTicket by remember(repo) { mutableStateOf<LabSendTicket?>(null) }
     var inspect by remember(repo) { mutableStateOf<LabAttempt?>(null) }
     val active = workspace?.runs?.firstOrNull { it.id == runId }
+
+    fun presentDraft(draft: LabPlanDraft) {
+        retainedRoles = draft.roles; retainedScenes = draft.scenes
+        roles = draft.roles.map(LabVersion::id).toSet(); scenes = draft.scenes.map(LabScene::id).toSet()
+        model = draft.settings.model; effort = draft.settings.effort; tokens = draft.settings.tokens.toString()
+        options = draft.settings.context ?: LabContextOptions(legacyExamples = draft.settings.examples)
+        planMode = draft.mode; repeats = draft.repeats; order = draft.order; turnLimit = draft.turnLimit; freeInput = draft.freeInput
+    }
+    val roleChoices = (retainedRoles + workspace?.versions.orEmpty()).distinctBy(LabVersion::id)
+    val sceneChoices = (retainedScenes + workspace?.scenes.orEmpty()).distinctBy(LabScene::id)
+    fun settingsDraft() = LabSettings(model, effort, tokens.toIntOrNull() ?: 0, options.legacyExamples, options)
+    fun activeDraft() = LabPlanDraft(roleChoices.filter { it.id in roles }, sceneChoices.filter { it.id in scenes }, settingsDraft(),
+        planMode, if (planMode == LabMode.Fixed) repeats else 1, order, turnLimit, freeInput)
+    fun probe() = probeInput.takeIf(String::isNotBlank) ?: freeInput.takeIf(String::isNotBlank)
+        ?: sceneChoices.firstOrNull { it.id in scenes }?.turns?.firstOrNull() ?: "你好，今天想聊些什么？"
+
+    LaunchedEffect(liveJob) {
+        elapsedSeconds = 0
+        while (liveJob != null) { delay(1000); elapsedSeconds++ }
+    }
 
     DisposableEffect(lifecycle, foreground) {
         val observer = LifecycleEventObserver { _, event ->
@@ -104,6 +137,7 @@ internal fun PersonaLabDialog(
                     liveJob?.cancel()
                     confirm = null
                     inspect = null
+                    previews = emptyList()
                 }
                 else -> Unit
             }
@@ -122,6 +156,7 @@ internal fun PersonaLabDialog(
                 }
             }
             runId = workspace?.runs?.lastOrNull()?.id
+            workspace?.draft?.let(::presentDraft)
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { notice = "无法解锁本机实验仓储。原记录仍保留。" }
     }
@@ -176,15 +211,34 @@ internal fun PersonaLabDialog(
         resumed, provider, linked, accountScope != null, confirmed, modelAllowed(settings), inUse,
     )
 
+    fun showDraftPreviews(allD1: Boolean) {
+        val candidates = if (allD1) D1PersonaAssets.names.mapNotNull { label -> roleChoices.firstOrNull { it.exactSource && it.label == label } }
+            else roleChoices.filter { it.id in roles }
+        if (candidates.isEmpty() || allD1 && candidates.size != 3) { notice = "请先选择角色或打开包含三版 D1 的私有 APK。"; return }
+        val settings = runCatching(::settingsDraft).getOrElse { notice = "请检查模型、推理和预算。"; return }
+        val input = probe()
+        operation {
+            val result = candidates.map { previewPrompt(assembler, input, emptyList(), it, settings) }
+            withContext(Dispatchers.Main) { previews = result }
+            repo.read()
+        }
+    }
+    fun showSlotPreview(run: LabExperiment, slot: LabSlot) = operation {
+        val shot = runner.preview(run, slot)
+        val state = repo.notePreview(run.id, slot, shot.revision)
+        withContext(Dispatchers.Main) { previews = listOf(shot) }
+        state
+    }
+
     fun beginSend(run: LabExperiment, slot: LabSlot, retry: Boolean) {
-        val blocked = localGate(run.settings, busy)
+        val blocked = localGate(run.settingsFor(slot), busy)
         if (blocked != null) {
             if (busy) notice = blocked.message
             else operation { repo.noteDispatch(run.id, blocked) }
             return
         }
         operation {
-            val ticket = try { repo.requestConfirmation(run.id, slot, retry) }
+            val ticket = try { repo.requestConfirmation(run.id, slot, retry, run.previews[slot]) }
             catch (rejection: LabDispatchRejected) { return@operation repo.noteDispatch(run.id, rejection.step) }
             withContext(Dispatchers.Main) { sendTicket = ticket }
             repo.read()
@@ -198,7 +252,7 @@ internal fun PersonaLabDialog(
 
     fun send(ticket: LabSendTicket) {
         val selected = active?.takeIf { it.id == ticket.runId }
-        val blocked = if (selected == null) LabDispatchStep.QueueChanged else localGate(selected.settings, busy)
+        val blocked = if (selected == null) LabDispatchStep.QueueChanged else localGate(selected.settingsFor(ticket.slot), busy)
         if (blocked != null || selected == null) {
             sendTicket = null
             val reason = blocked ?: LabDispatchStep.QueueChanged
@@ -206,7 +260,7 @@ internal fun PersonaLabDialog(
             else operation { repo.noteDispatch(ticket.runId, reason, ticket) }
             return
         }
-        val allowedModel = modelAllowed(selected.settings)
+        val allowedModel = modelAllowed(selected.settingsFor(ticket.slot))
         fun runtimeGate(): LabDispatchStep? {
             if (!foreground.get()) return LabDispatchStep.ForegroundRequired
             val signedIn = ChatGptSubscription.isLinked(context)
@@ -249,8 +303,18 @@ internal fun PersonaLabDialog(
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } })
         return
     }
+    if (previews.isNotEmpty()) {
+        LabPreviewDialog(previews, onClose = { previews = emptyList() }, onExport = exportText)
+        return
+    }
     editRole?.let { version ->
-        LabRoleEditor(version, onClose = { editRole = null }, export = { pack ->
+        LabRoleEditor(version, onClose = { editRole = null }, onlyDraft = { label, pack ->
+            val temporary = LabVersion(UUID.randomUUID(), label, pack, archived = false)
+            retainedRoles = retainedRoles.filterNot { it.id == version.id } + temporary
+            roles = roles - version.id + temporary.id
+            editRole = null
+            notice = "草稿角色已更新。可保存实验草稿或另存实验角色。"
+        }, export = { pack ->
             exportText(ReviewedDocument(ReviewedDocumentType.Json, "persona-role.json", pack.packageJson().toString(2)))
         }) { label, pack ->
             editRole = null
@@ -260,7 +324,7 @@ internal fun PersonaLabDialog(
     }
     inspect?.let { attempt ->
         val comparable = active?.attempts?.firstOrNull { it.id != attempt.id && it.slot.scene == attempt.slot.scene &&
-            it.slot.turn == attempt.slot.turn && it.slot.role != attempt.slot.role && it.request != null }
+            it.slot.turn == attempt.slot.turn && it.slot.repeat == attempt.slot.repeat && it.slot.role != attempt.slot.role && it.request != null }
         LabAttemptDialog(attempt, comparable, exportText) { inspect = null }
         return
     }
@@ -273,11 +337,22 @@ internal fun PersonaLabDialog(
                     LabPage.entries.forEach { tab -> FilterChip(page == tab, { page = tab }, { Text(tab.title) }, enabled = sendTicket == null && !busy) }
                 }
                 notice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                if (busy) Text("正在处理…")
+                if (busy) Text(if (liveJob != null) "本轮处理中 · ${elapsedSeconds} 秒" else "正在处理…")
+                if (page == LabPage.Compare) {
+                    (currentProgress ?: active?.dispatch?.step)?.let { Text(it.message) }
+                }
+                sendTicket?.let { ticket -> active?.takeIf { it.id == ticket.runId }?.let { run ->
+                    Text("待确认 ${run.persona(ticket.slot).label} · ${ticket.slot.scene} 第 ${ticket.slot.turn + 1} 轮 · 第 ${ticket.slot.repeat + 1} 次" +
+                        if (ticket.slot.generation > 0) " · 再生成 ${ticket.slot.generation}" else "")
+                    Text(if (ticket.retry) "上次可能已由服务端处理，明确重试可能再次占用额度。" else "点底部确认才会用当前授权的模型发送这一轮，可能占用额度。")
+                } }
                 val data = workspace
                 if (data != null) when (page) {
                     LabPage.Setup -> {
-                        Text("导入资料只用于实验角色。选择角色、场景和配置后锁定计划。")
+                        Text("可编辑草稿 · 角色、输入与上下文都会在锁定时复制到实验。")
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            LabMode.entries.forEach { mode -> FilterChip(mode == planMode, { planMode = mode }, { Text(mode.label) }, enabled = !busy) }
+                        }
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
                             listOf(LabFile.Role to "角色 JSON", LabFile.Scene to "场景 JSON/JSONL", LabFile.Zip to "实验 ZIP").forEach { (kind, label) ->
                                 TextButton(enabled = !busy, onClick = {
@@ -291,21 +366,36 @@ internal fun PersonaLabDialog(
                             catch (_: Exception) { notice = "无法读取内置安全角色模板。" }
                         }) { Text("从安全模板创建") }
                         if (data.versions.any(LabVersion::archived)) Text("A1 / B1 / C1 已归档，原冻结计划与记录仍可打开。")
-                        data.versions.filterNot(LabVersion::archived).forEach { item ->
+                        roleChoices.filter { !it.archived || it.id in roles }.forEach { item ->
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                FilterChip(item.id in roles, { roles = if (item.id in roles) roles - item.id else roles + item.id }, { Text(item.label) }, enabled = !busy)
-                                TextButton(enabled = !busy, onClick = { editRole = item }) { Text("查看／另存") }
+                                FilterChip(item.id in roles, { roles = if (item.id in roles) roles - item.id else roles + item.id }, { Text(item.label + if (item.archived) "（归档）" else "") }, enabled = !busy)
+                                TextButton(enabled = !busy && !item.archived, onClick = { editRole = item }) { Text("查看／另存") }
                             }
                         }
                         if (roles.size >= 2) {
-                            val chosen = data.versions.filter { it.id in roles }.take(2)
+                            val chosen = roleChoices.filter { it.id in roles }.take(2)
                             if (chosen.size == 2) LabVersionDiff(chosen[0], chosen[1])
                         }
-                        TextButton(enabled = !busy && data.scenes.isNotEmpty(), onClick = { scenes = data.scenes.map(LabScene::id).toSet() }) { Text("选择全部场景") }
-                        data.scenes.forEach { item ->
-                            FilterChip(item.id in scenes, { scenes = if (item.id in scenes) scenes - item.id else scenes + item.id },
-                                { Text("${item.id} · ${item.label} · ${item.turns.size} 轮") }, enabled = !busy)
-                        }
+                        if (planMode == LabMode.Fixed) {
+                            TextButton(enabled = !busy && sceneChoices.isNotEmpty(), onClick = { scenes = sceneChoices.map(LabScene::id).toSet() }) { Text("选择全部场景") }
+                            sceneChoices.forEach { item ->
+                                FilterChip(item.id in scenes, { scenes = if (item.id in scenes) scenes - item.id else scenes + item.id },
+                                    { Text("${item.id} · ${item.label} · ${item.turns.size} 轮") }, enabled = !busy)
+                            }
+                            Text("每场景轮数")
+                            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                (listOf(1, 2, 4, 20) + turnLimit).distinct().sorted().forEach { count -> FilterChip(count == turnLimit,
+                                    { turnLimit = count }, { Text(if (count == 20) "全部" else "$count 轮") }, enabled = !busy) }
+                            }
+                            Text("各角色与场景独立重复")
+                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                (1..5).forEach { count -> FilterChip(count == repeats, { repeats = count }, { Text("$count") }, enabled = !busy) }
+                            }
+                            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                LabOrder.entries.forEach { style -> FilterChip(style == order, { order = style }, { Text(style.label) }, enabled = !busy) }
+                            }
+                        } else OutlinedTextField(freeInput, { if (it.length <= DialogueV2InputLimit) freeInput = it },
+                            label = { Text("自由输入（也可锁定后再填写）") }, enabled = !busy)
                         TextButton(enabled = mayReadCatalog && !busy && resumed, onClick = ::refreshCatalog) { Text("读取当前授权账户的模型菜单") }
                         Text("锁定模型 $model · 推理 ${effort.ifBlank { "默认" }}")
                         if (catalog.isNotEmpty()) {
@@ -330,27 +420,53 @@ internal fun PersonaLabDialog(
                             label = { Text("自定义输入上限") }, singleLine = true, isError = !validBudget,
                             enabled = !busy, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             supportingText = { Text(if (validBudget) "允许 2,000–32,000" else "请输入 2,000–32,000 之间的整数") })
-                        Row { Switch(examples, { examples = it }); Text("使用内置风格示例") }
-                        val planned = roles.size * data.scenes.filter { it.id in scenes }.sumOf { it.turns.size }
-                        Text("计划 $planned 轮。三版四轮 R01 有独立前置验收。每次确认只发一轮，剩余额度未知。")
-                        TextButton(enabled = !busy && planned > 0, onClick = {
+                        LabContextControls(options, busy, memorySource != null, expressionSource != null,
+                            onMemorySnapshot = {
+                                val source = memorySource
+                                if (source != null) operation {
+                                    val facts = source().distinct().take(2)
+                                    withContext(Dispatchers.Main) { options = options.copy(memoryFacts = facts, memory = facts.isNotEmpty()) }
+                                    repo.read()
+                                }
+                            }, onExpressionSnapshot = {
+                                val source = expressionSource
+                                val input = probe()
+                                if (source != null && LabText.accepts(input) && DialogueTextBoundary.acceptsUserText(input)) operation {
+                                    val hints = source(input).distinct().take(3)
+                                    withContext(Dispatchers.Main) { options = options.copy(expressionHints = hints, expressions = hints.isNotEmpty()) }
+                                    repo.read()
+                                }
+                            }, onChange = { options = it })
+                        OutlinedTextField(probeInput, { if (it.length <= DialogueV2InputLimit) probeInput = it }, enabled = !busy,
+                            label = { Text("离线预览消息（可选）") })
+                        Row(Modifier.horizontalScroll(rememberScrollState())) {
+                            TextButton(enabled = !busy, onClick = { showDraftPreviews(false) }) { Text("预览所选角色") }
+                            TextButton(enabled = !busy, onClick = { showDraftPreviews(true) }) { Text("预览三版 D1") }
+                            TextButton(enabled = !busy, onClick = {
+                                runCatching(::activeDraft).onSuccess { draft -> operation { repo.saveDraft(draft) } }
+                                    .onFailure { notice = "请检查草稿的模型、预算和输入。" }
+                            }) { Text("保存草稿") }
+                        }
+                        val planned = if (planMode == LabMode.Fixed) roles.size * repeats * sceneChoices.filter { it.id in scenes }.sumOf { minOf(it.turns.size, turnLimit) }
+                            else if (freeInput.isBlank()) 0 else roles.size
+                        Text("已计划 $planned 次请求。角色 ${roles.size} 个 · ${if (planMode == LabMode.Fixed) "场景 ${scenes.size} 个、重复 $repeats 次" else "自由输入"}。每次发送都需重新确认。")
+                        TextButton(enabled = !busy, onClick = {
                             if (!validBudget) { notice = "预算无效：请输入 2,000–32,000。"; return@TextButton }
-                            val selectedRoles = roles
-                            val selectedScenes = scenes
-                            val locked = runCatching { LabSettings(model, effort, tokens.toInt(), examples) }.getOrElse {
-                                notice = "模型、推理或预算设置无效。"
+                            val locked = runCatching(::activeDraft).getOrElse {
+                                notice = "模型、预算或草稿输入无效。"
                                 return@TextButton
                             }
-                            confirm = "锁定 $planned 轮的角色和场景？模型 ${locked.model}，推理 ${locked.effort.ifBlank { "默认" }}，输入上限 ${locked.tokens} tokens。现在只保存计划。" to {
+                            if (locked.roles.isEmpty() || (locked.mode == LabMode.Fixed && locked.scenes.isEmpty())) {
+                                notice = "请至少选择一个角色，连续场景还需选择场景。"; return@TextButton
+                            }
+                            val lanes = if (locked.mode == LabMode.Fixed) "场景 ${locked.scenes.joinToString { it.id }}，各重复 ${locked.repeats} 次，${locked.order.label}。" else "自由实验可逐轮扩展。"
+                            confirm = "锁定 ${locked.mode.label}，目前共 $planned 次请求？角色 ${locked.roles.size} 个。$lanes 模型 ${locked.settings.model}，推理 ${locked.settings.effort.ifBlank { "默认" }}，输入上限 ${locked.settings.tokens} tokens。这里只保存计划。" to {
                                 operation {
-                                    val dataToCheck = repo.read()
-                                    val firstTurns = dataToCheck.scenes.filter { it.id in selectedScenes }.flatMap(LabScene::turns)
-                                    val probe = firstTurns.maxByOrNull(::estimateDialogueTokens) ?: error("请选择有效场景。")
-                                    dataToCheck.versions.filter { it.id in selectedRoles }.forEach { version ->
-                                        UnifiedChat(persona).experimentPrompt(probe, emptyList(), version.role(), locked)
-                                    }
-                                    val run = repo.start(selectedRoles, selectedScenes, locked)
-                                    withContext(Dispatchers.Main) { runId = run.id; page = LabPage.Run }
+                                    val inputs = if (locked.mode == LabMode.Fixed) locked.scenes.flatMap { it.turns.take(locked.turnLimit) } else listOf(locked.freeInput).filter(String::isNotBlank)
+                                    val probe = inputs.maxByOrNull(::estimateDialogueTokens) ?: "你好。"
+                                    locked.roles.forEach { previewPrompt(assembler, probe, emptyList(), it, locked.settings) }
+                                    val run = repo.startDraft(locked)
+                                    withContext(Dispatchers.Main) { runId = run.id; page = LabPage.Compare }
                                     repo.read()
                                 }
                             }
@@ -363,17 +479,15 @@ internal fun PersonaLabDialog(
                         }
                         val run = active
                         if (run == null) Text("请先锁定实验计划。") else {
-                            Text("已成功 ${run.completed.size}/${run.allSlots.size} · 本阶段 ${run.allowedSlots.size} · 尝试 ${run.attempts.size} · 已捕获请求 ${run.attempts.count { it.request != null }}")
+                            Text("已成功 ${run.completedRounds.size}/${run.allSlots.size} · 本阶段 ${run.allowedSlots.size} · 尝试 ${run.attempts.size} · 已捕获请求 ${run.attempts.count { it.request != null }}")
                             val measured = run.attempts.mapNotNull { it.snapshot?.usage }
                             Text("实值用量 ${measured.size} 条 · 输入 ${measured.mapNotNull { it.input }.takeIf { it.isNotEmpty() }?.sumOf { it.toLong() } ?: "未知"} · 输出 ${measured.mapNotNull { it.output }.takeIf { it.isNotEmpty() }?.sumOf { it.toLong() } ?: "未知"} · 剩余额度未知")
-                            Text("${run.settings.model} · ${run.settings.effort.ifBlank { "默认" }} · ${run.state.name}")
+                            Text("${run.settings.model} · ${run.settings.effort.ifBlank { "默认" }} · ${run.phaseLabel}")
                             Text("已锁定的用户输入上限 ${run.settings.tokens} · 有效本机输入上限 ${run.settings.tokens} · 输出预留 ${DialoguePlanningOutputReserve}（本机计划）")
                             Text(modelWindowDescription(run.settings.model))
                             TextButton(enabled = !busy && sendTicket == null, onClick = {
-                                roles = run.roles.map(LabVersion::id).toSet(); scenes = run.scenes.map(LabScene::id).toSet()
-                                model = run.settings.model; effort = run.settings.effort; examples = run.settings.examples
-                                tokens = run.settings.tokens.toString(); page = LabPage.Setup
-                            }) { Text("到资料与计划新建其他预算") }
+                                presentDraft(run.editableDraft()); page = LabPage.Setup
+                            }) { Text("复制锁定计划为草稿") }
                             run.dispatch?.let { saved ->
                                 Text("本机记录 · ${saved.step.message}")
                                 saved.requiredTokens?.let { Text("本轮最低估算 $it tokens，锁定上限 ${run.settings.tokens}。") }
@@ -388,19 +502,18 @@ internal fun PersonaLabDialog(
                             val retry = previous?.status in setOf(LabStatus.Failed, LabStatus.Uncertain)
                             if (next != null) {
                                 Text("下一轮 ${next.scene} / ${run.persona(next).label} / ${next.turn + 1}")
-                                Text(run.scene(next).turns[next.turn])
-                                val gate = localGate(run.settings, busy)
+                                Text(run.input(next))
+                                val gate = localGate(run.settingsFor(next), busy)
                                 if (gate != null) Text(gate.message)
                                 if (gate == LabDispatchStep.ModelUnavailable) {
                                     TextButton(enabled = mayReadCatalog && !busy && resumed && sendTicket == null, onClick = ::refreshCatalog) { Text("刷新原账户模型菜单") }
                                 }
-                                val ticket = sendTicket
-                                if (ticket != null && ticket.runId == run.id) {
-                                    Text(if (ticket.retry) "上次可能已由服务端处理。底部确认重试可能再次消耗额度。"
-                                        else "请在底部确认。将从当前授权的订阅发送这一轮，可能消耗额度。")
-                                } else TextButton(enabled = !busy && run.state == LabRunState.Ready && (previous == null || retry), onClick = {
-                                    beginSend(run, next, retry)
-                                }) { Text(if (retry) "准备重试该轮" else "发送下一轮") }
+                                if (sendTicket == null) {
+                                    TextButton(enabled = !busy, onClick = { showSlotPreview(run, next) }) { Text("离线预览下一轮") }
+                                    TextButton(enabled = !busy && run.state == LabRunState.Ready && (previous == null || retry), onClick = {
+                                        beginSend(run, next, retry)
+                                    }) { Text(if (retry) "准备重试该轮" else "发送下一轮") }
+                                }
                             } else if (run.pilot && !run.pilotApproved && run.state != LabRunState.Cancelled) {
                                 TextButton(enabled = !busy, onClick = {
                                     confirm = "确认 R01 的 12 轮已通过前置验收？保留这 12 条，开放剩余 ${run.allSlots.size - 12} 轮。" to { operation { repo.approvePilot(run.id) } }
@@ -426,6 +539,18 @@ internal fun PersonaLabDialog(
                                 }
                             }
                         }
+                    }
+                    LabPage.Compare -> if (active == null) Text("请先从资料与计划锁定实验，或从队列选择已有实验。") else key(active.id) {
+                        LabComparisonPanel(active, enabled = !busy && sendTicket == null,
+                            draftSettings = runCatching(::settingsDraft).getOrNull(),
+                            queueFreeRound = { input, chosen, overrides ->
+                                val actual = overrides ?: active.settings
+                                confirm = "把同一输入加入 ${chosen.size} 个角色队列？模型 ${actual.model}，输入预算 ${actual.tokens}。这里只排队。" to {
+                                    operation { repo.appendFreeRound(active.id, input, chosen, overrides) }
+                                }
+                            }, inspect = { inspect = it }, preview = { showSlotPreview(active, it) },
+                            selectReply = { slot -> operation { repo.useReplyForContinuation(active.id, slot) } },
+                            send = { slot, retry -> beginSend(active, slot, retry) })
                     }
                     LabPage.Review -> if (active == null) Text("先在队列中选择一个实验。") else key(active.id) {
                         LabReviewPanel(active, onPersist = { review ->
@@ -470,7 +595,7 @@ private fun loadExperimentDocument(context: Context, uri: Uri, kind: LabFile): L
 }
 
 @Composable
-private fun LabRoleEditor(version: LabVersion, onClose: () -> Unit, export: (SafeRolePack) -> Unit, save: (String, SafeRolePack) -> Unit) {
+private fun LabRoleEditor(version: LabVersion, onClose: () -> Unit, onlyDraft: (String, SafeRolePack) -> Unit, export: (SafeRolePack) -> Unit, save: (String, SafeRolePack) -> Unit) {
     var module by remember(version) { mutableStateOf(RurikoV4TextModule.System) }
     var name by remember(version) { mutableStateOf(version.label) }
     var docs by remember(version) { mutableStateOf(version.pack.markdown.orEmpty()) }
@@ -503,7 +628,9 @@ private fun LabRoleEditor(version: LabVersion, onClose: () -> Unit, export: (Saf
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             TextButton(onClick = { validated { _, pack -> readyToExport = pack } }) { Text("导出当前正文") }
         }
-    }, confirmButton = { TextButton(onClick = { validated(save) }) { Text("另存新版本") } }, dismissButton = { TextButton(onClick = onClose) { Text("关闭") } })
+    }, confirmButton = { TextButton(onClick = { validated(save) }) { Text("另存实验角色") } }, dismissButton = {
+        Row { TextButton(onClick = onClose) { Text("取消") }; TextButton(onClick = { validated(onlyDraft) }) { Text("仅放入草稿") } }
+    })
 }
 
 @Composable
@@ -535,6 +662,11 @@ private fun LabAttemptDialog(attempt: LabAttempt, comparison: LabAttempt?, expor
                 Text("${attempt.status.name} · HTTP ${attempt.snapshot?.httpStatus ?: "未知"} · ${attempt.elapsed ?: "未知"} ms")
                 Text(when (attempt.bodyWritten) { true -> "客户端确认请求体已写出"; false -> "未观察到请求体写出完成"; null -> "请求体写出状态未记录" })
                 attempt.reply?.let { Text(it) }
+                attempt.revision?.let { revision ->
+                    Text(if (revision.changed) "与此前预览不同：${revision.changedSections.joinToString("、")}。" else if (revision.preview != null) "实际请求与预览一致。" else "这次发送没有对应预览。")
+                    Text("请求 SHA-256 ${revision.sent.request} · 历史修订 ${revision.sent.history}")
+                    revision.preview?.let { Text("预览 ${it.request} · 历史 ${it.history}") }
+                }
                 if (attempt.status == LabStatus.Uncertain) Text("未收到可确认的完整响应，服务器是否执行未知。")
                 TextButton(enabled = attempt.snapshot != null, onClick = { inspector = true }) { Text("Prompt Inspector") }
                 TextButton(enabled = attempt.request != null, onClick = { wire = !wire }) { Text("实际请求与同轮对照") }

@@ -290,7 +290,14 @@ private fun AccountScopedChatScreen(
         }
     }
     if (showSafeRoles) SafeRoleWorkspaceDialog(safeRoles, persona.withReviewedOriginal(!continuity.legacyRoleProjection), continuity) { showSafeRoles = false }
-    if (showPersonaLab) PersonaLabDialog(accountScope, provider, linked, confirmed, model, effort) { showPersonaLab = false }
+    if (showPersonaLab) {
+        val permittedMemory = openedMemory?.takeIf { useMemory && mode != UnifiedConversationMode.Temporary && (encryptedHistory?.allowsMemory(it) != false) }
+        val memorySource: (() -> List<RoleMemoryFact>)? = permittedMemory?.let { source -> { source.reviewedFactsFor(RurikoMemoryRole) } }
+        val expressionSource: (suspend (String) -> List<DialogueStyleHint>)? = if (mode == UnifiedConversationMode.Ordinary && useExpressions) {
+            { text -> ExpressionFeedbackStore(context).dialogueReference(text).hints }
+        } else null
+        PersonaLabDialog(accountScope, provider, linked, confirmed, model, effort, memorySource, expressionSource) { showPersonaLab = false }
+    }
     if (showPromptLab) {
         val epoch = visibilityVersion
         val configuredForLab = provider == "chatgpt" && model.isNotBlank()

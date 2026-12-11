@@ -112,10 +112,14 @@ internal class UnifiedChat(
 ) {
     /** The lab injects only a frozen role and this lane's confirmed turns. No chat or reference repository is consulted. */
     fun experimentPrompt(input: String, history: List<DialogueV2Turn>, role: SafeRoleVersion, settings: LabSettings): DialoguePrompt =
-        DialoguePromptBuilder.build(input, history, useRecentContext = true, reference = null,
+        DialoguePromptBuilder.build(input, history, useRecentContext = settings.context?.history != false,
+            reference = settings.context?.takeIf { it.expressions }?.let { DialogueReference(hints = it.expressionHints) },
             persona = persona.withWorkingCopy(role),
-            continuity = ChatContinuity(rounds = 20, inputTokens = settings.tokens, examples = settings.examples),
-            allowSceneModules = false)
+            memoryFacts = settings.context?.takeIf { it.memory }?.memoryFacts.orEmpty(),
+            role = DialogueRoleGuidance(tone = settings.context?.state), studyPractice = settings.context?.business,
+            continuity = ChatContinuity(enabled = settings.context?.history != false, rounds = settings.context?.historyWindow ?: 20, inputTokens = settings.tokens,
+                examples = settings.context?.legacyExamples ?: settings.examples, earlierSummary = settings.context?.earlierSummary == true),
+            allowSceneModules = false, experimentContext = settings.context)
 
     suspend fun send(
         mode: UnifiedConversationMode,

@@ -84,34 +84,37 @@ internal fun parseLabScenes(raw: String): List<LabScene> {
     return rows.map(LabScene::from).also { require(it.map(LabScene::id).distinct().size == it.size) { "场景 ID 重复" } }
 }
 
-internal data class LabSettings(val model: String, val effort: String, val tokens: Int, val examples: Boolean) {
+internal data class LabSettings(val model: String, val effort: String, val tokens: Int, val examples: Boolean,
+    val context: LabContextOptions? = null,
+) {
     init {
         require(model.matches(Regex("[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")) && LabText.accepts(model))
         require(effort in setOf("", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"))
         require(tokens in 2000..32000)
     }
-    fun json() = JSONObject().put("model", model).put("effort", effort).put("tokens", tokens).put("examples", examples)
-    companion object { fun from(row: JSONObject) = LabSettings(row.getString("model"), row.getString("effort"), row.getInt("tokens"), row.getBoolean("examples")) }
+    fun json() = JSONObject().put("model", model).put("effort", effort).put("tokens", tokens).put("examples", examples).put("context", context?.json())
+    companion object { fun from(row: JSONObject) = LabSettings(row.getString("model"), row.getString("effort"), row.getInt("tokens"), row.getBoolean("examples"), row.optJSONObject("context")?.let(LabContextOptions::from)) }
 }
 
-internal data class LabSlot(val role: UUID, val scene: String, val turn: Int) {
-    fun json() = JSONObject().put("role", role.toString()).put("scene", scene).put("turn", turn)
-    companion object { fun from(row: JSONObject) = LabSlot(row.uuid("role"), row.getString("scene"), row.getInt("turn")) }
+internal data class LabSlot(val role: UUID, val scene: String, val turn: Int, val repeat: Int = 0, val generation: Int = 0) {
+    fun original() = copy(generation = 0)
+    fun json() = JSONObject().put("role", role.toString()).put("scene", scene).put("turn", turn).put("repeat", repeat).put("generation", generation)
+    companion object { fun from(row: JSONObject) = LabSlot(row.uuid("role"), row.getString("scene"), row.getInt("turn"), row.optInt("repeat"), row.optInt("generation")) }
 }
 
 internal enum class LabStatus { InFlight, Uncertain, Failed, Blocked, Completed }
 internal data class LabAttempt(
     val id: UUID, val slot: LabSlot, val started: Long, val status: LabStatus,
     val request: JSONObject? = null, val snapshot: ReplyPromptSnapshot? = null,
-    val reply: String? = null, val elapsed: Long? = null, val bodyWritten: Boolean? = null,
+    val reply: String? = null, val elapsed: Long? = null, val bodyWritten: Boolean? = null, val revision: LabWireRevision? = null,
 ) {
     fun json() = JSONObject().put("id", id.toString()).put("slot", slot.json()).put("started", started).put("status", status.name)
         .put("request", request).put("snapshot", snapshot?.encodePromptSnapshot()).put("reply", reply).put("elapsed", elapsed)
-        .put("bodyWritten", bodyWritten)
+        .put("bodyWritten", bodyWritten).put("revision", revision?.json())
     companion object {
         fun from(row: JSONObject) = LabAttempt(row.uuid("id"), LabSlot.from(row.getJSONObject("slot")), row.getLong("started"),
             LabStatus.valueOf(row.getString("status")), row.optJSONObject("request"), row.optJSONObject("snapshot")?.decodePromptSnapshot(),
-            row.opt("reply") as? String, (row.opt("elapsed") as? Number)?.toLong(), row.opt("bodyWritten") as? Boolean)
+            row.opt("reply") as? String, (row.opt("elapsed") as? Number)?.toLong(), row.opt("bodyWritten") as? Boolean, row.optJSONObject("revision")?.let(LabWireRevision::from))
     }
 }
 
@@ -121,38 +124,95 @@ internal data class LabExperiment(
     val pilot: Boolean, val pilotApproved: Boolean = false, val state: LabRunState = LabRunState.Ready,
     val attempts: List<LabAttempt> = emptyList(), val reviews: List<LabHumanReview> = emptyList(),
     val dispatch: LabDispatch? = null,
+    val mode: LabMode = LabMode.Fixed, val repeats: Int = 1, val order: LabOrder = LabOrder.RoleFirst,
+    val freeRounds: List<LabFreeRound> = emptyList(),
+    val previews: Map<LabSlot, LabPreviewRevision> = emptyMap(),
+    val selectedReplies: Map<LabSlot, Int> = emptyMap(),
 ) {
-    val allSlots get() = scenes.flatMap { scene -> roles.flatMap { role -> scene.turns.indices.map { LabSlot(role.id, scene.id, it) } } }
-    val allowedSlots get() = allSlots.filter { !pilot || pilotApproved || it.scene == "R01" }
+    val allSlots: List<LabSlot> get() {
+        if (mode == LabMode.Free) return freeRounds.flatMapIndexed { turn, round ->
+            roles.filter { it.id in round.roles }.map { LabSlot(it.id, LabFreeScene, turn) }
+        }
+        return (0 until repeats).flatMap { repeat -> scenes.flatMap { scene ->
+            if (order == LabOrder.RoundFirst) scene.turns.indices.flatMap { turn -> roles.map { LabSlot(it.id, scene.id, turn, repeat) } }
+            else roles.flatMap { role -> scene.turns.indices.map { LabSlot(role.id, scene.id, it, repeat) } }
+        } }
+    }
+    val allowedSlots get() = allSlots.filter { !pilot || pilotApproved || (it.scene == "R01" && it.repeat == 0) }
     val completed get() = attempts.filter { it.status == LabStatus.Completed }
-    val next get() = allowedSlots.firstOrNull { slot -> completed.none { it.slot == slot } }
+    val completedRounds get() = completed.filter { it.slot.generation == 0 }
+    val next get() = allowedSlots.firstOrNull { slot -> completedRounds.none { it.slot == slot } }
+    val phaseLabel get() = when {
+        state == LabRunState.Cancelled -> "已取消"
+        attempts.any { it.status == LabStatus.InFlight } -> "运行中"
+        state == LabRunState.Paused -> "已暂停"
+        next != null -> "计划已锁定 · 待确认"
+        pilot && !pilotApproved -> "待 R01 验收"
+        mode == LabMode.Free -> "当前轮次完成 · 可继续输入"
+        else -> "已完成"
+    }
+    fun ready(slot: LabSlot): Boolean = slot in allowedSlots && completedRounds.none { it.slot == slot } &&
+        allowedSlots.filter { it.sameLane(slot) && it.turn < slot.turn }.all { item -> completedRounds.any { it.slot == item } }
     fun recentAttempt(slot: LabSlot) = attempts.lastOrNull { it.slot == slot }
     fun persona(slot: LabSlot) = roles.single { it.id == slot.role }
     fun scene(slot: LabSlot) = scenes.single { it.id == slot.scene }
+    fun input(slot: LabSlot): String = if (mode == LabMode.Free) freeRounds[slot.turn].input else scene(slot).turns[slot.turn]
+    fun settingsFor(slot: LabSlot): LabSettings = if (mode == LabMode.Free) freeRounds[slot.turn].overrides ?: settings else settings
+    fun historyFor(slot: LabSlot): List<LabAttempt> = completed.filter { it.slot.sameLane(slot) && it.slot.turn < slot.turn }
+        .groupBy { it.slot.turn }.toSortedMap().values.map { versions ->
+            val selected = selectedReplies[versions.first().slot.original()]
+            versions.firstOrNull { it.slot.generation == selected } ?: versions.minBy { it.slot.generation }
+        }
+    fun nextRegeneration(base: LabSlot): LabSlot? {
+        if (base.generation != 0 || completedRounds.none { it.slot == base }) return null
+        val latest = attempts.lastOrNull { it.slot.original() == base && it.slot.generation > 0 }
+        return when (latest?.status) {
+            null -> base.copy(generation = 1)
+            LabStatus.Completed -> base.copy(generation = latest.slot.generation + 1)
+            LabStatus.Failed, LabStatus.Uncertain -> latest.slot
+            else -> null
+        }
+    }
+    fun editableDraft() = LabPlanDraft(roles, scenes, settings, mode, repeats, order,
+        scenes.maxOfOrNull { it.turns.size } ?: 20)
     fun json() = JSONObject().put("id", id.toString()).put("created", created)
-        .put("mode", "fixed-user-turns").put("roles", JSONArray(roles.map(LabVersion::json))).put("scenes", JSONArray(scenes.map(LabScene::json)))
+        .put("mode", mode.wire).put("repeats", repeats).put("order", order.name)
+        .put("freeRounds", JSONArray(freeRounds.map(LabFreeRound::json))).put("roles", JSONArray(roles.map(LabVersion::json))).put("scenes", JSONArray(scenes.map(LabScene::json)))
         .put("settings", settings.json()).put("pilot", pilot).put("pilotApproved", pilotApproved).put("state", state.name)
         .put("attempts", JSONArray(attempts.map(LabAttempt::json))).put("humanReviews", JSONArray(reviews.map(LabHumanReview::json)))
-        .put("dispatch", dispatch?.json())
+        .put("dispatch", dispatch?.json()).put("phase", phaseLabel)
+        .put("previews", JSONArray(previews.map { (slot, proof) -> JSONObject().put("slot", slot.json()).put("proof", proof.json()) }))
+        .put("selectedReplies", JSONArray(selectedReplies.map { (slot, generation) -> JSONObject().put("slot", slot.json()).put("generation", generation) }))
     companion object {
         fun from(row: JSONObject) = LabExperiment(row.uuid("id"), row.getLong("created"),
             row.getJSONArray("roles").objects().map(LabVersion::from), row.getJSONArray("scenes").objects().map(LabScene::from),
             LabSettings.from(row.getJSONObject("settings")), row.getBoolean("pilot"), row.getBoolean("pilotApproved"),
             LabRunState.valueOf(row.getString("state")), row.getJSONArray("attempts").objects().map(LabAttempt::from),
-            row.getJSONArray("humanReviews").objects().map(LabHumanReview::from), row.optJSONObject("dispatch")?.let(LabDispatch::from))
+            row.getJSONArray("humanReviews").objects().map(LabHumanReview::from), row.optJSONObject("dispatch")?.let(LabDispatch::from),
+            LabMode.entries.firstOrNull { it.wire == row.optString("mode") } ?: LabMode.Fixed, row.optInt("repeats", 1),
+            row.optString("order").takeIf(String::isNotBlank)?.let(LabOrder::valueOf) ?: LabOrder.RoleFirst,
+            row.optJSONArray("freeRounds")?.objects()?.map(LabFreeRound::from).orEmpty(),
+            row.optJSONArray("previews")?.objects()?.associate {
+                LabSlot.from(it.getJSONObject("slot")) to LabPreviewRevision.from(it.getJSONObject("proof"))
+            }.orEmpty(), row.optJSONArray("selectedReplies")?.objects()?.associate {
+                LabSlot.from(it.getJSONObject("slot")) to it.getInt("generation")
+            }.orEmpty())
     }
 }
 
+private fun LabSlot.sameLane(other: LabSlot) = role == other.role && scene == other.scene && repeat == other.repeat
+
 internal data class LabWorkspace(
     val versions: List<LabVersion> = emptyList(), val scenes: List<LabScene> = emptyList(), val runs: List<LabExperiment> = emptyList(),
+    val draft: LabPlanDraft? = null,
 ) {
     fun json() = JSONObject().put("format", 1).put("versions", JSONArray(versions.map(LabVersion::json)))
-        .put("scenes", JSONArray(scenes.map(LabScene::json))).put("runs", JSONArray(runs.map(LabExperiment::json)))
+        .put("scenes", JSONArray(scenes.map(LabScene::json))).put("runs", JSONArray(runs.map(LabExperiment::json))).put("draft", draft?.json())
     companion object {
         fun from(row: JSONObject): LabWorkspace {
             check(row.getInt("format") == 1)
             return LabWorkspace(row.getJSONArray("versions").objects().map(LabVersion::from),
-                row.getJSONArray("scenes").objects().map(LabScene::from), row.getJSONArray("runs").objects().map(LabExperiment::from))
+                row.getJSONArray("scenes").objects().map(LabScene::from), row.getJSONArray("runs").objects().map(LabExperiment::from), row.optJSONObject("draft")?.let(LabPlanDraft::from))
         }
     }
 }

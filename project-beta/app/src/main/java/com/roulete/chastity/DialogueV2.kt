@@ -187,9 +187,11 @@ internal object DialoguePromptBuilder {
         studyPractice: StudyPractice? = null,
         continuity: ChatContinuity? = null,
         allowSceneModules: Boolean = true,
+        experimentContext: LabContextOptions? = null,
     ): DialoguePrompt = assemble(
         input, history, useRecentContext, reference, budget, candidate, role,
         memoryFacts, persona, attachmentCount, studyPractice, continuity = continuity, allowSceneModules = allowSceneModules,
+        experimentContext = experimentContext,
     )
 
     fun experiment(
@@ -218,6 +220,7 @@ internal object DialoguePromptBuilder {
         lab: PromptLabPlan? = null,
         continuity: ChatContinuity? = null,
         allowSceneModules: Boolean = true,
+        experimentContext: LabContextOptions? = null,
     ): DialoguePrompt {
         val customLab = lab != null && persona?.usesLocalMarkdown == true && lab.modules.any(persona::usesLocalDocument)
         val inputTokenBudget = continuity?.inputTokens ?: if (customLab) ChatContinuity().inputTokens else null
@@ -231,7 +234,8 @@ internal object DialoguePromptBuilder {
         val imageGuidance = if (attachmentCount > 0) {
             "\n用户明确选择了 $attachmentCount 张普通图片。只就可见内容和当前问题用文字回答；不核验身份、凭证或行动结果。"
         } else ""
-        val sceneLine = if (exactSource) "" else "\n场景：${scene.label}。 ${scene.guidance}"
+        val sceneLine = if ((experimentContext != null && !experimentContext.scene) || (exactSource && experimentContext?.scene != true)) ""
+            else "\n场景：${scene.label}。 ${scene.guidance}"
         val current = if (continuity == null) "\n当前用户：${JSONObject.quote(input)}" else input
         val labStyle = lab?.styleLines?.takeIf { it.isNotEmpty() }?.joinToString("\n", "\n实验语言设置：\n")
         val continuityInstructions = if (continuity == null) base else base.substringBefore("以下 JSON") +
@@ -253,6 +257,12 @@ internal object DialoguePromptBuilder {
         require(required + cost(current) <= limit)
         var room = limit - required - cost(current) - coreCost
         val skipped = mutableListOf<PromptSelection>()
+        if (experimentContext != null) {
+            if (!experimentContext.scene) skipped += PromptSelection("场景说明", "未启用")
+            if (!experimentContext.history) skipped += PromptSelection("近期历史", "未启用")
+            if (experimentContext.approvedExamples) skipped += PromptSelection("独立偏好例句", "没有额外授权的独立例句；内嵌原文保持完整")
+            if (experimentContext.state == null) skipped += PromptSelection("实验动态状态", "未选择模拟状态")
+        }
         if (persona != null) skipped += persona.sourceDifferences()
         val safeHistory = if (continuity?.enabled == true) history.filter(DialogueContextBuilder::safeForContext) else emptyList()
         if (continuity?.condensedRole == true) {
@@ -308,11 +318,12 @@ internal object DialoguePromptBuilder {
             }
         }
         if (persona != null) skipped += PromptSelection("旧混合技能", "普通聊天仅加载审核版文字角色模块")
-        val tone = role.tone?.takeIf { !exactSource && scene.concise && cost(toneLine(it)) <= room }
+        val tone = role.tone?.takeIf { (experimentContext?.state != null || (!exactSource && scene.concise)) && cost(toneLine(it)) <= room }
+        if (experimentContext?.state != null && tone == null) skipped += PromptSelection("实验动态状态", "预算不足")
         if (tone != null) room -= cost(toneLine(tone))
         val growth = if (!exactSource && scene.supportsExpressionReference) role.growth else emptyList()
         val hints = buildList {
-            if (scene.supportsExpressionReference) {
+            if (scene.supportsExpressionReference || experimentContext?.expressions == true) {
                 val limit = PromptHintLimit - if (tone == null) 0 else 1
                 (growth + reference?.hints.orEmpty()).distinct().take(limit).forEach { hint ->
                     val cost = cost(hintLine(hint))
@@ -344,14 +355,14 @@ internal object DialoguePromptBuilder {
         val examples = if (lab != null) {
             RurikoExampleRetriever.forLab(scene).take(lab.exampleLimit)
         } else listOfNotNull(persona?.let { RurikoExampleRetriever.example(scene) })
-        val localExample = if (!exactSource && continuity?.examples == true && persona != null) {
+        val localExample = if ((!exactSource || experimentContext?.legacyExamples == true) && continuity?.examples == true && persona != null) {
             runCatching { persona.relevantContinuityExample(input) }.getOrElse {
                 skipped += PromptSelection("本机连续示例", "样例库读取或校验失败")
                 null
             }
         } else null
         val exampleInputs = when {
-            exactSource || continuity?.examples == false -> emptyList()
+            (exactSource && experimentContext?.legacyExamples != true) || continuity?.examples == false -> emptyList()
             localExample != null -> listOf("\n本机原创风格示例（与用户无关，只参考交流节奏）：\n" +
                 localExample.beats.joinToString("\n") { (question, answer) ->
                     "示例用户 ${JSONObject.quote(question)}\n示例角色 ${JSONObject.quote(answer)}"
@@ -367,7 +378,7 @@ internal object DialoguePromptBuilder {
             }
         }
         if (exampleInputs.isEmpty() && persona != null) skipped += PromptSelection("示例",
-            if (exactSource) "D1 原文内嵌示例，不另加内置示例" else if (lab?.exampleLimit == 0 || continuity?.examples == false) "未启用示例" else "当前场景无相关示例")
+            if (exactSource && experimentContext?.legacyExamples != true) "D1 原文内嵌示例，不另加内置示例" else if (lab?.exampleLimit == 0 || continuity?.examples == false) "未启用示例" else "当前场景无相关示例")
         val earlierSummary = if (continuity == null) null else {
             val eligible = continuity.enabled && continuity.earlierSummary
             val summary = if (eligible) DialogueContextBuilder.earlierSummary(input, safeHistory.dropLast(continuity.rounds)) else null
@@ -419,7 +430,7 @@ internal object DialoguePromptBuilder {
                 else reviewed(PromptSectionKind.Skill, name, moduleLine(module, guidance))
             }
             if (labStyle != null) reviewed(PromptSectionKind.System, "仅用于本次实验的语言设置", labStyle)
-            reviewed(PromptSectionKind.Scene, scene.label, sceneLine)
+            if (sceneLine.isNotEmpty()) reviewed(PromptSectionKind.Scene, scene.label, sceneLine)
             if (candidate) reviewed(PromptSectionKind.Candidate, "另写一个回复", candidateGuidance)
             if (attachmentCount > 0) reviewed(PromptSectionKind.Photos, "$attachmentCount 张", imageGuidance)
             if (tone != null) reviewed(PromptSectionKind.Tone, tone.label, toneLine(tone))

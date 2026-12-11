@@ -6,13 +6,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
-
-/** Reserved for a future explicitly supplied interactive turn source. Only fixed scene turns are wired. */
-internal fun interface LabTurnSource {
-    fun userTurn(scene: LabScene, turn: Int, completed: List<DialogueV2Turn>): String
-}
 
 internal fun labWire(bytes: ByteArray, settings: LabSettings): JSONObject {
     val body = JSONObject(bytes.toString(Charsets.UTF_8))
@@ -44,7 +38,14 @@ internal fun labWire(bytes: ByteArray, settings: LabSettings): JSONObject {
 }
 
 internal class PersonaLabRunner(private val repository: PersonaLabRepository, private val chat: UnifiedChat) {
-    private val fixedTurns = LabTurnSource { scene, turn, _ -> scene.turns[turn] }
+    fun preview(run: LabExperiment, slot: LabSlot): LabRequestPreview {
+        require(slot.original() in run.allowedSlots) { "此轮不在当前实验范围内。" }
+        return previewPrompt(chat, run.input(slot), history(run, slot), run.persona(slot), run.settingsFor(slot))
+    }
+
+    private fun history(run: LabExperiment, slot: LabSlot) = run.historyFor(slot).map { previous ->
+        DialogueV2Turn(run.input(previous.slot), listOf(checkNotNull(previous.reply)), atMillis = previous.started)
+    }
     /** A saved confirmation is consumed once. This never schedules another turn. */
     suspend fun sendOne(
         ticket: LabSendTicket,
@@ -66,20 +67,24 @@ internal class PersonaLabRunner(private val repository: PersonaLabRepository, pr
         }
         progress(LabDispatchStep.Preparing)
         val slot = ticket.slot
-        val scene = run.scene(slot)
+        val settings = run.settingsFor(slot)
         val started = System.nanoTime()
         var actualBody: JSONObject? = null
+        var wireRevision: LabWireRevision? = null
         var bodyWritten = false
         var boundaryGate: LabDispatchStep? = null
         var terminalObserved = false
         var savedTerminal: LabWorkspace? = null
         var terminalWrite: ((String, ReplyPromptSnapshot) -> Unit)? = null
         val capture = PromptRequestCapture(
-            beforeProjection = { bytes -> actualBody = labWire(bytes, run.settings) },
+            beforeProjection = { bytes ->
+                actualBody = labWire(bytes, settings)
+                wireRevision = LabWireRevision(ticket.preview, labPreviewRevision(bytes, checkNotNull(actualBody)))
+            },
             beforeRequest = { record ->
                 boundaryGate = gate()
                 boundaryGate?.let { throw LabDispatchRejected(it) }
-                repository.recordWire(run.id, row.id, checkNotNull(actualBody), record)
+                repository.recordWire(run.id, row.id, checkNotNull(actualBody), record, wireRevision)
                 progress(LabDispatchStep.Connecting)
             },
             onBodyWritten = { bodyWritten = true; progress(LabDispatchStep.AwaitingSse) },
@@ -98,12 +103,7 @@ internal class PersonaLabRunner(private val repository: PersonaLabRepository, pr
             savedTerminal = saveOutput(reply, snapshot)
         }
         val prompt = try {
-            val history = run.completed.filter { it.slot.scene == slot.scene && it.slot.role == slot.role }
-                .sortedBy { it.slot.turn }.map { previous ->
-                    DialogueV2Turn(scene.turns[previous.slot.turn], listOf(checkNotNull(previous.reply)), atMillis = previous.started)
-                }
-            check(history.size == slot.turn)
-            chat.experimentPrompt(fixedTurns.userTurn(scene, slot.turn, history), history, run.persona(slot).role(), run.settings)
+            chat.experimentPrompt(run.input(slot), history(run, slot), run.persona(slot).role(), settings)
         } catch (budget: LabBudgetExceeded) {
             return finish(LabStatus.Blocked, LabDispatchStep.BudgetTooSmall, requiredTokens = budget.requiredTokens)
         } catch (_: Exception) {
@@ -112,7 +112,7 @@ internal class PersonaLabRunner(private val repository: PersonaLabRepository, pr
         val output = try {
             currentCoroutineContext().ensureActive()
             gate()?.let { throw LabDispatchRejected(it) }
-            endpoint(run.settings, capture).completePrompt(prompt).also { currentCoroutineContext().ensureActive() }
+            endpoint(settings, capture).completePrompt(prompt).also { currentCoroutineContext().ensureActive() }
         } catch (cancelled: CancellationException) {
             if (!terminalObserved) withContext(NonCancellable) { finish(LabStatus.Uncertain, LabDispatchStep.Incomplete) }
             throw cancelled

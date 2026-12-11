@@ -43,7 +43,7 @@ internal data class LabBlindVariant(val number: Int, val role: UUID, val replies
 
 internal fun LabExperiment.blind(scene: LabScene, turn: Int?): List<LabBlindVariant> = roles
     .sortedBy { dialogueFingerprint("$id:${scene.id}:${it.id}") }.mapIndexed { i, role ->
-        LabBlindVariant(i + 1, role.id, completed.filter { row -> row.slot.role == role.id && row.slot.scene == scene.id &&
+        LabBlindVariant(i + 1, role.id, completedRounds.filter { row -> row.slot.role == role.id && row.slot.scene == scene.id && row.slot.repeat == 0 &&
             (turn == null || row.slot.turn == turn) }.sortedBy { it.slot.turn }.map { it.slot.turn to checkNotNull(it.reply) })
     }
 
@@ -72,7 +72,8 @@ internal fun LabExperiment.writeZip(output: OutputStream) = ZipOutputStream(outp
             }
         })
     }).toString(2))
-    add("stats.json", JSONObject().put("planned", allSlots.size).put("completed", completed.size).put("attempts", attempts.size)
+    add("stats.json", JSONObject().put("planned", allSlots.size).put("completed", completedRounds.size).put("attempts", attempts.size)
+        .put("completedRegenerations", completed.size - completedRounds.size)
         .put("serialized", attempts.count { it.request != null })
         .put("knownInputTokens", attempts.mapNotNull { it.snapshot?.usage?.input }.sumOf { it.toLong() })
         .put("knownOutputTokens", attempts.mapNotNull { it.snapshot?.usage?.output }.sumOf { it.toLong() })

@@ -48,7 +48,7 @@ internal fun modelWindowDescription(model: String): String = when (model) {
     else -> "模型上下文窗口：未确认。"
 }
 
-internal data class LabSendTicket(val id: UUID, val runId: UUID, val slot: LabSlot, val retry: Boolean)
+internal data class LabSendTicket(val id: UUID, val runId: UUID, val slot: LabSlot, val retry: Boolean, val preview: LabPreviewRevision? = null)
 
 internal fun labDispatchGate(
     foreground: Boolean, provider: String, linked: Boolean, sameAccount: Boolean,
