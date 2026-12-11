@@ -16,7 +16,7 @@ android {
         applicationId = "com.roulete.chastity"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
+        versionCode = 8
         versionName = "0.1.3"
         manifestPlaceholders["launcherLabel"] = "@string/app_name"
         buildConfigField("boolean", "ENABLE_DEBUG_TOOLS", "false")

@@ -37,27 +37,33 @@ internal object RoleMarkdown {
         if (extra.isNotEmpty()) throw RoleMarkdownException("只能编辑聊天角色文件：${extra.joinToString { roleMarkdownPath(it) }}")
         val missing = required.filter { module -> documents[module]?.any(Char::isLetterOrDigit) != true }
         if (missing.isNotEmpty()) throw RoleMarkdownException("缺少正文：${missing.joinToString { roleMarkdownPath(it) }}")
-        required.forEach { module ->
-            val text = documents.getValue(module)
-            if (text.length > RoleMarkdownModuleLimit) throw RoleMarkdownException("${roleMarkdownPath(module)} 超过 $RoleMarkdownModuleLimit 字符")
-            if (!Charsets.UTF_8.newEncoder().canEncode(text)) throw RoleMarkdownException("${roleMarkdownPath(module)} 含无效 Unicode")
-            text.lineSequence().forEachIndexed { index, line ->
-                val normalized = Normalizer.normalize(line, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
-                val compact = normalized.filter(Char::isLetterOrDigit)
-                val invalid = !DialogueTextBoundary.acceptsUserText(line) && line.isNotBlank() ||
-                    actionLanguage.containsMatchIn(compact) ||
-                    sensitiveMaterial.containsMatchIn(normalized) ||
-                    line.any { Character.getType(it) == Character.FORMAT.toInt() || it.isISOControl() && it != '\t' } ||
-                    '<' in normalized || '>' in normalized.dropWhile { it == '>' || it == ' ' }
-                if (invalid) throw RoleMarkdownException("${roleMarkdownPath(module)} 第 ${index + 1} 行含操作、敏感资料或无法识别的标记，请检查这一行")
-            }
-            val normalizedBody = Normalizer.normalize(text, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
-            if (actionLanguage.containsMatchIn(normalizedBody.filter(Char::isLetterOrDigit))) {
-                throw RoleMarkdownException("${roleMarkdownPath(module)} 含跨行操作或权限表述")
-            }
-        }
+        required.forEach { module -> validateBody(documents.getValue(module), roleMarkdownPath(module)) }
         if (documents.values.sumOf(::estimateDialogueTokens) > RoleMarkdownPackTokens) {
             throw RoleMarkdownException("七份正文合计超过 $RoleMarkdownPackTokens 估算 tokens，请缩短后再启用")
+        }
+    }
+
+    fun validateExperimentNote(note: String) {
+        require(note.length <= 300 && LabText.accepts(note)) { "附加风格资料超出长度或含不适合保存的文字。" }
+        validateBody(note, "实验附加风格资料")
+    }
+
+    private fun validateBody(text: String, source: String) {
+        if (text.length > RoleMarkdownModuleLimit) throw RoleMarkdownException("$source 超过 $RoleMarkdownModuleLimit 字符")
+        if (!Charsets.UTF_8.newEncoder().canEncode(text)) throw RoleMarkdownException("$source 含无效 Unicode")
+        text.lineSequence().forEachIndexed { index, line ->
+            val normalized = Normalizer.normalize(line, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
+            val compact = normalized.filter(Char::isLetterOrDigit)
+            val invalid = !DialogueTextBoundary.acceptsUserText(line) && line.isNotBlank() ||
+                actionLanguage.containsMatchIn(compact) ||
+                sensitiveMaterial.containsMatchIn(normalized) ||
+                line.any { Character.getType(it) == Character.FORMAT.toInt() || it.isISOControl() && it != '\t' } ||
+                '<' in normalized || '>' in normalized.dropWhile { it == '>' || it == ' ' }
+            if (invalid) throw RoleMarkdownException("$source 第 ${index + 1} 行含操作、敏感资料或无法识别的标记，请检查这一行")
+        }
+        val normalizedBody = Normalizer.normalize(text, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
+        if (actionLanguage.containsMatchIn(normalizedBody.filter(Char::isLetterOrDigit))) {
+            throw RoleMarkdownException("$source 含跨行操作或权限表述")
         }
     }
 }

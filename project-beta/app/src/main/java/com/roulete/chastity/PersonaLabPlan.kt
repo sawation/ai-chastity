@@ -36,19 +36,36 @@ internal data class LabContextOptions(
     val memoryFacts: List<RoleMemoryFact> = emptyList(),
     val expressionHints: List<DialogueStyleHint> = emptyList(),
     val historyWindow: Int = 20,
+    val injection: LabInjection? = null,
+    val exampleLimit: Int = 3,
+    val preferenceExamples: List<LabPreferenceExample> = emptyList(),
+    val styleNote: String? = null,
+    val replaceScene: Boolean = false,
 ) {
-    init { require(memoryFacts.size <= 2 && expressionHints.size <= 3 && historyWindow in 1..20) }
+    init {
+        require(memoryFacts.size <= 2 && expressionHints.size <= 3 && historyWindow in 1..20 && exampleLimit in 0..5 &&
+            preferenceExamples.size <= 5 && preferenceExamples.distinctBy { it.key }.size == preferenceExamples.size)
+        require(!replaceScene || !styleNote.isNullOrBlank()) { "先提供用于替代场景说明的资料。" }
+        styleNote?.let(RoleMarkdown::validateExperimentNote)
+    }
     fun json() = JSONObject().put("scene", scene).put("history", history).put("legacyExamples", legacyExamples)
         .put("approvedExamples", approvedExamples).put("expressions", expressions).put("memory", memory)
         .put("business", business?.name).put("state", state?.name).put("earlierSummary", earlierSummary)
         .put("memoryFacts", JSONArray(memoryFacts.map { it.name })).put("expressionHints", JSONArray(expressionHints.map { it.name }))
-        .put("historyWindow", historyWindow)
+        .put("historyWindow", historyWindow).put("injection", injection?.name).put("styleNote", styleNote).apply {
+            if (replaceScene) put("replaceScene", true)
+            if (exampleLimit != 3) put("exampleLimit", exampleLimit)
+            if (preferenceExamples.isNotEmpty()) put("preferenceExamples", JSONArray(preferenceExamples.map(LabPreferenceExample::json)))
+        }
     companion object {
         fun from(row: JSONObject) = LabContextOptions(row.optBoolean("scene"), row.optBoolean("history", true),
             row.optBoolean("legacyExamples"), row.optBoolean("approvedExamples"), row.optBoolean("expressions"), row.optBoolean("memory"),
             (row.opt("business") as? String)?.let(StudyPractice::valueOf), (row.opt("state") as? String)?.let(DialogueRoleTone::valueOf),
             row.optBoolean("earlierSummary"), row.optJSONArray("memoryFacts").readEnums<RoleMemoryFact>(),
-            row.optJSONArray("expressionHints").readEnums<DialogueStyleHint>(), row.optInt("historyWindow", 20))
+            row.optJSONArray("expressionHints").readEnums<DialogueStyleHint>(), row.optInt("historyWindow", 20),
+            (row.opt("injection") as? String)?.let(LabInjection::valueOf), row.optInt("exampleLimit", 3),
+            row.optJSONArray("preferenceExamples")?.let { list -> List(list.length()) { LabPreferenceExample.from(list.getJSONObject(it)) } }.orEmpty(),
+            row.opt("styleNote") as? String, row.optBoolean("replaceScene"))
     }
 }
 
@@ -59,11 +76,13 @@ internal data class LabPlanDraft(
     val roles: List<LabVersion>, val scenes: List<LabScene>, val settings: LabSettings,
     val mode: LabMode = LabMode.Fixed, val repeats: Int = 1, val order: LabOrder = LabOrder.RoundFirst,
     val turnLimit: Int = 20, val freeInput: String = "",
+    val source: UUID? = null, val clonedRounds: List<LabFreeRound> = emptyList(),
 ) {
     init { require(repeats in 1..5 && turnLimit in 1..20 && freeInput.length <= DialogueV2InputLimit && LabText.accepts(freeInput)) }
     fun json() = JSONObject().put("roles", JSONArray(roles.map(LabVersion::json))).put("scenes", JSONArray(scenes.map(LabScene::json)))
         .put("settings", settings.json()).put("mode", mode.name).put("repeats", repeats).put("order", order.name)
-        .put("turnLimit", turnLimit).put("freeInput", freeInput)
+        .put("turnLimit", turnLimit).put("freeInput", freeInput).put("source", source?.toString())
+        .apply { if (clonedRounds.isNotEmpty()) put("clonedRounds", JSONArray(clonedRounds.map(LabFreeRound::json))) }
     companion object {
         fun from(row: JSONObject): LabPlanDraft {
             val roles = row.getJSONArray("roles")
@@ -71,7 +90,8 @@ internal data class LabPlanDraft(
             return LabPlanDraft(List(roles.length()) { LabVersion.from(roles.getJSONObject(it)) },
                 List(scenes.length()) { LabScene.from(scenes.getJSONObject(it)) }, LabSettings.from(row.getJSONObject("settings")),
                 LabMode.valueOf(row.getString("mode")), row.getInt("repeats"), LabOrder.valueOf(row.getString("order")),
-                row.optInt("turnLimit", 20), row.optString("freeInput"))
+                row.optInt("turnLimit", 20), row.optString("freeInput"), (row.opt("source") as? String)?.let(UUID::fromString),
+                row.optJSONArray("clonedRounds")?.let { list -> List(list.length()) { LabFreeRound.from(list.getJSONObject(it)) } }.orEmpty())
         }
     }
 }

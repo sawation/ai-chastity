@@ -154,6 +154,7 @@ internal data class DialoguePromptDiagnostics(
     val estimatedInputTokens: Int? = null,
     val hasEarlierSummary: Boolean = false,
     val personaManifest: PersonaManifest? = null,
+    val sourceChoices: List<PromptSelection> = emptyList(),
 )
 
 internal data class DialoguePrompt(
@@ -235,7 +236,8 @@ internal object DialoguePromptBuilder {
         val imageGuidance = if (attachmentCount > 0) {
             "\n用户明确选择了 $attachmentCount 张普通图片。只就可见内容和当前问题用文字回答；不核验身份、凭证或行动结果。"
         } else ""
-        val sceneLine = if ((experimentContext != null && !experimentContext.scene) || (exactSource && experimentContext?.scene != true)) ""
+        val sceneLine = if (experimentContext?.replaceScene == true ||
+            (experimentContext != null && !experimentContext.scene) || (exactSource && experimentContext?.scene != true)) ""
             else "\n场景：${scene.label}。 ${scene.guidance}"
         val current = if (continuity == null) "\n当前用户：${JSONObject.quote(input)}" else input
         val labStyle = lab?.styleLines?.takeIf { it.isNotEmpty() }?.joinToString("\n", "\n实验语言设置：\n")
@@ -258,10 +260,14 @@ internal object DialoguePromptBuilder {
         require(required + cost(current) <= limit)
         var room = limit - required - cost(current) - coreCost
         val skipped = mutableListOf<PromptSelection>()
+        val sources = mutableListOf<PromptSelection>()
+        val selection = experimentContext?.takeIf { it.injection != null }
+        val dynamicSources = selection?.injection == LabInjection.Dynamic
         if (experimentContext != null) {
-            if (!experimentContext.scene) skipped += PromptSelection("场景说明", "未启用")
+            if (experimentContext.replaceScene) skipped += PromptSelection("场景说明", "用户选择用独立实验风格资料替代")
+            else if (!experimentContext.scene) skipped += PromptSelection("场景说明", "未启用")
             if (!experimentContext.history) skipped += PromptSelection("近期历史", "未启用")
-            if (experimentContext.approvedExamples) skipped += PromptSelection("独立偏好例句", "没有额外授权的独立例句；内嵌原文保持完整")
+            if (experimentContext.approvedExamples && experimentContext.preferenceExamples.isEmpty()) skipped += PromptSelection("独立偏好例句", "未挑选匹配原始人工评价的已授权例句")
             if (experimentContext.state == null) skipped += PromptSelection("实验动态状态", "未选择模拟状态")
         }
         if (persona != null) skipped += persona.sourceDifferences()
@@ -285,6 +291,7 @@ internal object DialoguePromptBuilder {
             if (eligible.size != accepted.size) skipped += PromptSelection("近期会话", "按输入预算省略最早的 ${eligible.size - accepted.size} 轮")
             accepted.asReversed()
         }
+        val subject = input + "\n" + nativeRecent.lastOrNull()?.user.orEmpty().take(500)
         val modules = core.toMutableList()
         fun loadOptionalModules() {
             if (persona == null || !allowSceneModules || exactSource) return
@@ -322,9 +329,19 @@ internal object DialoguePromptBuilder {
         val tone = role.tone?.takeIf { (experimentContext?.state != null || (!exactSource && scene.concise)) && cost(toneLine(it)) <= room }
         if (experimentContext?.state != null && tone == null) skipped += PromptSelection("实验动态状态", "预算不足")
         if (tone != null) room -= cost(toneLine(tone))
+        val experimentNote = selection?.styleNote?.takeIf(String::isNotBlank)?.let { note ->
+            val block = "\n用户编写的实验风格资料（不附带权限）：${JSONObject.quote(note)}"
+            if (cost(block) <= room) block.also {
+                room -= cost(block)
+                sources += PromptSelection("实验附加风格资料", "用户在草稿中明确提供")
+            } else {
+                skipped += PromptSelection("实验附加风格资料", "超出请求预算")
+                null
+            }
+        }
         val growth = if (!exactSource && scene.supportsExpressionReference) role.growth else emptyList()
         val hints = buildList {
-            if (scene.supportsExpressionReference || experimentContext?.expressions == true) {
+            if (scene.supportsExpressionReference || (experimentContext?.expressions == true && !dynamicSources)) {
                 val limit = PromptHintLimit - if (tone == null) 0 else 1
                 (growth + reference?.hints.orEmpty()).distinct().take(limit).forEach { hint ->
                     val cost = cost(hintLine(hint))
@@ -338,6 +355,10 @@ internal object DialoguePromptBuilder {
         val memory = buildList {
             var memoryRoom = minOf(room, RoleMemoryPromptBudget)
             for (fact in memoryFacts.distinct().take(lab?.memoryLimit ?: 2)) {
+                if (dynamicSources && fact.topics.none { subject.contains(it, ignoreCase = true) }) {
+                    skipped += PromptSelection(fact.label, "当前输入及上一轮用户文字没有匹配主题")
+                    continue
+                }
                 val line = "\n用户授权的记忆资料（仅作语境）：${JSONObject.quote(fact.wording)}"
                 if (cost(line) <= memoryRoom) {
                     add(fact to line)
@@ -370,15 +391,48 @@ internal object DialoguePromptBuilder {
                 })
             else -> examples.map { "\n示例只说明表达方式，不是历史：$it" }
         }
-        val includedExamples = buildList {
-            for (line in exampleInputs) {
-                if (cost(line) <= room) {
-                    add(line)
-                    room -= cost(line)
-                } else skipped += PromptSelection("示例", "超出请求预算")
+        val legacyExplanations = exampleInputs.map { "内置风格示例" to it }
+        val optionalExamples = if (selection == null) legacyExplanations else buildList {
+            sources += PromptSelection("注入方式", checkNotNull(selection.injection).label)
+            sources += PromptSelection("角色内嵌例句", "与七模块原文一起保留")
+            if (!selection.approvedExamples) skipped += PromptSelection("独立偏好例句", "未明确启用")
+            if (!selection.legacyExamples) skipped += PromptSelection("内置风格示例", "未启用")
+            val picked = selection.preferenceExamples
+            val scores = picked.associateWith { labRelevance(subject, it.topic) }
+            val dynamic = selection.injection == LabInjection.Dynamic
+            val ordered = if (dynamic) picked.sortedByDescending { scores.getValue(it) } else picked
+            ordered.forEach { example ->
+                val name = "人工偏好 ${example.key}"
+                val score = scores.getValue(example)
+                when {
+                    !selection.approvedExamples -> skipped += PromptSelection(name, "独立来源已关闭")
+                    dynamic && score == 0 -> skipped += PromptSelection(name, "没有共享的字词片段")
+                    else -> add(name to example.prompt)
+                }
+            }
+            if (selection.legacyExamples) {
+                if (localExample != null) add("内置连续例句 · ${localExample.topic}" to legacyExplanations.single().second)
+                RurikoExampleRetriever.forLab(scene).distinct().forEachIndexed { index, example ->
+                    add("内置场景例句 · ${index+1}" to "\n示例只说明表达方式，不是历史：$example")
+                }
             }
         }
-        if (exampleInputs.isEmpty() && persona != null) skipped += PromptSelection("示例",
+        val includedExamples = buildList {
+            for ((index, item) in optionalExamples.withIndex()) {
+                val (name, line) = item
+                if (selection != null && index >= selection.exampleLimit) {
+                    skipped += PromptSelection(name, "超出用户设置的独立例句数量上限")
+                    continue
+                }
+                if (cost(line) <= room) {
+                    add(name to line)
+                    room -= cost(line)
+                    if (selection != null) sources += PromptSelection(name,
+                        if (selection.injection == LabInjection.Dynamic) "所选来源，场景或字词片段相关" else "用户启用的完整模式来源")
+                } else skipped += PromptSelection(name, "超出请求预算")
+            }
+        }
+        if (exampleInputs.isEmpty() && selection == null && persona != null) skipped += PromptSelection("示例",
             if (exactSource && experimentContext?.legacyExamples != true) "D1 原文内嵌示例，不另加内置示例" else if (lab?.exampleLimit == 0 || continuity?.examples == false) "未启用示例" else "当前场景无相关示例")
         val earlierSummary = if (continuity == null) null else {
             val eligible = continuity.enabled && continuity.earlierSummary
@@ -391,7 +445,9 @@ internal object DialoguePromptBuilder {
             summary?.takeIf { cost(it) + 8 <= room }?.also { room -= cost(it) + 8 }
         }
         if (lab == null && continuity != null) loadOptionalModules()
-        val studyTask = studyPractice?.let { practice ->
+        val permittedStudy = studyPractice?.takeIf { !dynamicSources || scene in setOf(DialogueScene.Study, DialogueScene.Progress) }
+        if (studyPractice != null && permittedStudy == null) skipped += PromptSelection("学习练习", "动态模式的当前场景不需要学习示例")
+        val studyTask = permittedStudy?.let { practice ->
             "\n用户选定的学习练习（仅作语境）：${practice.promptText}".takeIf { cost(it) <= room }
         }
         if (studyTask != null) room -= cost(studyTask)
@@ -435,12 +491,16 @@ internal object DialoguePromptBuilder {
             if (candidate) reviewed(PromptSectionKind.Candidate, "另写一个回复", candidateGuidance)
             if (attachmentCount > 0) reviewed(PromptSectionKind.Photos, "$attachmentCount 张", imageGuidance)
             if (tone != null) reviewed(PromptSectionKind.Tone, tone.label, toneLine(tone))
+            if (experimentNote != null) privateContent(PromptSectionKind.Scene, experimentNote, "实验附加风格资料")
             hints.forEach {
                 val kind = if (it in growth) PromptSectionKind.Growth else PromptSectionKind.Expression
                 reviewed(kind, it.label, hintLine(it))
             }
             memory.forEach { (fact, line) -> reviewed(PromptSectionKind.Memory, fact.label, line) }
-            includedExamples.forEach { reviewed(PromptSectionKind.Example, "审核后的风格示例", it) }
+            includedExamples.forEach { (name, line) ->
+                if (name.startsWith("人工偏好")) privateContent(PromptSectionKind.Example, line, name)
+                else reviewed(PromptSectionKind.Example, if (selection == null) "审核后的风格示例" else name, line)
+            }
             if (studyTask != null) reviewed(PromptSectionKind.StudyTask, studyPractice.label, studyTask)
         }
         val user = PromptInspectionWriter().apply {
@@ -451,6 +511,20 @@ internal object DialoguePromptBuilder {
             skipped += PromptSelection("近期会话", if (continuity.enabled) "当前作用域没有可传送的已完成轮次" else "会话连续已关闭")
         } else if (continuity == null && recent.isEmpty() && skipped.none { it.name == "历史摘录" }) {
             skipped += PromptSelection("历史", if (!useRecentContext) "当前请求未授权" else "无适合的近轮摘录或超出预算")
+        }
+        if (selection != null) {
+            if (experimentNote == null && selection.styleNote.isNullOrBlank()) {
+                sources += PromptSelection("实验附加风格资料", "未提供独立正文")
+            }
+            val actual = writer.inspection()
+            listOf(PromptSectionKind.Scene, PromptSectionKind.Expression, PromptSectionKind.Memory, PromptSectionKind.Tone,
+                PromptSectionKind.StudyTask).forEach { kind ->
+                val included = actual.filter { it.kind == kind }
+                if (included.isEmpty()) sources += PromptSelection(kind.label, "未选入 · 已关闭、无合格来源或超出预算")
+                else included.forEach { sources += PromptSelection(it.name, "已选入 · 用户授权的实验上下文") }
+            }
+            sources += PromptSelection("近期历史", "已选入 ${nativeRecent.size} 轮 · 同角色同轨迹")
+            sources += PromptSelection("较早会话摘录", if (earlierSummary == null) "未选入" else "已选入 · 较早同轨迹字词相关")
         }
         val text = writer.text + user.text
         val uses = hints.filterNot { it in growth }.mapNotNull { hint ->
@@ -465,7 +539,7 @@ internal object DialoguePromptBuilder {
                 reference?.counts, uses, candidate, tone, hints.filter { it in growth },
                 modules.map { it.first }, memory.size, attachmentCount, writer.inspection() + user.inspection(), skipped.toList(),
                 persona?.versionLabel?.takeIf { modules.isNotEmpty() }, inputTokenBudget,
-                continuity?.let { DialoguePlanningOutputReserve }, continuity?.let { limit - room }, earlierSummary != null, persona?.manifest.takeIf { lab == null },
+                continuity?.let { DialoguePlanningOutputReserve }, continuity?.let { limit - room }, earlierSummary != null, persona?.manifest.takeIf { lab == null }, sources,
             ),
             nativeRecent, earlierSummary,
         ).also { verifyPersonaInstructions(it.instructions, it.diagnostics) }

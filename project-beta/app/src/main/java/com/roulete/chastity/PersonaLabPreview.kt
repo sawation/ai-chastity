@@ -22,6 +22,7 @@ internal data class LabRequestPreview(
             .put("outputReserve", diagnostics.outputTokenReserve).put("inputEstimate", diagnostics.estimatedInputTokens)
             .put("personaIntegrity", diagnostics.personaManifest?.json()).put("actualUsage", JSONObject.NULL).put("sections", JSONArray(sections))
             .put("skipped", JSONArray(diagnostics.skippedSections.map { JSONObject().put("source", it.name).put("reason", it.reason) }))
+            .put("sourceChoices", JSONArray(diagnostics.sourceChoices.map { JSONObject().put("source", it.name).put("reason", it.reason) }))
             .put("request", request)
     }
 }

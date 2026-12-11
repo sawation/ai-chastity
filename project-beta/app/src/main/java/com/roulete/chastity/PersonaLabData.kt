@@ -165,6 +165,7 @@ internal data class LabExperiment(
     val freeRounds: List<LabFreeRound> = emptyList(),
     val previews: Map<LabSlot, LabPreviewRevision> = emptyMap(),
     val selectedReplies: Map<LabSlot, Int> = emptyMap(),
+    val contrast: LabCloneLink? = null,
 ) {
     val allSlots: List<LabSlot> get() {
         if (mode == LabMode.Free) return freeRounds.flatMapIndexed { turn, round ->
@@ -217,7 +218,7 @@ internal data class LabExperiment(
         .put("freeRounds", JSONArray(freeRounds.map(LabFreeRound::json))).put("roles", JSONArray(roles.map(LabVersion::json))).put("scenes", JSONArray(scenes.map(LabScene::json)))
         .put("settings", settings.json()).put("pilot", pilot).put("pilotApproved", pilotApproved).put("state", state.name)
         .put("attempts", JSONArray(attempts.map(LabAttempt::json))).put("humanReviews", JSONArray(reviews.map(LabHumanReview::json)))
-        .put("dispatch", dispatch?.json()).put("phase", phaseLabel)
+        .put("dispatch", dispatch?.json()).put("phase", phaseLabel).put("contrast", contrast?.json())
         .put("previews", JSONArray(previews.map { (slot, proof) -> JSONObject().put("slot", slot.json()).put("proof", proof.json()) }))
         .put("selectedReplies", JSONArray(selectedReplies.map { (slot, generation) -> JSONObject().put("slot", slot.json()).put("generation", generation) }))
     companion object {
@@ -233,7 +234,7 @@ internal data class LabExperiment(
                 LabSlot.from(it.getJSONObject("slot")) to LabPreviewRevision.from(it.getJSONObject("proof"))
             }.orEmpty(), row.optJSONArray("selectedReplies")?.objects()?.associate {
                 LabSlot.from(it.getJSONObject("slot")) to it.getInt("generation")
-            }.orEmpty())
+            }.orEmpty(), row.optJSONObject("contrast")?.let(LabCloneLink::from))
     }
 }
 
@@ -243,16 +244,19 @@ internal data class LabWorkspace(
     val versions: List<LabVersion> = emptyList(), val scenes: List<LabScene> = emptyList(), val runs: List<LabExperiment> = emptyList(),
     val draft: LabPlanDraft? = null,
     val publications: List<PersonaPublication> = emptyList(),
+    val preferences: PreferenceArchive = PreferenceArchive(),
 ) {
     fun json() = JSONObject().put("format", 1).put("versions", JSONArray(versions.map(LabVersion::json)))
         .put("scenes", JSONArray(scenes.map(LabScene::json))).put("runs", JSONArray(runs.map(LabExperiment::json))).put("draft", draft?.json())
         .put("publications", JSONArray(publications.map(PersonaPublication::json)))
+        .apply { if (preferences.records.isNotEmpty()) put("preferences", preferences.json()) }
     companion object {
         fun from(row: JSONObject): LabWorkspace {
             check(row.getInt("format") == 1)
             return LabWorkspace(row.getJSONArray("versions").objects().map(LabVersion::from),
                 row.getJSONArray("scenes").objects().map(LabScene::from), row.getJSONArray("runs").objects().map(LabExperiment::from),
-                row.optJSONObject("draft")?.let(LabPlanDraft::from), row.optJSONArray("publications")?.objects()?.map(PersonaPublication::from).orEmpty())
+                row.optJSONObject("draft")?.let(LabPlanDraft::from), row.optJSONArray("publications")?.objects()?.map(PersonaPublication::from).orEmpty(),
+                row.optJSONObject("preferences")?.let(PreferenceArchive::from) ?: PreferenceArchive())
         }
     }
 }

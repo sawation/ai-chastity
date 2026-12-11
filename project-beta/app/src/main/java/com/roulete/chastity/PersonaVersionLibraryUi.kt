@@ -272,6 +272,10 @@ internal fun PersonaVersionLibraryDialog(
                                     repo.saveVersion(item?.id, name, pack, notes)
                                 }, { state -> selected = state.versions.last().id; screen = VersionScreen.View })
                             }) { Text("另存独立修订") }
+                            TextButton(enabled = !busy, onClick = {
+                                operation({ repo.saveVersion(item?.id, name, SafeRolePack(markdown = texts), notes, ablation = true) },
+                                    { state -> selected = state.versions.last().id; screen = VersionScreen.View })
+                            }) { Text("另存实验消融版") }
                         } else if (item != null) {
                             TextButton(enabled = !busy, onClick = {
                                 operation({ repo.renameVersion(item.id, name, notes) }, { screen = VersionScreen.View })

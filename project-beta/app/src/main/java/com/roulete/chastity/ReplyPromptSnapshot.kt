@@ -36,6 +36,7 @@ internal data class ReplyPromptSnapshot(
     val outputReserve: Int? = null,
     val inputEstimate: Int? = null,
     val personaIntegrity: PersonaManifest? = null,
+    val sourceChoices: List<PromptSelection> = emptyList(),
 ) {
     fun retainedAt(now: Long): Boolean = sentAt in (now - PromptSnapshotRetentionMillis)..now
 }
@@ -149,6 +150,7 @@ internal class PromptRequestCapture(
                 null, PromptWireOutcome.Unfinished, null, order, skipped, diagnostics.inputTokenBudget,
                 diagnostics.outputTokenReserve, diagnostics.estimatedInputTokens,
                 diagnostics.personaManifest?.let { verifyPersonaInstructions(final.getString("instructions"), diagnostics) },
+                diagnostics.sourceChoices.take(32).map { PromptSelection(safeLabel(it.name), safeLabel(it.reason)) },
             )
         }.getOrNull()
     }
@@ -267,6 +269,7 @@ internal fun ReplyPromptSnapshot.encodePromptSnapshot(): JSONObject = JSONObject
     .put("outputReserve", outputReserve)
     .put("inputEstimate", inputEstimate)
     .put("personaIntegrity", personaIntegrity?.json())
+    .apply { if (sourceChoices.isNotEmpty()) put("sourceChoices", JSONArray(sourceChoices.map { JSONObject().put("name", it.name).put("reason", it.reason) })) }
     .put("status", httpStatus)
     .put("result", outcome.name)
     .put("usage", usage?.let {
@@ -300,6 +303,7 @@ internal fun JSONObject.decodePromptSnapshot(): ReplyPromptSnapshot = ReplyPromp
     (opt("outputReserve") as? Number)?.toInt(),
     (opt("inputEstimate") as? Number)?.toInt(),
     optJSONObject("personaIntegrity")?.let(PersonaManifest::from),
+    optJSONArray("sourceChoices")?.objects(32)?.map { PromptSelection(safeLabel(it.getString("name")), safeLabel(it.getString("reason"))) }.orEmpty(),
 )
 
 internal fun ReplyPromptSnapshot.encodeLocalText(): JSONArray = JSONArray(messages.map { message ->
@@ -411,6 +415,7 @@ private fun ReplyPromptSnapshot.reviewedText(allowLocalText: Boolean = false): S
             proof.modules[module.file]?.let { appendLine("${module.file} · $it") }
         }
     }
+    sourceChoices.forEach { appendLine("${it.name} · ${it.reason}") }
     if (inputEstimate != null) appendLine("组装估算 $inputEstimate tokens（含消息包装余量）")
     if (outputReserve != null) appendLine("本机输出预留 $outputReserve tokens · 服务上下文上限未验证，无服务端预留保证")
     appendLine("实际 tokens · 输入 ${usage?.input ?: "未提供"} · 输出 ${usage?.output ?: "未提供"} · 推理 ${usage?.reasoning ?: "未提供"} · 合计 ${usage?.total ?: "未提供"}")

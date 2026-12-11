@@ -28,13 +28,46 @@ import org.json.JSONObject
 internal fun LabContextControls(
     options: LabContextOptions, busy: Boolean, canReadMemory: Boolean, canReadExpressions: Boolean,
     onMemorySnapshot: () -> Unit, onExpressionSnapshot: () -> Unit, onChange: (LabContextOptions) -> Unit,
+    onChoosePreferences: (() -> Unit)? = null,
 ) {
     var open by remember { mutableStateOf(false) }
     TextButton(onClick = { open = !open }) { Text(if (open) "收起上下文选项" else "选择实验上下文") }
     if (!open) return
-    LabSwitch("场景说明", options.scene, !busy) { onChange(options.copy(scene = it)) }
+    LabSwitch("场景说明", options.scene, !busy && !options.replaceScene) { onChange(options.copy(scene = it)) }
+    var note by remember(options.styleNote) { mutableStateOf(options.styleNote.orEmpty()) }
+    var noteError by remember { mutableStateOf<String?>(null) }
+    OutlinedTextField(note, { if (it.length <= 300) note = it }, enabled = !busy, label = { Text("独立实验风格资料") })
+    noteError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    TextButton(enabled = !busy && note != options.styleNote.orEmpty(), onClick = {
+        try {
+            val clean = note.takeIf(String::isNotBlank)
+            onChange(options.copy(styleNote = clean, replaceScene = options.replaceScene && clean != null,
+                injection = options.injection ?: LabInjection.Full))
+            noteError = null
+        } catch (failure: IllegalArgumentException) { noteError = failure.message }
+    }) { Text("应用或清空这段资料") }
+    LabSwitch("用独立资料替代场景说明", options.replaceScene, !busy && !options.styleNote.isNullOrBlank()) {
+        onChange(options.copy(replaceScene = it))
+    }
     LabSwitch("既有内置示例", options.legacyExamples, !busy) { onChange(options.copy(legacyExamples = it)) }
-    Text("D1 原文内嵌的已批准示例随七模块保留。独立偏好例句当前无可用来源。")
+    Text("D1 内嵌例句随七模块原文保留。下列开关只影响独立选例。")
+    Row(Modifier.horizontalScroll(rememberScrollState())) {
+        LabInjection.entries.forEach { mode -> FilterChip(options.injection == mode,
+            { onChange(options.copy(injection = mode)) }, { Text(mode.label) }, enabled = !busy) }
+    }
+    if (options.injection == null) Text("当前沿用旧计划的选例规则。显式选择模式会改变这一变量。")
+    LabSwitch("使用独立人工偏好例句", options.approvedExamples, !busy && options.preferenceExamples.isNotEmpty()) {
+        onChange(options.copy(approvedExamples = it, injection = options.injection ?: LabInjection.Full))
+    }
+    Text("已选 ${options.preferenceExamples.size} 条独立人工来源。")
+    if (onChoosePreferences != null) TextButton(onClick = onChoosePreferences, enabled = !busy) { Text("选择独立例句") }
+    Text("独立例句数量上限（含已选内置例句）")
+    Row(Modifier.horizontalScroll(rememberScrollState())) {
+        (0..5).forEach { count ->
+            FilterChip(options.exampleLimit == count, { onChange(options.copy(exampleLimit = count,
+                injection = options.injection ?: LabInjection.Full)) }, { Text(count.toString()) }, enabled = !busy)
+        }
+    }
     LabSwitch("同一角色分支的近期历史", options.history, !busy) { onChange(options.copy(history = it)) }
     if (options.history) {
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -187,4 +220,74 @@ internal fun LabComparisonPanel(
             }
         }
     }
+}
+
+@Composable
+internal fun LabPreferenceDialog(
+    pool: PreferenceArchive, existing: List<LabPreferenceExample>, selecting: Boolean, busy: Boolean, notice: String?,
+    import: () -> Unit, remove: (String) -> Unit, select: (List<LabPreferenceExample>) -> Unit, onClose: () -> Unit,
+) {
+    var picked by remember { mutableStateOf(existing) }
+    var opened by remember { mutableStateOf<String?>(null) }
+    var removal by remember { mutableStateOf<String?>(null) }
+    var confirmImport by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onClose, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        title = { Text(if (selecting) "选择独立人工例句" else "真人偏好档案") },
+        text = {
+            Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
+                notice?.let { Text(it) }
+                Text("人工档案 ${pool.records.size} 条 · 双重核对的喜欢例句 ${pool.eligible.size} 条 · 未核实或不适合使用 ${pool.ambiguous} 条")
+                when {
+                    confirmImport -> Text("读取你选择的 V0.4 ZIP。只将四轮原始记录和可核对的人工正样本保存到本地实验区。")
+                    removal != null -> Text("删除来源 $removal 及其关联独立例句？冻结或草稿引用的来源会被保留。")
+                    selecting -> {
+                        Text("最多 5 条。选择后，这些例句可进入每次你确认发送的实验请求。动态模式按当前及上一轮用户文字筛选。")
+                        pool.eligible.forEach { example ->
+                            FilterChip(example in picked, {
+                                picked = if (example in picked) picked - example else picked + example
+                            }, { Text(example.key + " · " + example.reply) },
+                                enabled = !busy && (example in picked || picked.size < 5))
+                        }
+                    }
+                    else -> {
+                        Text("来源为人工评审。候选回复原作者与评价者分开记录；缺失时间和无法对齐的关系保持未知。")
+                        TextButton(enabled = !busy, onClick = { confirmImport = true }) { Text("导入旧版四轮 ZIP") }
+                        pool.evidence.filter { evidence -> pool.records.none { it.id == evidence.sourceId } }.forEach { evidence ->
+                            Text("${evidence.sourceId} · ${evidence.kind.label} · 来源无法对齐")
+                            Text(JSONObject(evidence.original).toString(2), style = MaterialTheme.typography.bodySmall)
+                        }
+                        pool.records.forEach { row ->
+                            TextButton(enabled = !busy, onClick = { opened = if (opened == row.id) null else row.id }) {
+                                Text("第 ${row.round} 轮 · ${row.id}")
+                            }
+                            if (opened == row.id) {
+                                Text(JSONObject(row.original).toString(2), style = MaterialTheme.typography.bodySmall)
+                                pool.evidence.filter { it.sourceId == row.id }.forEach { evidence ->
+                                    Text(evidence.kind.label + if (evidence.exactLink) " · 已对齐原候选" else " · 候选关系未确定")
+                                    Text(JSONObject(evidence.original).toString(2), style = MaterialTheme.typography.bodySmall)
+                                }
+                                TextButton(enabled = !busy, onClick = { removal = row.id }) { Text("删除此来源") }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy, onClick = {
+                when {
+                    confirmImport -> { confirmImport = false; import() }
+                    removal != null -> { remove(checkNotNull(removal)); removal = null }
+                    selecting -> select(picked.filter { it in pool.eligible })
+                    else -> onClose()
+                }
+            }) { Text(if (confirmImport || removal != null) "确认" else if (selecting) "使用这些例句" else "关闭") }
+        },
+        dismissButton = {
+            if (selecting || confirmImport || removal != null) TextButton(onClick = {
+                if (confirmImport || removal != null) { confirmImport = false; removal = null } else onClose()
+            }) { Text("取消") }
+        },
+    )
 }

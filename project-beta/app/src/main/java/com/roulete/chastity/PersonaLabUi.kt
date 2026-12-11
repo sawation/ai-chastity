@@ -42,6 +42,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 private enum class LabFile { Role, Scene, Zip }
@@ -83,13 +85,19 @@ internal fun PersonaLabDialog(
     var liveJob by remember(repo) { mutableStateOf<Job?>(null) }
     var page by remember { mutableStateOf(LabPage.Setup) }
     var runId by remember(repo) { mutableStateOf<UUID?>(null) }
+    var compareRunId by remember(repo) { mutableStateOf<UUID?>(null) }
+    val reviewWrites = remember(repo) { Mutex() }
     var roles by remember(repo) { mutableStateOf(emptySet<UUID>()) }
     var scenes by remember(repo) { mutableStateOf(emptySet<String>()) }
     var catalog by remember(accountScope) { mutableStateOf(emptyList<ChatModelChoice>()) }
     var model by remember(currentModel) { mutableStateOf(currentModel.ifBlank { "gpt-synthetic-model" }) }
     var effort by remember(currentEffort) { mutableStateOf(currentEffort) }
     var tokens by remember { mutableStateOf("6000") }
-    var options by remember(repo) { mutableStateOf(LabContextOptions()) }
+    var options by remember(repo) { mutableStateOf(LabContextOptions(injection = LabInjection.Full)) }
+    var cloneSource by remember(repo) { mutableStateOf<UUID?>(null) }
+    var cloneRounds by remember(repo) { mutableStateOf(emptyList<LabFreeRound>()) }
+    var showPreferences by remember(repo) { mutableStateOf(false) }
+    var selectPreferences by remember(repo) { mutableStateOf(false) }
     var planMode by remember(repo) { mutableStateOf(LabMode.Fixed) }
     var repeats by remember(repo) { mutableIntStateOf(1) }
     var order by remember(repo) { mutableStateOf(LabOrder.RoundFirst) }
@@ -110,6 +118,8 @@ internal fun PersonaLabDialog(
 
     fun presentDraft(draft: LabPlanDraft) {
         retainedRoles = draft.roles; retainedScenes = draft.scenes
+        cloneSource = draft.source
+        cloneRounds = draft.clonedRounds
         roles = draft.roles.map(LabVersion::id).toSet(); scenes = draft.scenes.map(LabScene::id).toSet()
         model = draft.settings.model; effort = draft.settings.effort; tokens = draft.settings.tokens.toString()
         options = draft.settings.context ?: LabContextOptions(legacyExamples = draft.settings.examples)
@@ -118,8 +128,16 @@ internal fun PersonaLabDialog(
     val roleChoices = (workspace?.versions.orEmpty() + retainedRoles).distinctBy(LabVersion::id)
     val sceneChoices = (retainedScenes + workspace?.scenes.orEmpty()).distinctBy(LabScene::id)
     fun settingsDraft() = LabSettings(model, effort, tokens.toIntOrNull() ?: 0, options.legacyExamples, options)
-    fun activeDraft() = LabPlanDraft(roleChoices.filter { it.id in roles }, sceneChoices.filter { it.id in scenes }, settingsDraft(),
-        planMode, if (planMode == LabMode.Fixed) repeats else 1, order, turnLimit, freeInput)
+    fun activeDraft(): LabPlanDraft {
+        val chosen = (retainedRoles.map(LabVersion::id) + roleChoices.map(LabVersion::id)).distinct()
+            .mapNotNull { id -> roleChoices.firstOrNull { it.id == id && id in roles } }
+        val remapped = if (planMode == LabMode.Free && chosen.size == retainedRoles.size && cloneRounds.isNotEmpty()) {
+            val swaps = retainedRoles.map(LabVersion::id).zip(chosen.map(LabVersion::id)).toMap()
+            cloneRounds.map { round -> round.copy(roles = round.roles.map { swaps[it] ?: it }.toSet()) }
+        } else cloneRounds.takeIf { planMode == LabMode.Free }.orEmpty()
+        return LabPlanDraft(chosen, sceneChoices.filter { it.id in scenes }, settingsDraft(), planMode,
+            if (planMode == LabMode.Fixed) repeats else 1, order, turnLimit, freeInput, cloneSource, remapped)
+    }
     fun probe() = probeInput.takeIf(String::isNotBlank) ?: freeInput.takeIf(String::isNotBlank)
         ?: sceneChoices.firstOrNull { it.id in scenes }?.turns?.firstOrNull() ?: "你好，今天想聊些什么？"
 
@@ -179,6 +197,17 @@ internal fun PersonaLabDialog(
         if (uri != null) operation {
             val imported = loadExperimentDocument(context, uri, importKind)
             repo.applyImport(imported)
+        }
+    }
+    val preferenceImport = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) operation {
+            check(accountScope == null || ChatGptSubscription.chatScope(context) == accountScope)
+            val file = File.createTempFile("preference-import-", ".zip", context.cacheDir)
+            try {
+                val bytes = checkNotNull(context.contentResolver.openInputStream(uri)).use { it.readLabBytes(2 * 1024 * 1024) }
+                file.writeBytes(bytes)
+                repo.importPreferences(readPreferenceArchive(file))
+            } finally { file.delete() }
         }
     }
     val exportText = rememberReviewedDocumentExport(context) { saved -> notice = if (saved) "文件已导出。" else "无法导出文件。" }
@@ -303,6 +332,19 @@ internal fun PersonaLabDialog(
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } })
         return
     }
+    if (showPreferences) {
+        val pool = workspace?.preferences ?: PreferenceArchive()
+        LabPreferenceDialog(pool, options.preferenceExamples, selectPreferences, busy, notice,
+            import = { preferenceImport.launch(arrayOf("*/*")) },
+            remove = { id -> operation { repo.removePreference(id) } },
+            select = { picked ->
+                options = options.copy(preferenceExamples = picked, approvedExamples = picked.isNotEmpty(),
+                    injection = options.injection ?: LabInjection.Full)
+                showPreferences = false
+            },
+            onClose = { showPreferences = false })
+        return
+    }
     if (showVersionLibrary && libraryBase != null) {
         PersonaVersionLibraryDialog(repo, libraryBase, { SafeRolePack(markdown = persona.required().toMap()) },
             persona::resolveLegacyDraft, reviewBudget, { accountScope == null || ChatGptSubscription.chatScope(context) == accountScope },
@@ -316,7 +358,7 @@ internal fun PersonaLabDialog(
     editRole?.let { version ->
         LabRoleEditor(version, onClose = { editRole = null }, onlyDraft = { label, pack ->
             val temporary = LabVersion(UUID.randomUUID(), label, pack, archived = false, at = System.currentTimeMillis(),
-                origin = PersonaOrigin.Draft, parent = version.id.takeIf { id -> workspace?.versions.orEmpty().any { it.id == id } }).seal()
+                origin = if (version.origin == PersonaOrigin.Ablation) PersonaOrigin.Ablation else PersonaOrigin.Draft, parent = version.id.takeIf { id -> workspace?.versions.orEmpty().any { it.id == id } }).seal()
             retainedRoles = retainedRoles.filterNot { it.id == version.id } + temporary
             roles = roles - version.id + temporary.id
             editRole = null
@@ -325,7 +367,10 @@ internal fun PersonaLabDialog(
             exportText(ReviewedDocument(ReviewedDocumentType.Json, "persona-role.json", pack.packageJson().toString(2)))
         }) { label, pack ->
             editRole = null
-            operation { repo.saveVersion(version.id.takeIf { id -> repo.read().versions.any { it.id == id } }, label, pack, "") }
+            operation {
+                repo.saveVersion(version.id.takeIf { id -> repo.read().versions.any { it.id == id } }, label, pack, "",
+                    ablation = version.origin == PersonaOrigin.Ablation)
+            }
         }
         return
     }
@@ -336,7 +381,7 @@ internal fun PersonaLabDialog(
         return
     }
 
-    AlertDialog(onDismissRequest = { val ticket = sendTicket; if (ticket != null) dismissSend(ticket) else if (!busy) onClose() }, properties = secureLabDialog, title = { Text("Persona Lab V2.2") },
+    AlertDialog(onDismissRequest = { val ticket = sendTicket; if (ticket != null) dismissSend(ticket) else if (!busy) onClose() }, properties = secureLabDialog, title = { Text("Persona Lab V2.3") },
         text = {
             val scroll = key(page) { rememberScrollState() }
             Column(Modifier.heightIn(max = 540.dp).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -358,6 +403,14 @@ internal fun PersonaLabDialog(
                 if (data != null) when (page) {
                     LabPage.Setup -> {
                         Text("可编辑草稿 · 角色、输入与上下文都会在锁定时复制到实验。")
+                        val source = data.runs.firstOrNull { it.id == cloneSource }
+                        if (source != null) {
+                            val report = runCatching { contrastLab(source, activeDraft()) }.getOrNull()
+                            Text("源实验 ${source.id.toString().take(8)} · ${report?.label ?: "先检查草稿配置"}")
+                            Text("此标签只比较锁定配置；回复差异仍需重复实验和真人判断。")
+                            TextButton(enabled = !busy, onClick = { presentDraft(source.comparisonDraft()) }) { Text("重置为源配置") }
+                            TextButton(enabled = !busy, onClick = { cloneSource = null; cloneRounds = emptyList() }) { Text("解除对照关联与复制轮次") }
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             LabMode.entries.forEach { mode -> FilterChip(mode == planMode, { planMode = mode }, { Text(mode.label) }, enabled = !busy) }
                         }
@@ -403,10 +456,21 @@ internal fun PersonaLabDialog(
                             Row(Modifier.horizontalScroll(rememberScrollState())) {
                                 LabOrder.entries.forEach { style -> FilterChip(style == order, { order = style }, { Text(style.label) }, enabled = !busy) }
                             }
-                        } else OutlinedTextField(freeInput, { if (it.length <= DialogueV2InputLimit) freeInput = it },
+                        } else if (cloneRounds.isNotEmpty()) Text("已复制 ${cloneRounds.size} 个自由输入轮及各自的请求覆盖。")
+                        else OutlinedTextField(freeInput, { if (it.length <= DialogueV2InputLimit) freeInput = it },
                             label = { Text("自由输入（也可锁定后再填写）") }, enabled = !busy)
                         TextButton(enabled = mayReadCatalog && !busy && resumed, onClick = ::refreshCatalog) { Text("读取当前授权账户的模型菜单") }
                         Text("锁定模型 $model · 推理 ${effort.ifBlank { "默认" }}")
+                        val priorConfigs = data.runs.flatMap { run -> listOf(run.settings) + run.freeRounds.mapNotNull { it.overrides } }
+                            .distinctBy { it.model to it.effort }
+                        if (priorConfigs.isNotEmpty()) {
+                            Text("本机历史模型与推理 · 正式发送仍按当前账户校验")
+                            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                priorConfigs.forEach { prior -> FilterChip(model == prior.model && effort == prior.effort, {
+                                    model = prior.model; effort = prior.effort
+                                }, { Text("${prior.model} · ${prior.effort.ifBlank { "默认" }}") }, enabled = !busy) }
+                            }
+                        }
                         if (catalog.isNotEmpty()) {
                             Row(Modifier.horizontalScroll(rememberScrollState())) {
                                 catalog.forEach { option -> FilterChip(model == option.id, { model = option.id; effort = "" }, { Text(option.label) }) }
@@ -445,7 +509,7 @@ internal fun PersonaLabDialog(
                                     withContext(Dispatchers.Main) { options = options.copy(expressionHints = hints, expressions = hints.isNotEmpty()) }
                                     repo.read()
                                 }
-                            }, onChange = { options = it })
+                            }, onChange = { options = it }, onChoosePreferences = { selectPreferences = true; showPreferences = true })
                         OutlinedTextField(probeInput, { if (it.length <= DialogueV2InputLimit) probeInput = it }, enabled = !busy,
                             label = { Text("离线预览消息（可选）") })
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
@@ -457,6 +521,7 @@ internal fun PersonaLabDialog(
                             }) { Text("保存草稿") }
                         }
                         val planned = if (planMode == LabMode.Fixed) roles.size * repeats * sceneChoices.filter { it.id in scenes }.sumOf { minOf(it.turns.size, turnLimit) }
+                            else if (cloneRounds.isNotEmpty()) cloneRounds.sumOf { it.roles.size }
                             else if (freeInput.isBlank()) 0 else roles.size
                         Text("已计划 $planned 次请求。角色 ${roles.size} 个 · ${if (planMode == LabMode.Fixed) "场景 ${scenes.size} 个、重复 $repeats 次" else "自由输入"}。每次发送都需重新确认。")
                         TextButton(enabled = !busy, onClick = {
@@ -471,11 +536,18 @@ internal fun PersonaLabDialog(
                                 notice = "请至少选择一个角色，连续场景还需选择场景。"; return@TextButton
                             }
                             val lanes = if (locked.mode == LabMode.Fixed) "场景 ${locked.scenes.joinToString { it.id }}，各重复 ${locked.repeats} 次，${locked.order.label}。" else "自由实验可逐轮扩展。"
-                            confirm = "锁定 ${locked.mode.label}，目前共 $planned 次请求？角色 ${locked.roles.size} 个。$lanes 模型 ${locked.settings.model}，推理 ${locked.settings.effort.ifBlank { "默认" }}，输入上限 ${locked.settings.tokens} tokens。这里只保存计划。" to {
+                            val contrastLabel = source?.let { " " + contrastLab(it, locked).label + "。" }.orEmpty()
+                            confirm = "锁定 ${locked.mode.label}，目前共 $planned 次请求？角色 ${locked.roles.size} 个。$lanes 模型 ${locked.settings.model}，推理 ${locked.settings.effort.ifBlank { "默认" }}，输入上限 ${locked.settings.tokens} tokens。这里只保存计划。$contrastLabel" to {
                                 operation {
-                                    val inputs = if (locked.mode == LabMode.Fixed) locked.scenes.flatMap { it.turns.take(locked.turnLimit) } else listOf(locked.freeInput).filter(String::isNotBlank)
+                                    val inputs = if (locked.mode == LabMode.Fixed) locked.scenes.flatMap { it.turns.take(locked.turnLimit) }
+                                        else locked.clonedRounds.map(LabFreeRound::input) + listOf(locked.freeInput).filter(String::isNotBlank)
                                     val probe = inputs.maxByOrNull(::estimateDialogueTokens) ?: "你好。"
                                     locked.roles.forEach { previewPrompt(assembler, probe, emptyList(), it, locked.settings) }
+                                    locked.clonedRounds.filter { it.overrides != null }.forEach { round ->
+                                        locked.roles.filter { it.id in round.roles }.forEach { role ->
+                                            previewPrompt(assembler, round.input, emptyList(), role, checkNotNull(round.overrides))
+                                        }
+                                    }
                                     val run = repo.startDraft(locked)
                                     withContext(Dispatchers.Main) { runId = run.id; page = LabPage.Compare }
                                     repo.read()
@@ -496,9 +568,27 @@ internal fun PersonaLabDialog(
                             Text("${run.settings.model} · ${run.settings.effort.ifBlank { "默认" }} · ${run.phaseLabel}")
                             Text("已锁定的用户输入上限 ${run.settings.tokens} · 有效本机输入上限 ${run.settings.tokens} · 输出预留 ${DialoguePlanningOutputReserve}（本机计划）")
                             Text(modelWindowDescription(run.settings.model))
+                            run.contrast?.let { link -> Text("源 ${link.source.toString().take(8)} · 锁定时 ${LabContrast(link.changes).label}") }
                             TextButton(enabled = !busy && sendTicket == null, onClick = {
-                                presentDraft(run.editableDraft()); page = LabPage.Setup
-                            }) { Text("复制锁定计划为草稿") }
+                                presentDraft(run.comparisonDraft()); page = LabPage.Setup
+                            }) { Text("以此计划建立单变量对照草稿") }
+                            val candidates = data.runs.filter { it.id != run.id }
+                            if (candidates.isNotEmpty()) {
+                                Text("与另一锁定计划核对变量")
+                                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                    candidates.forEach { other ->
+                                        FilterChip(compareRunId == other.id, { compareRunId = other.id },
+                                            { Text("实验 ${data.runs.indexOf(other)+1}") }, enabled = !busy && sendTicket == null)
+                                    }
+                                }
+                                val other = candidates.firstOrNull { it.id == compareRunId }
+                                if (other != null) {
+                                    Text("${contrastLab(other, run.comparisonDraft()).label} · 已开放 ${other.allowedSlots.size}/${run.allowedSlots.size} 轮")
+                                    Text("模型 ${other.settings.model} → ${run.settings.model} · 推理 ${other.settings.effort.ifBlank { "默认" }} → ${run.settings.effort.ifBlank { "默认" }}")
+                                    Text("输入预算 ${other.settings.tokens} → ${run.settings.tokens} · 重复 ${other.repeats} → ${run.repeats} · ${other.order.label} → ${run.order.label}")
+                                    Text("只比较计划配置；实际历史、前置阶段进度、模型服务和采样都可能影响结果。")
+                                }
+                            }
                             run.dispatch?.let { saved ->
                                 Text("本机记录 · ${saved.step.message}")
                                 saved.requiredTokens?.let { Text("本轮最低估算 $it tokens，锁定上限 ${run.settings.tokens}。") }
@@ -564,19 +654,27 @@ internal fun PersonaLabDialog(
                             selectReply = { slot -> operation { repo.useReplyForContinuation(active.id, slot) } },
                             send = { slot, retry -> beginSend(active, slot, retry) })
                     }
-                    LabPage.Review -> if (active == null) Text("先在队列中选择一个实验。") else key(active.id) {
-                        LabReviewPanel(active, onPersist = { review ->
-                            val id = active.id
-                            coroutine.launch {
-                                try { workspace = withContext(Dispatchers.IO) { repo.review(id, review) } }
-                                catch (cancelled: CancellationException) { throw cancelled }
-                                catch (_: Exception) { notice = "未能保存评审，请检查内容。" }
-                            }
-                        }, export = {
-                            confirm = "将真人盲审的标注、意见和改写保存到所选位置？" to {
-                                exportText(ReviewedDocument(ReviewedDocumentType.Json, "persona-human-review.json", active.humanReviewsJson().toString(2)))
-                            }
-                        })
+                    LabPage.Review -> {
+                        TextButton(enabled = !busy, onClick = { selectPreferences = false; showPreferences = true }) { Text("既有真人偏好档案") }
+                        if (active == null) Text("先在队列中选择一个实验以继续盲评。") else key(active.id) {
+                            LabReviewPanel(active, onPersist = { review ->
+                                val id = active.id
+                                coroutine.launch(start = CoroutineStart.UNDISPATCHED) {
+                                    try {
+                                        withContext(NonCancellable) {
+                                            reviewWrites.withLock {
+                                                workspace = withContext(Dispatchers.IO) { repo.review(id, review) }
+                                            }
+                                        }
+                                    } catch (cancelled: CancellationException) { throw cancelled }
+                                    catch (_: Exception) { notice = "未能保存评审，请检查内容。" }
+                                }
+                            }, export = {
+                                confirm = "将真人盲审的标注、意见和改写保存到所选位置？" to {
+                                    exportText(ReviewedDocument(ReviewedDocumentType.Json, "persona-human-review.json", active.humanReviewsJson().toString(2)))
+                                }
+                            })
+                        }
                     }
                 }
             }
@@ -701,59 +799,93 @@ private fun LabAttemptDialog(attempt: LabAttempt, comparison: LabAttempt?, expor
 
 @Composable
 private fun LabReviewPanel(run: LabExperiment, onPersist: (LabHumanReview) -> Unit, export: () -> Unit) {
-    if (run.scenes.isEmpty()) return
-    var sceneId by remember { mutableStateOf(run.scenes.first().id) }
-    var turn by remember(sceneId) { mutableStateOf<Int?>(0) }
-    val scene = run.scenes.single { it.id == sceneId }
+    val sceneIds = run.allowedSlots.map(LabSlot::scene).distinct()
+    if (sceneIds.isEmpty()) { Text("当前没有可以盲评的轮次。"); return }
+    var sceneId by remember(run.id, sceneIds) { mutableStateOf(sceneIds.first()) }
+    val sceneRepeats = run.allowedSlots.filter { it.scene == sceneId }.map(LabSlot::repeat).distinct()
+    var repeat by remember(run.id, sceneId, sceneRepeats) { mutableIntStateOf(sceneRepeats.first()) }
+    val turns = run.reviewTurns(sceneId, repeat, null)
+    var turn by remember(run.id, sceneId, repeat, turns) { mutableStateOf<Int?>(turns.firstOrNull()) }
     Row(Modifier.horizontalScroll(rememberScrollState())) {
-        run.scenes.forEach { option -> FilterChip(scene.id == option.id, { sceneId = option.id }, { Text(option.id) }) }
+        sceneIds.forEach { id -> FilterChip(sceneId == id, { sceneId = id }, { Text(id) }) }
+    }
+    if (sceneRepeats.size > 1) Row(Modifier.horizontalScroll(rememberScrollState())) {
+        sceneRepeats.forEach { index -> FilterChip(repeat == index, { repeat = index }, { Text("第 ${index+1} 次") }) }
     }
     Row(Modifier.horizontalScroll(rememberScrollState())) {
         FilterChip(turn == null, { turn = null }, { Text("整组") })
-        scene.turns.indices.forEach { number -> FilterChip(turn == number, { turn = number }, { Text("第 ${number + 1} 轮") }) }
+        turns.forEach { number -> FilterChip(turn == number, { turn = number }, { Text("第 ${number+1} 轮") }) }
     }
-    Text("版本号码在本场稳定，真人记录独立保存。AI 评分未启用。")
-    val options = run.blind(scene, turn)
-    if (options.any { it.replies.size != (if (turn == null) scene.turns.size else 1) }) {
-        Text("所有版本完成当前评审范围后可打分。")
-    } else key(scene.id, turn) {
-        val stored = run.reviews.firstOrNull { it.scene == scene.id && it.turn == turn }
-        var draft by remember { mutableStateOf(stored ?: LabHumanReview(scene.id, turn, LabVerdict.Skip, null, "", "", emptyMap())) }
+    Text("真人盲评 · 同一场次版本号码稳定。评审与正式角色发布独立。")
+    val variants = run.blindReview(sceneId, turn, repeat)
+    val selectedTurns = run.reviewTurns(sceneId, repeat, turn)
+    if (variants.size < 2 || variants.any { it.replies.size != selectedTurns.size }) {
+        Text("当前缺少两组在同一轮次范围都已完成的可比候选。")
+    } else key(sceneId, repeat, turn) {
+        val stored = run.reviews.firstOrNull { it.scene == sceneId && it.turn == turn && it.repeat == repeat }
+        var draft by remember { mutableStateOf(stored ?: LabHumanReview(sceneId, turn, LabVerdict.Unrated, null, "", "", emptyMap(), repeat)) }
+        var custom by remember { mutableStateOf("") }
         val persist by rememberUpdatedState(onPersist)
         val latestStored by rememberUpdatedState(stored)
-        DisposableEffect(Unit) {
-            onDispose {
-                if (draft != latestStored && (latestStored != null || draft.verdict != LabVerdict.Skip ||
-                        draft.notes.isNotEmpty() || draft.rewrite.isNotEmpty() || draft.marks.isNotEmpty())) persist(draft)
-            }
+        val reviewLifecycle = LocalLifecycleOwner.current.lifecycle
+        fun substantive() = draft.verdict != LabVerdict.Unrated || draft.notes.isNotEmpty() || draft.rewrite.isNotEmpty() ||
+            draft.marks.isNotEmpty() || draft.tags.isNotEmpty() || draft.customLabels.isNotEmpty()
+        DisposableEffect(reviewLifecycle) {
+            fun flush() { if (!draft.sameAnnotations(latestStored) && (latestStored != null || substantive())) persist(draft) }
+            val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) flush() }
+            reviewLifecycle.addObserver(observer)
+            onDispose { reviewLifecycle.removeObserver(observer); flush() }
         }
         LaunchedEffect(draft) {
-            if (draft == stored) return@LaunchedEffect
-            delay(300)
-            persist(draft)
+            if (!draft.sameAnnotations(stored) && (stored != null || substantive())) { delay(300); persist(draft) }
         }
-        if (turn == null) scene.turns.forEachIndexed { index, message -> Text("用户 ${index + 1} · $message") }
-        else turn?.let { Text("用户 · ${scene.turns[it]}") }
-        options.forEach { choice ->
-            Text("版本 ${choice.number}", style = MaterialTheme.typography.labelLarge)
-            choice.sentences().forEach { (key, sentence) ->
-                Text(sentence)
-                Row(Modifier.horizontalScroll(rememberScrollState())) {
-                    LabMark.entries.forEach { mark ->
-                        FilterChip(draft.marks[key] == mark, { draft = draft.copy(marks = draft.marks + (key to mark)) }, { Text(mark.label) })
+        Text(when {
+            !draft.sameAnnotations(stored) && substantive() -> "正在保存 · ${draft.verdict.label}"
+            stored != null -> "已保存 · ${stored.verdict.label}"
+            else -> "未评分"
+        })
+        selectedTurns.forEach { number ->
+            val slot = run.allowedSlots.first { it.scene == sceneId && it.repeat == repeat && it.turn == number }
+            Text("第 ${number+1} 轮用户 · ${run.input(slot)}")
+        }
+        variants.forEach { choice ->
+            Text("候选 ${choice.number}", style = MaterialTheme.typography.labelLarge)
+            choice.replies.forEach { (index, _) ->
+                Text("第 ${index+1} 轮")
+                choice.sentences().filter { it.first.startsWith("${choice.number}:$index:") }.forEach { (line, sentence) ->
+                    Text(sentence)
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        LabMark.entries.forEach { mark -> FilterChip(draft.marks[line] == mark, {
+                            draft = draft.copy(marks = if (draft.marks[line] == mark) draft.marks - line else draft.marks + (line to mark))
+                        }, { Text(mark.label) }) }
+                        FilterChip(draft.marks[line] == null, { draft = draft.copy(marks = draft.marks - line) }, { Text("未评分") })
                     }
                 }
             }
         }
         Row(Modifier.horizontalScroll(rememberScrollState())) {
-            options.forEach { choice -> FilterChip(draft.verdict == LabVerdict.Best && draft.best == choice.number,
+            variants.forEach { choice -> FilterChip(draft.verdict == LabVerdict.Best && draft.best == choice.number,
                 { draft = draft.copy(verdict = LabVerdict.Best, best = choice.number) }, { Text("最佳 ${choice.number}") }) }
-            LabVerdict.entries.filterNot { it == LabVerdict.Best }.forEach { verdict -> FilterChip(draft.verdict == verdict,
-                { draft = draft.copy(verdict = verdict, best = null); if (verdict == LabVerdict.Skip) persist(draft) }, { Text(verdict.label) }) }
+            LabVerdict.entries.filterNot { it == LabVerdict.Best }.forEach { verdict ->
+                FilterChip(draft.verdict == verdict, { draft = draft.copy(verdict = verdict, best = null) }, { Text(verdict.label) })
+            }
         }
+        Text("问题标签")
+        LabProblemTags.chunked(4).forEach { group ->
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                group.forEach { tag -> FilterChip(tag in draft.tags, {
+                    draft = draft.copy(tags = if (tag in draft.tags) draft.tags - tag else draft.tags + tag)
+                }, { Text(tag) }) }
+            }
+        }
+        OutlinedTextField(custom, { if (it.length <= 40) custom = it }, label = { Text("自定义标签") }, singleLine = true)
+        TextButton(enabled = custom.isNotBlank() && LabText.accepts(custom) && draft.customLabels.size < 12, onClick = {
+            draft = draft.copy(customLabels = draft.customLabels + custom.trim()); custom = ""
+        }) { Text("添加标签") }
+        draft.customLabels.forEach { tag -> FilterChip(true, { draft = draft.copy(customLabels = draft.customLabels - tag) }, { Text(tag) }) }
         OutlinedTextField(draft.notes, { if (it.length <= 2000) draft = draft.copy(notes = it) }, label = { Text("文字意见") })
         OutlinedTextField(draft.rewrite, { if (it.length <= 4000) draft = draft.copy(rewrite = it) }, label = { Text("你的改写") })
-        TextButton(onClick = { persist(draft) }) { Text("立即保存") }
+        TextButton(enabled = stored != null || substantive(), onClick = { persist(draft) }) { Text("立即保存") }
     }
     TextButton(onClick = export) { Text("导出真人评审 JSON") }
 }

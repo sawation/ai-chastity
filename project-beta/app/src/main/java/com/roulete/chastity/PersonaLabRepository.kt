@@ -79,10 +79,14 @@ internal class PersonaLabRepository(private val file: File, private val protecti
         return all
     }
 
-    fun saveVersion(parent: UUID?, label: String, pack: SafeRolePack, notes: String, copy: Boolean = false): LabWorkspace = edit { current ->
+    fun saveVersion(parent: UUID?, label: String, pack: SafeRolePack, notes: String, copy: Boolean = false, ablation: Boolean = false): LabWorkspace = edit { current ->
         if (parent != null) check(current.versions.any { it.id == parent }) { "父版本已不可用。" }
         val child = LabVersion(UUID.randomUUID(), label, pack, at = System.currentTimeMillis(),
-            origin = if (copy) PersonaOrigin.Copy else PersonaOrigin.Edited, parent = parent, notes = notes)
+            origin = when {
+                ablation || current.versions.any { it.id == parent && it.origin == PersonaOrigin.Ablation } -> PersonaOrigin.Ablation
+                copy -> PersonaOrigin.Copy
+                else -> PersonaOrigin.Edited
+            }, parent = parent, notes = notes)
         current.copy(versions = appendVersions(current.versions, listOf(child)))
     }
 
@@ -121,7 +125,46 @@ internal class PersonaLabRepository(private val file: File, private val protecti
         current.copy(versions = current.versions + seed, publications = previous + receipt)
     }
 
-    fun saveDraft(draft: LabPlanDraft): LabWorkspace = edit { it.copy(draft = draft) }
+    fun importPreferences(archive: PreferenceArchive): LabWorkspace = edit { current ->
+        require(archive.records.all { it.source == PreferenceSource.ArchivedHuman } &&
+            archive.eligible.all { example -> archive.records.any { it.id == example.sourceId } }) { "偏好来源类型不符。" }
+        val existing = current.preferences
+        val known = existing.records.associateBy(ArchivedPreference::id)
+        check(archive.records.all { known[it.id]?.let { stored -> stored == it } != false }) {
+            "已有相同来源 ID 的不同版本，无法覆盖原始评审。"
+        }
+        val records = (existing.records + archive.records).distinctBy(ArchivedPreference::id)
+        val oldExamples = existing.eligible.associateBy(LabPreferenceExample::key)
+        check(archive.eligible.all { oldExamples[it.key]?.let { stored -> stored == it } != false }) {
+            "同一出处的例句对不上原记录，原库保持不变。"
+        }
+        val eligible = (existing.eligible + archive.eligible).distinctBy(LabPreferenceExample::key)
+        val evidence = (existing.evidence + archive.evidence).distinctBy(ArchiveEvidence::key)
+        require(records.size <= 120 && eligible.size <= 200 && evidence.size <= 120) { "偏好资料达到本机上限。" }
+        current.copy(preferences = PreferenceArchive(records, eligible, maxOf(existing.ambiguous, archive.ambiguous), evidence))
+    }
+
+    fun removePreference(id: String): LabWorkspace = edit { current ->
+        fun references(settings: LabSettings?) = settings?.context?.preferenceExamples.orEmpty().any { it.sourceId == id }
+        check(!references(current.draft?.settings) && current.draft?.clonedRounds.orEmpty().none { references(it.overrides) } &&
+            current.runs.none { references(it.settings) || it.freeRounds.any { round -> references(round.overrides) } }) {
+            "此来源仍被草稿或冻结实验使用。"
+        }
+        val pool = current.preferences
+        current.copy(preferences = pool.copy(records = pool.records.filterNot { it.id == id },
+            eligible = pool.eligible.filterNot { it.sourceId == id }, evidence = pool.evidence.filterNot { it.sourceId == id }))
+    }
+
+    private fun LabWorkspace.validateExampleSelection(settings: LabSettings?) {
+        val selected = settings?.context?.preferenceExamples.orEmpty()
+        require(selected.all { it in preferences.eligible }) { "草稿包含未经核对或已移除的独立例句。" }
+    }
+
+    fun saveDraft(draft: LabPlanDraft): LabWorkspace = edit {
+        it.validateExampleSelection(draft.settings)
+        draft.clonedRounds.forEach { round -> it.validateExampleSelection(round.overrides) }
+        it.copy(draft = draft)
+    }
 
     fun notePreview(id: UUID, slot: LabSlot, revision: LabPreviewRevision): LabWorkspace = update(id) { run ->
         check(slot.original() in run.allowedSlots)
@@ -161,21 +204,39 @@ internal class PersonaLabRepository(private val file: File, private val protecti
             }
             val cases = if (draft.mode == LabMode.Fixed) draft.scenes.map { it.copy(turns = it.turns.take(draft.turnLimit)) } else emptyList()
             require(draft.mode == LabMode.Free || cases.isNotEmpty()) { "至少选择一个连续场景" }
-            val free = if (draft.mode == LabMode.Free && draft.freeInput.isNotBlank()) listOf(LabFreeRound(draft.freeInput, versions.map(LabVersion::id).toSet())) else emptyList()
+            current.validateExampleSelection(draft.settings)
+            val free = when {
+                draft.mode != LabMode.Free -> emptyList()
+                draft.clonedRounds.isNotEmpty() -> draft.clonedRounds.also { rounds ->
+                    require(rounds.size <= 20 && rounds.all { round -> versions.map(LabVersion::id).containsAll(round.roles) }) {
+                        "原自由轮的目标角色有变动，请保留原目标或另建自由实验。"
+                    }
+                    rounds.forEach { current.validateExampleSelection(it.overrides) }
+                }
+                draft.freeInput.isNotBlank() -> listOf(LabFreeRound(draft.freeInput, versions.map(LabVersion::id).toSet()))
+                else -> emptyList()
+            }
+            val contrast = draft.source?.let { sourceId ->
+                val source = current.runs.singleOrNull { it.id == sourceId } ?: error("找不到对照源实验。")
+                LabCloneLink(sourceId, contrastLab(source, draft.copy(roles = versions, scenes = cases, clonedRounds = free)).changes)
+            }
             val pilot = cases.size > 1 && versions.size == 3 && cases.any { it.id == "R01" && it.turns.size == 4 }
             val run = LabExperiment(id, System.currentTimeMillis(), versions, cases, draft.settings, pilot,
-                mode = draft.mode, repeats = if (draft.mode == LabMode.Fixed) draft.repeats else 1, order = draft.order, freeRounds = free)
+                mode = draft.mode, repeats = if (draft.mode == LabMode.Fixed) draft.repeats else 1, order = draft.order, freeRounds = free, contrast = contrast)
             require(run.allSlots.size <= 120) { "每个实验最多 120 个计划轮次" }
             current.copy(runs = current.runs + run, draft = draft)
         }.runs.single { it.id == id }
     }
 
-    fun appendFreeRound(id: UUID, input: String, roles: Set<UUID>, overrides: LabSettings? = null): LabWorkspace = update(id) { run ->
-        check(run.mode == LabMode.Free && run.state == LabRunState.Ready && run.next == null && flights[path] == null) {
-            "先处理现有轮次，再添加新输入。"
+    fun appendFreeRound(id: UUID, input: String, roles: Set<UUID>, overrides: LabSettings? = null): LabWorkspace = synchronized(lock) {
+        readLocal().validateExampleSelection(overrides)
+        update(id) { run ->
+            check(run.mode == LabMode.Free && run.state == LabRunState.Ready && run.next == null && flights[path] == null) {
+                "先处理现有轮次，再添加新输入。"
+            }
+            require(run.roles.map(LabVersion::id).containsAll(roles) && run.freeRounds.size < 20 && run.allSlots.size + roles.size <= 120)
+            run.copy(freeRounds = run.freeRounds + LabFreeRound(input, roles, overrides))
         }
-        require(run.roles.map(LabVersion::id).containsAll(roles) && run.freeRounds.size < 20 && run.allSlots.size + roles.size <= 120)
-        run.copy(freeRounds = run.freeRounds + LabFreeRound(input, roles, overrides))
     }
 
     fun setState(id: UUID, state: LabRunState): LabWorkspace = update(id) { run ->
@@ -258,7 +319,12 @@ internal class PersonaLabRepository(private val file: File, private val protecti
 
     fun review(runId: UUID, review: LabHumanReview): LabWorkspace = update(runId) { run ->
         review.validate(run)
-        run.copy(reviews = run.reviews.filterNot { it.scene == review.scene && it.turn == review.turn } + review)
+        val existing = run.reviews.firstOrNull { it.scene == review.scene && it.turn == review.turn && it.repeat == review.repeat }
+        if (review.sameAnnotations(existing)) return@update run
+        val now = System.currentTimeMillis()
+        val references = run.blindReview(review.scene, review.turn, review.repeat).flatMap { it.attempts }
+        val saved = review.copy(at = existing?.at ?: if (existing == null) now else null, updated = now, attempts = references)
+        run.copy(reviews = run.reviews.filterNot { it === existing } + saved)
     }
 
     private fun LabExperiment.changeAttempt(id: UUID, transform: (LabAttempt) -> LabAttempt): LabExperiment {

@@ -5,7 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal enum class PersonaOrigin(val label: String) {
-    PreviousLab("旧实验"), Import("导入"), Edited("编辑"), Copy("副本"), Draft("实验草稿"),
+    PreviousLab("旧实验"), Import("导入"), Edited("编辑"), Copy("副本"), Draft("实验草稿"), Ablation("实验消融"),
     OfficialD1("私人 D1 原包"), PreviousOfficial("升级前正式角色"),
 }
 
@@ -36,7 +36,7 @@ internal data class PersonaManifest(val content: String, val modules: Map<String
     }
 }
 
-private fun canonicalPersonaJson(value: Any): String = when (value) {
+internal fun canonicalPersonaJson(value: Any): String = when (value) {
     is JSONObject -> value.keys().asSequence().sorted().joinToString(",", "{", "}") { key ->
         canonicalPersonaString(key) + ":" + canonicalPersonaJson(value.get(key))
     }
@@ -128,6 +128,7 @@ internal fun LabWorkspace.reviewPersona(id: UUID, initial: PersonaSelection, rol
     if (rollback) check(previous != null || target.origin == PersonaOrigin.PreviousOfficial) { "该版本没有正式发布记录。" }
     else {
         check(!target.archived) { "请先取消归档。" }
+        check(target.origin != PersonaOrigin.Ablation) { "实验消融版本只用于 Persona Lab。" }
         check(warnings.isEmpty()) { warnings.joinToString("\n") }
     }
     val targetProfile = previous?.profile ?: when {
@@ -173,11 +174,13 @@ internal fun importPersona(raw: String, fallbackLabel: String): LabVersion {
     val source = UUID.fromString(row.getString("id"))
     val label = row.getString("label")
     val retired = row.optBoolean("retiredLegacy") || retiredLabLabel(label)
+    val attribution = row.optJSONObject("source")?.let(PersonaImportSource::from) ?: PersonaImportSource.from(row)
+    val importedOrigin = if (row.opt("origin") == PersonaOrigin.Ablation.name || attribution.origin == PersonaOrigin.Ablation) PersonaOrigin.Ablation else PersonaOrigin.Import
     return LabVersion(UUID.randomUUID(), label, SafeRolePack.fromJson(row.getJSONObject("pack")),
         archived = retired, retiredLegacy = retired,
-        at = System.currentTimeMillis(), origin = PersonaOrigin.Import, notes = row.optString("notes"),
+        at = System.currentTimeMillis(), origin = importedOrigin, notes = row.optString("notes"),
         importedFrom = (row.opt("sourceId") as? String)?.let(UUID::fromString) ?: source,
-        importedSource = row.optJSONObject("source")?.let(PersonaImportSource::from) ?: PersonaImportSource.from(row),
+        importedSource = attribution,
         manifest = PersonaManifest.from(row.getJSONObject("integrity"))).seal()
 }
 
