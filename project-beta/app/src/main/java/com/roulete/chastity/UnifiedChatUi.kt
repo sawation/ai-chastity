@@ -100,7 +100,8 @@ internal fun UnifiedChatScreen(
     val contextPrefs = remember(context) { context.getSharedPreferences("dialogue-continuity", android.content.Context.MODE_PRIVATE) }
     var continuity by remember(contextPrefs) { mutableStateOf(ChatContinuity(
         contextPrefs.getBoolean("enabled", true), contextPrefs.getInt("rounds", 20).coerceIn(1, 60),
-        contextPrefs.getInt("tokens", 6000).coerceIn(2000, 32000),
+        contextPrefs.getInt("tokens", 6000).coerceIn(2000, 32000), contextPrefs.getBoolean("examples", true),
+        contextPrefs.getBoolean("condensedRole", false),
     )) }
     var showContinuity by remember { mutableStateOf(false) }
     var ownedReady by remember(mode, accountScope) { mutableStateOf(accountScope == null || mode != UnifiedConversationMode.Ordinary) }
@@ -371,7 +372,8 @@ internal fun UnifiedChatScreen(
     if (showContinuity) ChatContinuityDialog(continuity, onClose = { showContinuity = false }) { edited ->
         continuity = edited
         contextPrefs.edit().putBoolean("enabled", edited.enabled).putInt("rounds", edited.rounds)
-            .putInt("tokens", edited.inputTokens).apply()
+            .putInt("tokens", edited.inputTokens).putBoolean("examples", edited.examples)
+            .putBoolean("condensedRole", edited.condensedRole).apply()
         showContinuity = false
     }
     if (showPromptRetention && (journal != null || encryptedHistory != null)) {
@@ -578,6 +580,12 @@ internal fun UnifiedChatScreen(
             if (busy || (index == null && availability != null)) return
             val selectedMode = mode
             val epoch = visibilityVersion
+            val selectedContinuity = continuity
+            val priorCandidateTurns = if (encryptedHistory == null && selectedContinuity.enabled) {
+                val selectedIndex = pageRows.indexOfFirst { it.id == sheet.row.id }
+                if (selectedIndex > 0) DialogueContextBuilder.turns(pageRows.take(selectedIndex - 1), selectedContinuity.rounds)
+                else emptyList()
+            } else emptyList()
             busy = true
             replyError = null
             val replyId = sheet.row.promptMessageId?.let { UUID.fromString(it) } ?: UUID.randomUUID()
@@ -597,7 +605,7 @@ internal fun UnifiedChatScreen(
                         if (encryptedHistory != null && target != null) {
                             var messageId: String? = null
                             if (index == null) {
-                                val generated = send.generateArchiveCandidate(encryptedHistory, target, publicPrompt, endpoint, capture.takeIf { persist }, replyId)
+                                val generated = send.generateArchiveCandidate(encryptedHistory, target, publicPrompt, endpoint, capture.takeIf { persist }, replyId, selectedContinuity)
                                 when (generated) {
                                     is UnifiedChatResult.Rejected -> return@withContext ReplyUpdate(error = generated.message)
                                     is UnifiedChatResult.Sent -> {
@@ -621,7 +629,8 @@ internal fun UnifiedChatScreen(
                             return@withContext ReplyUpdate(error = "本机记录已有更新，请重新打开版本。")
                         }
                         val candidate = if (index == null) {
-                            send.generateCandidate(sheet.question, endpoint, useWorkingCopy = selectedMode != UnifiedConversationMode.Temporary)
+                            send.generateCandidate(sheet.question, endpoint, useWorkingCopy = selectedMode != UnifiedConversationMode.Temporary,
+                                continuity = selectedContinuity, priorTurns = priorCandidateTurns)
                         } else null
                         if (candidate is UnifiedChatResult.Rejected) {
                             return@withContext ReplyUpdate(error = candidate.message)

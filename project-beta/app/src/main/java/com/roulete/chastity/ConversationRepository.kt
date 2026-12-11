@@ -177,12 +177,12 @@ private fun DialogueHistorySnapshot.asConversation(snapshotId: String, rowScope:
     val messages = turns.flatMapIndexed { index, turn ->
         val prefix = "$rowScope:$index"
         val prompt = ConversationMessage(
-            "$prefix:user", null, index.toLong(), null, ConversationRole.User,
+            "$prefix:user", null, index.toLong(), turn.atMillis, ConversationRole.User,
             ConversationMessageKind.Text, text = turn.user,
         )
         listOf(prompt) + turn.versions.mapIndexed { version, reply ->
             ConversationMessage(
-                "$prefix:model:$version", null, index.toLong(), null, ConversationRole.Model,
+                "$prefix:model:$version", null, index.toLong(), turn.atMillis, ConversationRole.Model,
                 if (version == 0) ConversationMessageKind.Text else ConversationMessageKind.Revision,
                 text = reply, relatedMessageId = if (version == 0) prompt.id else "$prefix:model:0",
                 selected = version == turn.selectedVersion,

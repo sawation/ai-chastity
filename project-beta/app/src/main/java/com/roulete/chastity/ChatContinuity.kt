@@ -4,6 +4,8 @@ internal data class ChatContinuity(
     val enabled: Boolean = true,
     val rounds: Int = 20,
     val inputTokens: Int = 6000,
+    val examples: Boolean = true,
+    val condensedRole: Boolean = false,
 ) {
     init {
         require(rounds in 1..60)

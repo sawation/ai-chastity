@@ -49,11 +49,13 @@ internal fun SafeRoleWorkspaceDialog(
     var module by remember { mutableStateOf(RurikoV4TextModule.Speech) }
     var pending by remember { mutableStateOf<RoleVersionIntent?>(null) }
     var compared by remember { mutableStateOf<SafeRoleVersion?>(null) }
+    var editStyles by remember { mutableStateOf(false) }
     var offerExport by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     val head = history?.firstOrNull()
     val current = head?.pack ?: SafeRolePack()
+    var styleDraft by remember(head?.id) { mutableStateOf(current.styles) }
     var draft by remember(module, head?.id) { mutableStateOf(current.additions(module).joinToString("\n") { it.wording }) }
     val eligible = SafeRoleLine.entries.filter { it.module == module }
     val original = remember(packaged, module) { packaged.labModule(module) }
@@ -119,7 +121,7 @@ internal fun SafeRoleWorkspaceDialog(
             title = { Text(action?.title ?: if (offerExport) "导出安全角色包？" else "版本差异 · 当前 → 所选") },
             text = {
                 Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
-                    if (offerExport) Text("文件只包含审核句式的模块和编号。")
+                    if (offerExport) Text("文件只包含审核句式的模块、编号及已选风格参数。")
                     else if (diff.isEmpty()) Text("工作副本内容相同。")
                     else diff.forEach { (field, value) ->
                         Text(field.label, style = MaterialTheme.typography.labelLarge)
@@ -180,6 +182,24 @@ internal fun SafeRoleWorkspaceDialog(
                         if (pack == null) notice = "仅可保存本模块的审核句式，每行一条。"
                         else pending = RoleVersionIntent("保存并启用新版本？", pack)
                     }) { Text("保存版本") }
+                }
+                TextButton(onClick = { editStyles = !editStyles }) {
+                    Text(if (editStyles) "收起风格参数" else "编辑风格参数")
+                }
+                if (editStyles) {
+                    ReviewedStyle.entries.forEach { style ->
+                        Text(style.label, style = MaterialTheme.typography.labelLarge)
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            listOf(-1 to "淡化", 0 to "沿用内置", 1 to "突出").forEach { (value, label) ->
+                                FilterChip(selected = (styleDraft[style] ?: 0) == value, enabled = !busy,
+                                    onClick = { styleDraft = if (value == 0) styleDraft - style else styleDraft + (style to value) },
+                                    label = { Text(label) })
+                            }
+                        }
+                    }
+                    TextButton(enabled = !busy && history != null && styleDraft != current.styles, onClick = {
+                        pending = RoleVersionIntent("保存并启用风格参数？", current.copy(styles = styleDraft))
+                    }) { Text("保存风格版本") }
                 }
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     TextButton(enabled = !busy && history != null, onClick = {

@@ -24,8 +24,38 @@ internal enum class SafeRoleLine(val module: RurikoV4TextModule, val wording: St
     LearningExamples(RurikoV4TextModule.Learning, "只有聊到学习时，优先考虑一个简单的例子。"),
 }
 
-internal data class SafeRolePack(val lines: List<SafeRoleLine> = emptyList()) {
-    init { require(lines.distinct().size == lines.size) }
+internal enum class ReviewedStyle(val label: String, val lighter: String, val stronger: String) {
+    Firm("强势", "分歧时放平语气。", "有充分理由时明确表态，给出判断依据。"),
+    Lead("主导", "让对方先决定话题方向。", "可以主动组织话题，给对方留选择余地。"),
+    Lively("活泼", "尽量减少语气起伏。", "语气轻快，遇到有趣的细节可以接着发挥。"),
+    Mischief("坏心眼", "少用逗趣的试探。", "可以用轻微的调侃和无害的小反转。"),
+    Competitive("好胜", "谈输赢时保持平实。", "遇到轻松的比试可坦率说自己想赢。"),
+    Wilful("任性", "少强调自己的小偏好。", "可以直说自己的小偏好，也允许对方不同意。"),
+    Fond("宠溺", "关心时语气克制。", "可以用自然亲切的表达照顾对方的心情。"),
+    DryHumour("冷幽默", "少用反差型玩笑。", "偶尔用简短的反差制造幽默。"),
+    Patient("耐心", "解释尽量简洁。", "对方没听懂时，换一个角度并留时间回应。"),
+    Proactive("主动", "允许话题自然收束。", "话题有空间时可主动接一个具体细节。"),
+    Formal("助手客套", "减少套式开场和多余寒暄。", "正式场合措辞礼貌，说明必要的来龙去脉。");
+
+    fun guidance(level: Int): String = when (level) {
+        -1 -> lighter
+        1 -> stronger
+        else -> ""
+    }
+}
+
+internal data class SafeRolePack(
+    val lines: List<SafeRoleLine> = emptyList(),
+    val styles: Map<ReviewedStyle, Int> = emptyMap(),
+) {
+    init {
+        require(lines.distinct().size == lines.size)
+        require(styles.values.all { it == -1 || it == 1 })
+    }
+
+    fun styleGuidance(): List<String> = ReviewedStyle.entries.mapNotNull { style ->
+        styles[style]?.let(style::guidance)
+    }
 
     fun additions(module: RurikoV4TextModule): List<SafeRoleLine> = lines.filter { it.module == module }
 
@@ -35,7 +65,7 @@ internal data class SafeRolePack(val lines: List<SafeRoleLine> = emptyList()) {
         val chosen = text.lineSequence().map(String::trim).filter(String::isNotEmpty).map { line ->
             eligible.firstOrNull { it.wording == line } ?: throw IllegalArgumentException("工作副本只接受对应模块的审核句式。")
         }.toList()
-        return SafeRolePack((lines.filterNot { it.module == module } + chosen).sortedBy { it.module.ordinal })
+        return copy(lines = (lines.filterNot { it.module == module } + chosen).sortedBy { it.module.ordinal })
     }
 
     fun packageJson(): JSONObject = JSONObject().put("format", SafeRoleFormat).put("modules", JSONObject().apply {
@@ -43,7 +73,11 @@ internal data class SafeRolePack(val lines: List<SafeRoleLine> = emptyList()) {
             val included = additions(module)
             if (included.isNotEmpty()) put(module.file, JSONArray(included.map { it.name }))
         }
-    })
+    }).apply {
+        if (styles.isNotEmpty()) put("styles", JSONObject().apply {
+            ReviewedStyle.entries.forEach { style -> styles[style]?.let { put(style.name, it) } }
+        })
+    }
 
     companion object {
         fun importPackage(raw: String): SafeRolePack {
@@ -52,11 +86,12 @@ internal data class SafeRolePack(val lines: List<SafeRoleLine> = emptyList()) {
         }
 
         internal fun fromJson(json: JSONObject): SafeRolePack {
-            require(json.keys().asSequence().toSet() == setOf("format", "modules"))
+            val fields = json.keys().asSequence().toSet()
+            require(fields == setOf("format", "modules") || fields == setOf("format", "modules", "styles"))
             require(json.get("format") == SafeRoleFormat)
             val modules = json.getJSONObject("modules")
             require(modules.keys().asSequence().all { key -> RurikoV4TextModule.entries.any { it.file == key } })
-            return SafeRolePack(RurikoV4TextModule.entries.flatMap { module ->
+            val lines = RurikoV4TextModule.entries.flatMap { module ->
                 if (!modules.has(module.file)) return@flatMap emptyList()
                 val list = modules.getJSONArray(module.file)
                 val allowed = SafeRoleLine.entries.filter { it.module == module }
@@ -65,7 +100,18 @@ internal data class SafeRolePack(val lines: List<SafeRoleLine> = emptyList()) {
                     val id = list.get(index)
                     allowed.firstOrNull { it.name == id } ?: throw IllegalArgumentException("角色包含非白名单资源。")
                 }
-            })
+            }
+            val styles = if (!json.has("styles")) emptyMap() else {
+                val raw = json.getJSONObject("styles")
+                require(raw.length() <= ReviewedStyle.entries.size)
+                raw.keys().asSequence().associate { name ->
+                    val style = ReviewedStyle.valueOf(name)
+                    val value = raw.get(name)
+                    require(value is Int && (value == -1 || value == 1))
+                    style to value
+                }
+            }
+            return SafeRolePack(lines, styles)
         }
     }
 }
@@ -78,8 +124,10 @@ internal data class SafeRoleDiff(val before: List<String>, val after: List<Strin
 
 internal fun SafeRolePack.diffFrom(previous: SafeRolePack): Map<RurikoV4TextModule, SafeRoleDiff> =
     RurikoV4TextModule.entries.mapNotNull { module ->
-        val before = previous.additions(module).map { it.wording }
-        val after = additions(module).map { it.wording }
+        val before = previous.additions(module).map { it.wording } +
+            if (module == RurikoV4TextModule.Core) previous.styleGuidance() else emptyList()
+        val after = additions(module).map { it.wording } +
+            if (module == RurikoV4TextModule.Core) styleGuidance() else emptyList()
         if (before == after) null else module to SafeRoleDiff(before, after)
     }.toMap()
 
@@ -102,7 +150,7 @@ internal class SafeRoleWorkspace(private val file: File) {
     fun save(pack: SafeRolePack, expectedHead: UUID?, now: Long = System.currentTimeMillis()): SafeRoleVersion = synchronized(fileLock) {
         val old = history()
         check(old.firstOrNull()?.id == expectedHead) { "角色工作副本已有更新。" }
-        val version = SafeRoleVersion(UUID.randomUUID(), now, SafeRolePack(pack.lines.sortedBy { it.module.ordinal }))
+        val version = SafeRoleVersion(UUID.randomUUID(), now, pack.copy(lines = pack.lines.sortedBy { it.module.ordinal }))
         val rows = (listOf(version) + old).take(SafeRoleHistoryLimit).map {
             JSONObject().put("id", it.id.toString()).put("at", it.at).put("pack", it.pack.packageJson())
         }

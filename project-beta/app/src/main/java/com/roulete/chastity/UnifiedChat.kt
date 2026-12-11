@@ -154,7 +154,7 @@ internal class UnifiedChat(
             localOrNull { memory.relevantFacts(RurikoMemoryRole, text) }.orEmpty()
         } else emptyList()
 
-        val relevantRecent = if (continuity != null && !candidate) {
+        val relevantRecent = if (continuity != null) {
             if (!continuity.enabled) emptyList()
             else if (snapshot == null) approvedRecentTurns
             else snapshot.turns.filter { accountScope != null && it.contextOwner == accountScope }
@@ -220,10 +220,12 @@ internal class UnifiedChat(
         originalQuestion: String,
         endpoint: DialogueTextEndpoint,
         useWorkingCopy: Boolean = true,
+        continuity: ChatContinuity? = null,
+        priorTurns: List<DialogueV2Turn> = emptyList(),
     ): UnifiedChatResult = send(
         UnifiedConversationMode.Temporary,
         originalQuestion, 0, false, false, null, endpoint, candidate = true,
-        workingPersonaForCandidate = useWorkingCopy,
+        workingPersonaForCandidate = useWorkingCopy, continuity = continuity, approvedRecentTurns = priorTurns,
     )
 
     fun chooseArchiveVersion(archive: EncryptedChatHistory, target: ArchiveReplyTarget, version: Int): Boolean =
@@ -238,6 +240,7 @@ internal class UnifiedChat(
         endpoint: DialogueTextEndpoint,
         savePromptFrom: PromptRequestCapture? = null,
         replyId: UUID = UUID.randomUUID(),
+        continuity: ChatContinuity? = null,
     ): UnifiedChatResult {
         val turn = localOrNull { archive.readTurn(target) }
             ?: return UnifiedChatResult.Rejected("这个档案已更新，请重新打开回复版本。")
@@ -252,7 +255,7 @@ internal class UnifiedChat(
         }) {
             return UnifiedChatResult.Rejected("请另写一段可发送的提示，勿复制档案原文。")
         }
-        val result = generateCandidate(supplied, endpoint)
+        val result = generateCandidate(supplied, endpoint, continuity = continuity)
         if (result !is UnifiedChatResult.Sent) return result
         val added = archiveVersionList(turn).added(turn.versions.first(), ChatReplyVersion(result.reply.text, null, null))
             ?: return UnifiedChatResult.Rejected("新回复和已有版本相同。", result.reply.diagnostics)

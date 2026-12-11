@@ -1,5 +1,6 @@
 package com.roulete.chastity
 
+import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -22,8 +23,10 @@ class ChatContinuityTest {
             ChatLine("assistant", "合成回复乙", at = 2),
         )
         val capture = PromptRequestCapture()
+        lateinit var syntheticWire: JSONObject
         val endpoint = SiwcResponses.dialogueEndpoint("gpt-synthetic-model", "", capture = capture) { bytes ->
             val request = JSONObject(bytes.toString(Charsets.UTF_8))
+            syntheticWire = request
             val items = request.getJSONArray("input")
             assertEquals(listOf("user", "assistant", "user", "assistant", "user"),
                 (0 until items.length()).map { items.getJSONObject(it).getString("role") })
@@ -43,6 +46,10 @@ class ChatContinuityTest {
         assertEquals(listOf(1L, 1L, 2L, 2L), record.messages.drop(1).dropLast(1).map { it.atMillis })
         assertEquals(PromptWireRole.Assistant, record.messages[2].role)
         assertFalse(record.encodePromptSnapshot().toString().contains("合成回复乙"))
+        System.getenv("BETA_CONTINUITY_FIXTURE_OUT")?.let { file ->
+            File(file).writeText(JSONObject().put("network", "synthetic fixture")
+                .put("request", syntheticWire).put("inspector", record.encodePromptSnapshot()).toString(2))
+        }
     }
 
     @Test

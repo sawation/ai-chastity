@@ -38,6 +38,9 @@ internal class RurikoSkillRouter private constructor(
 
     fun labModule(module: RurikoV4TextModule): String? = load(module)
 
+    fun relevantContinuityExample(input: String): ContinuityExample? =
+        ContinuityExamples.match(input, ContinuityExamples.load(readAsset))
+
     fun isOptional(module: RurikoV4TextModule): Boolean = module in optionalModules
 
     fun optional(scene: DialogueScene): List<Pair<RurikoV4TextModule, String?>> = optionalModules.map { module ->
@@ -56,7 +59,11 @@ internal class RurikoSkillRouter private constructor(
         val body = raw.substringAfter('\n', "").trim().takeIf {
             title == "# ${module.label}" && it.isNotBlank() && it.length <= 320
         }
-        body?.let { (listOf(it) + workingCopy?.pack?.additions(module).orEmpty().map { line -> line.wording }).joinToString("\n") }
+        body?.let {
+            val additions = workingCopy?.pack?.additions(module).orEmpty().map { line -> line.wording }
+            val styles = if (module == RurikoV4TextModule.Core) workingCopy?.pack?.styleGuidance().orEmpty() else emptyList()
+            (listOf(it) + additions + styles).joinToString("\n")
+        }
     } catch (_: java.io.IOException) {
         null
     } catch (_: SecurityException) {
