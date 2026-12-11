@@ -44,7 +44,7 @@ class ContinuityStyleTest {
         assertTrue(captured.contains(fact.wording))
         assertTrue(captured.contains(ReviewedStyle.DryHumour.stronger))
         assertTrue(captured.contains("本机原创风格示例"))
-        assertEquals(work.label, ordinary.reply.diagnostics.personaVersion)
+        assertEquals("${RurikoReviewedOriginal.label}/${work.id}", ordinary.reply.diagnostics.personaVersion)
         val condensed = pipe.send(UnifiedConversationMode.Ordinary, "还是随便聊聊。", 0, false, false, null,
             endpoint, continuity = ChatContinuity(examples = false, condensedRole = true)) as UnifiedChatResult.Sent
         assertEquals(3, condensed.reply.diagnostics.curatedModules.size)

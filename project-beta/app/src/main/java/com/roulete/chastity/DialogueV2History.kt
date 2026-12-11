@@ -159,6 +159,7 @@ internal class DialogueV2History private constructor(
 
     /** An independently named, authenticated local document using the archive envelope. */
     internal class SealedDocument internal constructor(private val handle: DialogueV2History) : AutoCloseable {
+        fun promptBodyProtection(): PromptBodyProtection = handle.promptBodyProtection()
         fun <T> read(convert: (JSONObject) -> T): T = synchronized(lock) { convert(handle.decryptObject()) }
 
         fun update(change: (JSONObject) -> Boolean) = synchronized(lock) {
@@ -167,6 +168,13 @@ internal class DialogueV2History private constructor(
         }
 
         override fun close() = handle.close()
+    }
+
+    override fun promptBodyProtection(): PromptBodyProtection = AesPromptBodyProtection {
+        synchronized(keyLock) {
+            check(!closed)
+            SecretKeySpec(key, "AES")
+        }
     }
 
     private fun cipher(mode: Int, nonce: ByteArray): Cipher {

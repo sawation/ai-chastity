@@ -150,6 +150,9 @@ internal data class DialoguePromptDiagnostics(
     val skippedSections: List<PromptSelection> = emptyList(),
     val personaVersion: String? = null,
     val inputTokenBudget: Int? = null,
+    val outputTokenReserve: Int? = null,
+    val estimatedInputTokens: Int? = null,
+    val hasEarlierSummary: Boolean = false,
 )
 
 internal data class DialoguePrompt(
@@ -157,6 +160,7 @@ internal data class DialoguePrompt(
     val userContent: String,
     val diagnostics: DialoguePromptDiagnostics,
     val nativeHistory: List<DialogueV2Turn> = emptyList(),
+    val earlierSummary: String? = null,
 ) {
     val text: String get() = instructions + userContent
 }
@@ -236,16 +240,17 @@ internal object DialoguePromptBuilder {
         require(required + cost(current) <= limit)
         var room = limit - required - cost(current) - coreCost
         val skipped = mutableListOf<PromptSelection>()
+        if (persona != null) skipped += persona.sourceDifferences()
+        val safeHistory = if (continuity?.enabled == true) history.filter(DialogueContextBuilder::safeForContext) else emptyList()
         if (continuity?.condensedRole == true) {
             verifiedCore.drop(core.size).forEach { (module, _) ->
                 skipped += PromptSelection(module.file, "用户已明确选择精简的安全投影")
             }
         }
         val nativeRecent = if (continuity == null || !continuity.enabled) emptyList() else {
-            val safe = history.filter(DialogueContextBuilder::safeForContext)
-            val eligible = safe.takeLast(continuity.rounds)
-            if (history.size != safe.size) skipped += PromptSelection("近期会话", "因隐私或边界跳过 ${history.size - safe.size} 轮")
-            if (safe.size != eligible.size) skipped += PromptSelection("近期会话", "按轮数上限省略 ${safe.size - eligible.size} 轮")
+            val eligible = safeHistory.takeLast(continuity.rounds)
+            if (history.size != safeHistory.size) skipped += PromptSelection("近期会话", "因隐私或边界跳过 ${history.size - safeHistory.size} 轮")
+            if (safeHistory.size != eligible.size) skipped += PromptSelection("近期会话", "按轮数上限省略 ${safeHistory.size - eligible.size} 轮")
             val accepted = mutableListOf<DialogueV2Turn>()
             for (turn in eligible.asReversed()) {
                 val tokens = cost(turn.user) + cost(turn.reply) + 16
@@ -257,7 +262,8 @@ internal object DialoguePromptBuilder {
             accepted.asReversed()
         }
         val modules = core.toMutableList()
-        if (persona != null && lab == null) {
+        fun loadOptionalModules() {
+            if (persona == null) return
             persona.optional(scene).forEach { (module, guidance) ->
                 val line = guidance?.let { moduleLine(module, it) }
                 when {
@@ -270,7 +276,9 @@ internal object DialoguePromptBuilder {
                     }
                 }
             }
-        } else if (persona != null && lab != null) {
+        }
+        if (lab == null && continuity == null) loadOptionalModules()
+        if (persona != null && lab != null) {
             lab.modules.forEach { module ->
                 if (persona.isOptional(module) && !persona.applies(module, scene)) {
                     skipped += PromptSelection(module.file, "当前场景无需加载")
@@ -345,6 +353,17 @@ internal object DialoguePromptBuilder {
         }
         if (exampleInputs.isEmpty() && persona != null) skipped += PromptSelection("示例",
             if (lab?.exampleLimit == 0 || continuity?.examples == false) "未启用示例" else "当前场景无相关示例")
+        val earlierSummary = if (continuity == null) null else {
+            val eligible = continuity.enabled && continuity.earlierSummary
+            val summary = if (eligible) DialogueContextBuilder.earlierSummary(input, safeHistory.dropLast(continuity.rounds)) else null
+            when {
+                !eligible -> skipped += PromptSelection("较早会话摘录", "会话连续或独立摘录未启用")
+                summary == null -> skipped += PromptSelection("较早会话摘录", "无相关的同会话较早用语")
+                cost(summary) + 8 > room -> skipped += PromptSelection("较早会话摘录", "超出预算，保留近期整轮")
+            }
+            summary?.takeIf { cost(it) + 8 <= room }?.also { room -= cost(it) + 8 }
+        }
+        if (lab == null && continuity != null) loadOptionalModules()
         val studyTask = studyPractice?.let { practice ->
             "\n用户选定的学习练习（仅作语境）：${practice.promptText}".takeIf { cost(it) <= room }
         }
@@ -380,7 +399,7 @@ internal object DialoguePromptBuilder {
         val writer = PromptInspectionWriter().apply {
             reviewed(PromptSectionKind.System, "普通文字对话", instructionsBase)
             modules.forEach { (module, guidance) ->
-                reviewed(PromptSectionKind.Skill, "${module.file} · ${module.reviewedSource}", moduleLine(module, guidance))
+                reviewed(PromptSectionKind.Skill, "${module.file} · ${persona?.provenance(module)}", moduleLine(module, guidance))
             }
             if (labStyle != null) reviewed(PromptSectionKind.System, "仅用于本次实验的语言设置", labStyle)
             reviewed(PromptSectionKind.Scene, scene.label, sceneLine)
@@ -417,8 +436,9 @@ internal object DialoguePromptBuilder {
                 reference?.counts, uses, candidate, tone, hints.filter { it in growth },
                 modules.map { it.first }, memory.size, attachmentCount, writer.inspection() + user.inspection(), skipped.toList(),
                 persona?.versionLabel?.takeIf { modules.isNotEmpty() }, continuity?.inputTokens,
+                continuity?.let { DialoguePlanningOutputReserve }, continuity?.let { limit - room }, earlierSummary != null,
             ),
-            nativeRecent,
+            nativeRecent, earlierSummary,
         )
     }
 

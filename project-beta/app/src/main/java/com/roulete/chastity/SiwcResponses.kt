@@ -33,7 +33,9 @@ internal object SiwcResponses {
         prompt: DialoguePrompt,
         images: List<String> = emptyList(),
     ): ByteArray {
-        val content = JSONArray().put(text(prompt.userContent))
+        val content = JSONArray()
+        prompt.earlierSummary?.let { content.put(text(it)) }
+        content.put(text(prompt.userContent))
         images.forEach { content.put(image(it)) }
         return request(model, effort, content, instructions = prompt.instructions, history = prompt.nativeHistory).toString().toByteArray(Charsets.UTF_8)
     }

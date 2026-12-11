@@ -58,7 +58,7 @@ internal fun SafeRoleWorkspaceDialog(
     var styleDraft by remember(head?.id) { mutableStateOf(current.styles) }
     var draft by remember(module, head?.id) { mutableStateOf(current.additions(module).joinToString("\n") { it.wording }) }
     val eligible = SafeRoleLine.entries.filter { it.module == module }
-    val original = remember(packaged, module) { packaged.labModule(module) }
+    val original = remember(packaged, module) { runCatching { packaged.labModule(module) }.getOrNull() }
     val export = rememberReviewedDocumentExport(context) { ok ->
         notice = if (ok) "已导出安全角色包。" else "角色包未写入。"
     }
@@ -165,7 +165,9 @@ internal fun SafeRoleWorkspaceDialog(
                     }
                 }
                 Text("内置 · ${module.label}", style = MaterialTheme.typography.labelLarge)
+                Text(packaged.provenance(module), style = MaterialTheme.typography.labelSmall)
                 Text(original ?: "无法读取该内置模块。")
+                packaged.sourceDifferences().filter { it.name == module.reviewedSource }.forEach { Text(it.reason) }
                 if (eligible.isNotEmpty()) {
                     OutlinedTextField(
                         value = draft, onValueChange = { draft = it.take(180) }, enabled = !busy && history != null,

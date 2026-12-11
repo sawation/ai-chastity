@@ -11,7 +11,10 @@ internal const val PromptSnapshotRetentionMillis = 7L * 24 * 60 * 60 * 1000
 
 internal enum class PromptWireRole { Instructions, System, Developer, User, Assistant }
 internal enum class PromptWireOutcome { Completed, HttpFailure, Unfinished, Cancelled, Pending }
-internal data class PromptWirePart(val kind: String, val name: String, val characters: Int, val tokens: Int, val preview: String?)
+internal data class PromptWirePart(
+    val kind: String, val name: String, val characters: Int, val tokens: Int, val preview: String?,
+    val localText: String? = null,
+)
 internal data class PromptWireMessage(val role: PromptWireRole, val parts: List<PromptWirePart>, val atMillis: Long? = null)
 internal data class PromptImageSize(val width: Int, val height: Int)
 internal data class PromptUsage(val input: Int?, val output: Int?, val total: Int?)
@@ -30,6 +33,8 @@ internal data class ReplyPromptSnapshot(
     val messages: List<PromptWireMessage>,
     val skipped: List<PromptSelection>,
     val tokenLimit: Int? = null,
+    val outputReserve: Int? = null,
+    val inputEstimate: Int? = null,
 ) {
     fun retainedAt(now: Long): Boolean = sentAt in (now - PromptSnapshotRetentionMillis)..now
 }
@@ -54,6 +59,7 @@ internal class PromptRequestCapture(
     private val ticker: () -> Long = System::nanoTime,
     private val beforeRequest: ((ReplyPromptSnapshot) -> Unit)? = null,
     private val afterRequest: ((ReplyPromptSnapshot) -> Unit)? = null,
+    private val capturePrivateText: Boolean = false,
 ) {
     private var prepared: ReplyPromptSnapshot? = null
     private var committed: ReplyPromptSnapshot? = null
@@ -80,7 +86,7 @@ internal class PromptRequestCapture(
             val (userSections, instructions) = sections.partition { it.kind in privateKinds }
             val order = buildList {
                 (final.opt("instructions") as? String)?.let {
-                    add(PromptWireMessage(PromptWireRole.Instructions, wireParts(it, instructions)))
+                    add(PromptWireMessage(PromptWireRole.Instructions, wireParts(it, instructions, capturePrivateText)))
                 }
                 val input = final.getJSONArray("input")
                 var imageIndex = 0
@@ -103,9 +109,17 @@ internal class PromptRequestCapture(
                             val part = content.optJSONObject(position) ?: continue
                             when (part.optString("type")) {
                                 "input_text" -> (part.opt("text") as? String)?.let {
-                                    if (index < input.length() - 1 && role in setOf(PromptWireRole.User, PromptWireRole.Assistant)) {
-                                        add(PromptWirePart("History", "近期会话", it.length, estimateDialogueTokens(it), null))
-                                    } else addAll(wireParts(it, if (role == PromptWireRole.User) userSections else emptyList()))
+                                    val historical = index < input.length() - 1 && role in setOf(PromptWireRole.User, PromptWireRole.Assistant)
+                                    val kind = when {
+                                        historical -> PromptSectionKind.History
+                                        role == PromptWireRole.User && diagnostics.hasEarlierSummary && position == 0 -> PromptSectionKind.EarlierSummary
+                                        role == PromptWireRole.User && diagnostics.inputTokenBudget != null -> PromptSectionKind.CurrentInput
+                                        else -> null
+                                    }
+                                    if (kind != null) {
+                                        add(PromptWirePart(kind.name, kind.label, it.length, estimateDialogueTokens(it), null,
+                                            it.takeIf { capturePrivateText }?.let(::redactLocalPromptText)))
+                                    } else addAll(wireParts(it, userSections.takeIf { role == PromptWireRole.User }.orEmpty(), capturePrivateText))
                                 }
                                 "input_image" -> {
                                     val bounds = imageSizes.getOrNull(imageIndex++)
@@ -128,6 +142,7 @@ internal class PromptRequestCapture(
                 (final.optJSONObject("reasoning")?.opt("effort") as? String)?.takeIf { it in allowedEfforts },
                 diagnostics.personaVersion?.takeIf(::isKnownRurikoPack), diagnostics.characterLimit,
                 null, PromptWireOutcome.Unfinished, null, order, skipped, diagnostics.inputTokenBudget,
+                diagnostics.outputTokenReserve, diagnostics.estimatedInputTokens,
             )
         }.getOrNull()
     }
@@ -185,7 +200,17 @@ private val promptSecret = Regex(
 private fun safeLabel(value: String): String =
     if (value.length > 100 || promptSecret.containsMatchIn(Normalizer.normalize(value, Normalizer.Form.NFKC))) "已隐藏" else value
 
-private fun wireParts(actual: String, sections: List<PromptInspectionSection>): List<PromptWirePart> {
+private val restrictedPrivateLine = Regex(
+    """(?i)\b(?:ssh-|private[_ -]?key|secret|passphrase|otp|pin|session[_ -]?id|set-cookie|auth|credential)\b|-----|(?:@[^\s]+\.)|(?:https?://)|(?:\+?\d[\d(). -]{6,}\d)|(?:[A-Za-z0-9+/_=-]\s*){24,}""",
+)
+
+internal fun redactLocalPromptText(text: String): String = text.splitToSequence('\n').joinToString("\n") { line ->
+    val normalized = Normalizer.normalize(line, Normalizer.Form.NFKC).filterNot { Character.getType(it) == Character.FORMAT.toInt() }
+    if (promptSecret.containsMatchIn(normalized) || restrictedPrivateLine.containsMatchIn(normalized) ||
+        normalized.any { it.isISOControl() && it != '\t' && it != '\r' }) "〔敏感行已隐藏〕" else line
+}
+
+private fun wireParts(actual: String, sections: List<PromptInspectionSection>, capturePrivateText: Boolean): List<PromptWirePart> {
     if (actual.length != sections.sumOf { it.characters }) {
         return listOf(PromptWirePart("text", "正文已隐藏", actual.length, estimateDialogueTokens(actual), null))
     }
@@ -193,9 +218,11 @@ private fun wireParts(actual: String, sections: List<PromptInspectionSection>): 
     return sections.map { section ->
         val fragment = actual.substring(offset, offset + section.characters)
         offset += section.characters
-        val preview = if (section.preview == null) null else redactPromptPreview(fragment)
-            .takeIf { it == section.preview && it.length <= DialogueV2PromptLimit }
-        PromptWirePart(section.kind.name, safeLabel(section.name), fragment.length, estimateDialogueTokens(fragment), preview)
+        val sensitive = section.kind.name in localTextKinds
+        val preview = if (section.preview == null || sensitive) null else redactPromptPreview(fragment)
+            .takeIf { it == section.preview }
+        PromptWirePart(section.kind.name, safeLabel(section.name), fragment.length, estimateDialogueTokens(fragment), preview,
+            fragment.takeIf { sensitive && capturePrivateText }?.let(::redactLocalPromptText))
     }
 }
 
@@ -220,6 +247,8 @@ internal fun ReplyPromptSnapshot.encodePromptSnapshot(): JSONObject = JSONObject
     .put("pack", pack)
     .put("limit", limit)
     .put("tokenLimit", tokenLimit)
+    .put("outputReserve", outputReserve)
+    .put("inputEstimate", inputEstimate)
     .put("status", httpStatus)
     .put("result", outcome.name)
     .put("usage", usage?.let {
@@ -248,7 +277,33 @@ internal fun JSONObject.decodePromptSnapshot(): ReplyPromptSnapshot = ReplyPromp
     },
     getJSONArray("skipped").objects(24).map { PromptSelection(safeLabel(it.getString("name")), safeLabel(it.getString("reason"))) },
     (opt("tokenLimit") as? Number)?.toInt(),
+    (opt("outputReserve") as? Number)?.toInt(),
+    (opt("inputEstimate") as? Number)?.toInt(),
 )
+
+internal fun ReplyPromptSnapshot.encodeLocalText(): JSONArray = JSONArray(messages.map { message ->
+    JSONArray(message.parts.map { it.localText ?: JSONObject.NULL })
+})
+
+internal fun ReplyPromptSnapshot.withLocalText(text: JSONArray): ReplyPromptSnapshot {
+    require(text.length() == messages.size)
+    return copy(messages = messages.mapIndexed { index, message ->
+        val row = text.getJSONArray(index)
+        require(row.length() == message.parts.size)
+        message.copy(parts = message.parts.mapIndexed { partIndex, part ->
+            val value = (row.opt(partIndex) as? String)?.let(::redactLocalPromptText)
+            part.copy(localText = value.takeIf { part.kind in localTextKinds })
+        })
+    })
+}
+
+internal enum class PromptLocalField(val label: String, val kinds: Set<String>) {
+    Current("当前消息", setOf("CurrentInput")),
+    History("历史与摘录", setOf("History", "EarlierSummary")),
+    References("记忆与任务", setOf("Memory", "StudyTask")),
+}
+
+private val localTextKinds = PromptLocalField.entries.flatMap { it.kinds }.toSet()
 
 private fun JSONArray.objects(limit: Int): List<JSONObject> =
     (0 until minOf(length(), limit)).map { getJSONObject(it) }
@@ -278,13 +333,13 @@ internal fun ReplyPromptSnapshot.reviewedDocument(type: ReviewedDocumentType): R
         messages = messages.map { message ->
             message.copy(parts = message.parts.map { part ->
                 val kind = PromptSectionKind.entries.firstOrNull { it.name == part.kind }
-                val showText = message.role == PromptWireRole.Instructions && kind != null &&
-                    kind !in setOf(PromptSectionKind.History, PromptSectionKind.CurrentInput)
+                val showText = message.role == PromptWireRole.Instructions && kind != null && part.kind !in localTextKinds
                 val recognized = kind != null || part.kind == "image"
                 part.copy(
                     kind = if (recognized) part.kind else "text",
                     name = if (recognized) safeLabel(part.name) else "未识别区块",
                     preview = part.preview?.takeIf { showText }?.let(::redactPromptPreview),
+                    localText = null,
                 )
             })
         },
@@ -300,19 +355,44 @@ internal fun ReplyPromptSnapshot.reviewedDocument(type: ReviewedDocumentType): R
     return ReviewedDocument(type, "siwc-${requestId}.${type.extension}", body)
 }
 
-private fun ReplyPromptSnapshot.reviewedText(): String = buildString {
+internal fun ReplyPromptSnapshot.inspectorDocument(
+    type: ReviewedDocumentType,
+    revealLocal: Boolean,
+    fields: Set<PromptLocalField> = PromptLocalField.entries.toSet(),
+): ReviewedDocument {
+    val safe = reviewedDocument(type)
+    if (!revealLocal) return safe
+    val visible = fields.flatMap { it.kinds }.toSet()
+    val captured = copy(messages = messages.map { message ->
+        message.copy(parts = message.parts.map { part ->
+            if (part.kind !in localTextKinds) part else part.copy(
+                preview = null, localText = part.localText.takeIf { part.kind in visible },
+            )
+        })
+    })
+    val body = when (type) {
+        ReviewedDocumentType.Json -> JSONObject(safe.text).put("localOnlyText", captured.encodeLocalText()).toString(2)
+        ReviewedDocumentType.Text -> captured.reviewedText(allowLocalText = true)
+    }
+    return safe.copy(text = body)
+}
+
+private fun ReplyPromptSnapshot.reviewedText(allowLocalText: Boolean = false): String = buildString {
     appendLine("ChatGPT SIWC · 脱敏请求快照")
     appendLine("请求 ${requestId}")
     appendLine("发送时间 ${java.time.Instant.ofEpochMilli(sentAt)} · ${elapsedMillis} 毫秒 · ${outcome.name}")
     appendLine("HTTP ${httpStatus ?: "未提供"} · 模型 ${model ?: "未捕获"} · 角色版本 ${pack ?: "未捕获"} · 推理级别 ${effort ?: "未捕获"}")
     appendLine("预算 ${tokenLimit?.let { "$it 输入 tokens" } ?: "$limit 字符"} · 逐段估算 ${messages.sumOf { it.parts.sumOf(PromptWirePart::tokens) }} tokens")
+    if (inputEstimate != null) appendLine("组装估算 $inputEstimate tokens（含消息包装余量）")
+    if (outputReserve != null) appendLine("本机输出预留 $outputReserve tokens · 服务上下文上限未验证，无服务端预留保证")
     appendLine("实际 tokens · 输入 ${usage?.input ?: "未提供"} · 输出 ${usage?.output ?: "未提供"} · 合计 ${usage?.total ?: "未提供"}")
     messages.forEachIndexed { index, message ->
         appendLine()
         appendLine("${index + 1} · ${message.role.name.lowercase()}${message.atMillis?.let { " · ${java.time.Instant.ofEpochMilli(it)}" }.orEmpty()}")
         message.parts.forEach { part ->
             appendLine("${part.name} · ${part.characters} 字符 · 约 ${part.tokens} tokens")
-            appendLine(part.preview ?: if (part.kind == "image") "仅捕获图片类型和尺寸" else "未捕获可导出的正文")
+            appendLine(part.localText?.takeIf { allowLocalText } ?: part.preview ?:
+                if (part.kind == "image") "仅捕获图片类型和尺寸" else "正文未采集或已隐藏")
         }
     }
     if (skipped.isNotEmpty()) {

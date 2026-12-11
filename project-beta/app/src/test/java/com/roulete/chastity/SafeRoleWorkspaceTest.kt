@@ -163,8 +163,8 @@ class SafeRoleWorkspaceTest {
         assertEquals(snapshot.requestId.toString(), JSONObject(json.text).getString("request"))
         assertEquals("siwc-redacted-capture-v1", JSONObject(json.text).getString("format"))
         assertTrue(text.search("jpeg").single().contains("111×222"))
-        assertTrue(text.search(RoleMemoryFact.ExampleFirst.wording).isNotEmpty())
-        assertTrue(text.text.contains("未捕获可导出的正文"))
+        assertTrue(text.search(RoleMemoryFact.ExampleFirst.wording).isEmpty())
+        assertTrue(text.text.contains("正文未采集或已隐藏"))
         for (export in listOf(json, text)) {
             assertFalse(export.text.contains("SYNTHETIC_USER_CREDENTIAL"))
             assertFalse(export.text.contains("SYNTHETIC_BASE64"))

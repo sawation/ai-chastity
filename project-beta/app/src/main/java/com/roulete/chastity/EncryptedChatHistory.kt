@@ -16,10 +16,16 @@ internal interface EncryptedChatHistory {
     fun updateTurn(target: ArchiveReplyTarget, change: (DialogueV2Turn) -> DialogueV2Turn?): Boolean
     fun canAppend(snapshot: DialogueHistorySnapshot): Boolean = true
     fun allowsMemory(source: RoleMemorySource): Boolean = true
+    fun promptBodyProtection(): PromptBodyProtection? = null
 }
 
-internal fun EncryptedChatHistory.promptSnapshot(messageId: String, version: Int, now: Long = System.currentTimeMillis()): ReplyPromptSnapshot? =
-    load().turns.firstOrNull { it.promptMessageId?.toString() == messageId }
+internal fun EncryptedChatHistory.promptSnapshot(
+    messageId: String,
+    version: Int,
+    now: Long = System.currentTimeMillis(),
+    allow: (DialogueV2Turn) -> Boolean = { true },
+): ReplyPromptSnapshot? =
+    load().turns.firstOrNull { it.promptMessageId?.toString() == messageId && allow(it) }
         ?.promptSnapshots?.get(version)?.takeIf { it.retainedAt(now) }
 
 internal fun EncryptedChatHistory.clearPromptSnapshots(): DialogueHistorySnapshot? {

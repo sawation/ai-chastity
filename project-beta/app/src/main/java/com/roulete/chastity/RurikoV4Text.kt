@@ -24,13 +24,25 @@ internal class PersonaConfigurationException(val asset: String) : IllegalStateEx
 
 internal class RurikoSkillRouter private constructor(
     private val workingCopy: SafeRoleVersion?,
+    private val reviewedOriginal: Boolean,
     private val readAsset: (String) -> String,
 ) {
-    constructor(readAsset: (String) -> String) : this(null, readAsset)
+    constructor(readAsset: (String) -> String) : this(null, false, readAsset)
 
-    val versionLabel: String get() = workingCopy?.label ?: RurikoChatPack
+    val versionLabel: String get() = (if (reviewedOriginal) RurikoReviewedOriginal.label else RurikoChatPack) +
+        workingCopy?.id?.let { "/$it" }.orEmpty()
 
-    fun withWorkingCopy(version: SafeRoleVersion?): RurikoSkillRouter = RurikoSkillRouter(version, readAsset)
+    fun withWorkingCopy(version: SafeRoleVersion?): RurikoSkillRouter = RurikoSkillRouter(version, reviewedOriginal, readAsset)
+
+    fun withReviewedOriginal(enabled: Boolean): RurikoSkillRouter = RurikoSkillRouter(workingCopy, enabled, readAsset)
+
+    fun provenance(module: RurikoV4TextModule): String = when {
+        reviewedOriginal && RurikoReviewedOriginal.hasSource(module) -> "${module.reviewedSource} · 校验原稿选段"
+        module == RurikoV4TextModule.SocialIntent -> "项目社交意图（原包无独立文件）"
+        else -> "${module.reviewedSource} · 项目安全投影"
+    }
+
+    fun sourceDifferences(): List<PromptSelection> = if (reviewedOriginal) RurikoReviewedOriginal.differences else emptyList()
 
     fun required(): List<Pair<RurikoV4TextModule, String>> = requiredModules.map { module ->
         module to (load(module) ?: throw PersonaConfigurationException(module.path))
@@ -60,9 +72,10 @@ internal class RurikoSkillRouter private constructor(
             title == "# ${module.label}" && it.isNotBlank() && it.length <= 320
         }
         body?.let {
+            val core = if (reviewedOriginal && RurikoReviewedOriginal.hasSource(module)) RurikoReviewedOriginal.read(module, readAsset) else it
             val additions = workingCopy?.pack?.additions(module).orEmpty().map { line -> line.wording }
             val styles = if (module == RurikoV4TextModule.Core) workingCopy?.pack?.styleGuidance().orEmpty() else emptyList()
-            (listOf(it) + additions + styles).joinToString("\n")
+            (listOf(core) + additions + styles).joinToString("\n")
         }
     } catch (_: java.io.IOException) {
         null
@@ -104,7 +117,9 @@ internal object RurikoExampleRetriever {
     }
 }
 
-internal fun isKnownRurikoPack(label: String): Boolean = label == RurikoChatPack ||
-    (label.startsWith("$RurikoChatPack/") && runCatching {
-        java.util.UUID.fromString(label.removePrefix("$RurikoChatPack/")).toString() == label.removePrefix("$RurikoChatPack/")
+internal fun isKnownRurikoPack(label: String): Boolean = listOf(RurikoChatPack, RurikoReviewedOriginal.label).any { base ->
+    label == base || (label.startsWith("$base/") && runCatching {
+        val id = label.removePrefix("$base/")
+        java.util.UUID.fromString(id).toString() == id
     }.getOrDefault(false))
+}

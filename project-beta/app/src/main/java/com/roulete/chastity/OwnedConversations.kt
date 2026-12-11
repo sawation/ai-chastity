@@ -60,6 +60,7 @@ internal class OwnedConversations(private val document: DialogueV2History.Sealed
         private val id: UUID,
     ) : EncryptedChatHistory {
         override val kind = EncryptedChatKind.NamedOrdinary
+        override fun promptBodyProtection(): PromptBodyProtection = document.promptBodyProtection()
         override fun allowsMemory(source: RoleMemorySource): Boolean = source is MemoryRepository && source.owns(document)
 
         override fun conversationId(): String = "ordinary-vault:$id"

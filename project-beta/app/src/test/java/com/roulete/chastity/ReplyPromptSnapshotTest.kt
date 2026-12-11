@@ -19,7 +19,7 @@ class ReplyPromptSnapshotTest {
 
     @Test
     fun finalWireOrdersSectionsAndProjectsOnlyReviewedTextAndImageMetadata(): Unit = runBlocking {
-        val capture = PromptRequestCapture()
+        val capture = PromptRequestCapture(capturePrivateText = true)
         val wire = mutableListOf<JSONObject>()
         val image = "data:image/jpeg;base64,U1lOVEhFVElDX1BSRVZJRVc="
         val longHistory = "日语例句，" + "SYNTHETIC_HISTORY_PRIVATE。".repeat(10)
@@ -65,10 +65,11 @@ data: {"type":"response.completed","response":{"usage":{"input_tokens":356,"outp
         )
         assertEquals(7, system.count { it.kind == "Skill" })
         assertTrue(system.any { it.kind == "Example" && it.preview != null })
-        assertTrue(system.any { it.kind == "Memory" && it.preview!!.contains(RoleMemoryFact.ExampleFirst.wording) })
+        assertTrue(system.any { it.kind == "Memory" && it.preview == null && it.localText!!.contains(RoleMemoryFact.ExampleFirst.wording) })
         assertTrue(system.any { it.name.startsWith("SYSTEM") && it.preview!!.contains("敏感行已隐藏") })
         assertTrue(user.any { it.kind == "History" && it.preview == null })
         assertTrue(user.any { it.kind == "CurrentInput" && it.preview == null })
+        assertTrue(user.any { it.kind == "CurrentInput" && it.localText?.trim() == "〔敏感行已隐藏〕" })
         assertTrue(user.any { it.name == "JPEG 图片 640×480" && it.preview == null })
         assertEquals(PromptWireOutcome.Completed, snapshot.outcome)
         assertEquals(PromptUsage(356, 7, 363), snapshot.usage)
