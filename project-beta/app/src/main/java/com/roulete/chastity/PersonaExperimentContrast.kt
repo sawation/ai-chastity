@@ -8,9 +8,9 @@ internal enum class LabDimension(val label: String) {
     Persona("角色版本"), Arms("对照组数量／排序"), Model("模型"), Effort("推理"), Budget("输入预算"),
     ExampleLimit("例句数量"), ExampleSelection("人工例句选择"), ExampleOptIn("人工例句开关"), BuiltinExamples("内置例句开关"),
     Injection("完整／动态"), HistoryEnabled("历史开关"), HistoryLength("历史长度"), Summary("较早摘录"),
-    SceneGuidance("场景说明"), StyleNote("自定义附加风格资料"), Memory("已授权记忆"), Expressions("已授权表达"), Tone("模拟语气"), Study("普通练习"),
+    SceneGuidance("场景说明"), StyleNote("自定义附加风格资料"), Memory("已授权记忆"), Expressions("已授权表达"), Tone("模拟语气"), TraceState("实际对话状态"), Study("普通练习"),
     Mode("实验模式"), Scenes("场景与用户输入"), Repeats("独立重复次数"), Order("执行顺序"),
-    FreeSettings("自由轮覆盖结构／目标分支"), Pilot("R01 前置配置"),
+    FreeSettings("自由轮覆盖结构／目标分支"), Pilot("R01 前置配置"), Collection("集合版本"),
 }
 
 internal data class LabContrast(val changes: Set<LabDimension>) {
@@ -40,6 +40,7 @@ private fun MutableSet<LabDimension>.settingsDiff(before: LabSettings, after: La
     if (left.memory != right.memory || left.memoryFacts != right.memoryFacts) add(LabDimension.Memory)
     if (left.expressions != right.expressions || left.expressionHints != right.expressionHints) add(LabDimension.Expressions)
     if (left.state != right.state) add(LabDimension.Tone)
+    if (left.traceState != right.traceState) add(LabDimension.TraceState)
     if (left.business != right.business) add(LabDimension.Study)
 }
 
@@ -55,6 +56,7 @@ internal fun contrastLab(source: LabExperiment, target: LabPlanDraft): LabContra
     }
     val nextPilot = nextScenes.size > 1 && nextRoles.size == 3 && nextScenes.any { it.id == "R01" && it.turns.size == 4 }
     return LabContrast(buildSet {
+        if (source.collection?.id != target.collectionId) add(LabDimension.Collection)
         val changedArms = priorRoles.zip(nextRoles).count { (before, after) -> before != after }
         if (changedArms > 0 && priorRoles.toSet() != nextRoles.toSet()) add(LabDimension.Persona)
         if (priorRoles.size != nextRoles.size || changedArms > 1) add(LabDimension.Arms)

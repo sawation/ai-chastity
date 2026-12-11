@@ -18,7 +18,7 @@ internal class PersonaLabRepository(private val file: File, private val protecti
             workspace.copy(runs = workspace.runs.map { run ->
                 val interrupted = run.attempts.any { it.status == LabStatus.InFlight && flights[path] != it.id }
                 if (!interrupted) run else run.copy(state = LabRunState.Paused, dispatch = LabDispatch(LabDispatchStep.Incomplete), attempts = run.attempts.map { row ->
-                    if (row.status == LabStatus.InFlight) row.copy(status = LabStatus.Uncertain) else row
+                    if (row.status == LabStatus.InFlight) row.copy(status = LabStatus.Uncertain, step = LabDispatchStep.Incomplete) else row
                 })
             })
         }
@@ -35,7 +35,8 @@ internal class PersonaLabRepository(private val file: File, private val protecti
             if (row.status == LabStatus.Completed) run else run.changeAttempt(id) {
                 check(it.request != null)
                 it.copy(status = LabStatus.Completed, reply = receipt.getString("reply"),
-                    snapshot = receipt.getJSONObject("snapshot").decodePromptSnapshot(), elapsed = receipt.getLong("elapsed"), bodyWritten = true)
+                    snapshot = receipt.getJSONObject("snapshot").decodePromptSnapshot(), elapsed = receipt.getLong("elapsed"), bodyWritten = true,
+                    step = LabDispatchStep.Completed)
             }.copy(dispatch = LabDispatch(LabDispatchStep.Completed))
         }
         terminal.delete()
@@ -155,9 +156,53 @@ internal class PersonaLabRepository(private val file: File, private val protecti
             eligible = pool.eligible.filterNot { it.sourceId == id }, evidence = pool.evidence.filterNot { it.sourceId == id }))
     }
 
+    fun saveCollection(parent: UUID?, label: String, kind: LabCollectionKind, scenes: List<LabScene>): LabWorkspace = edit { current ->
+        val previous = parent?.let { id -> current.collections.singleOrNull { it.id == id } ?: error("找不到集合父版。") }
+        check(previous == null || previous.kind == kind) { "版本不能更换开发、回归或留出用途。" }
+        require(current.collections.size < 36) { "集合版本库已满。" }
+        val compared = current.collections.filter { (it.kind == LabCollectionKind.Holdout) != (kind == LabCollectionKind.Holdout) }
+            .flatMap(LabScenarioCollection::scenes).map(LabScene::turns)
+        val used = if (kind == LabCollectionKind.Holdout) {
+            current.runs.flatMap { run -> run.scenes.map(LabScene::turns) + run.freeRounds.map { listOf(it.input) } } +
+                current.preferences.eligible.map { listOf(it.topic) }
+        } else emptyList()
+        check(scenes.none { scene -> (compared + used).any { likelyReused(scene.turns, it) } }) {
+            "发现与已使用材料或独立留出集重叠的原始轮次。"
+        }
+        val edition = LabScenarioCollection(UUID.randomUUID(), parent, System.currentTimeMillis(), label, kind, scenes)
+        current.copy(collections = current.collections + edition)
+    }
+
+    private fun LabWorkspace.collectionFor(draft: LabPlanDraft, cases: List<LabScene>, free: List<LabFreeRound>): LabCollectionRef? {
+        val chosen = draft.collectionId?.let { id -> collections.singleOrNull { it.id == id } ?: error("找不到冻结集合版本。") }
+        val held = collections.filter { it.kind == LabCollectionKind.Holdout }.flatMap(LabScenarioCollection::scenes)
+        if (chosen != null) {
+            require(draft.mode == LabMode.Fixed && cases.all { scene ->
+                chosen.scenes.any { base -> base.id == scene.id && base.label == scene.label && base.turns.take(draft.turnLimit) == scene.turns }
+            }) { "锁定的场景必须来自所选集合版本。" }
+        }
+        if (chosen?.kind == LabCollectionKind.Holdout) {
+            check(draft.source == null && draft.repeats == 1 && cases.all(chosen.scenes::contains)) {
+                "留出只允许独立开封一次，保留原轮次。"
+            }
+            check(cases.none { scene -> runs.any { prior -> prior.scenes.any { likelyReused(scene.turns, it.turns) } } }) {
+                "该留出场景已经开封。请在历史实验查看。"
+            }
+        } else {
+            check((cases.map(LabScene::turns) + free.map { listOf(it.input) }).none { turns -> held.any { likelyReused(turns, it.turns) } }) {
+                "所选输入与留出集合重叠。请使用明确的留出评估入口。"
+            }
+        }
+        return chosen?.lockReference()
+    }
+
     private fun LabWorkspace.validateExampleSelection(settings: LabSettings?) {
         val selected = settings?.context?.preferenceExamples.orEmpty()
         require(selected.all { it in preferences.eligible }) { "草稿包含未经核对或已移除的独立例句。" }
+        val held = collections.filter { it.kind == LabCollectionKind.Holdout }.flatMap(LabScenarioCollection::scenes)
+        require(selected.none { example -> held.any { scene -> likelyReused(listOf(example.topic), scene.turns) } }) {
+            "独立例句与留出材料重叠。"
+        }
     }
 
     fun saveDraft(draft: LabPlanDraft): LabWorkspace = edit {
@@ -216,20 +261,24 @@ internal class PersonaLabRepository(private val file: File, private val protecti
                 draft.freeInput.isNotBlank() -> listOf(LabFreeRound(draft.freeInput, versions.map(LabVersion::id).toSet()))
                 else -> emptyList()
             }
+            val collection = current.collectionFor(draft, cases, free)
             val contrast = draft.source?.let { sourceId ->
                 val source = current.runs.singleOrNull { it.id == sourceId } ?: error("找不到对照源实验。")
                 LabCloneLink(sourceId, contrastLab(source, draft.copy(roles = versions, scenes = cases, clonedRounds = free)).changes)
             }
             val pilot = cases.size > 1 && versions.size == 3 && cases.any { it.id == "R01" && it.turns.size == 4 }
             val run = LabExperiment(id, System.currentTimeMillis(), versions, cases, draft.settings, pilot,
-                mode = draft.mode, repeats = if (draft.mode == LabMode.Fixed) draft.repeats else 1, order = draft.order, freeRounds = free, contrast = contrast)
+                mode = draft.mode, repeats = if (draft.mode == LabMode.Fixed) draft.repeats else 1, order = draft.order, freeRounds = free, contrast = contrast, collection = collection)
             require(run.allSlots.size <= 120) { "每个实验最多 120 个计划轮次" }
             current.copy(runs = current.runs + run, draft = draft)
         }.runs.single { it.id == id }
     }
 
     fun appendFreeRound(id: UUID, input: String, roles: Set<UUID>, overrides: LabSettings? = null): LabWorkspace = synchronized(lock) {
-        readLocal().validateExampleSelection(overrides)
+        val current = readLocal()
+        current.validateExampleSelection(overrides)
+        check(current.collections.filter { it.kind == LabCollectionKind.Holdout }.flatMap(LabScenarioCollection::scenes)
+            .none { likelyReused(listOf(input), it.turns) }) { "此自由轮与留出材料重叠。" }
         update(id) { run ->
             check(run.mode == LabMode.Free && run.state == LabRunState.Ready && run.next == null && flights[path] == null) {
                 "先处理现有轮次，再添加新输入。"
@@ -268,24 +317,30 @@ internal class PersonaLabRepository(private val file: File, private val protecti
     fun claim(ticket: LabSendTicket): Pair<LabExperiment, LabAttempt> = synchronized(lock) {
         recoverTerminal()
         if (flights[path] != null) throw LabDispatchRejected(LabDispatchStep.Busy)
-        val row = LabAttempt(UUID.randomUUID(), ticket.slot, System.currentTimeMillis(), LabStatus.InFlight)
+        val id = UUID.randomUUID()
+        val now = System.currentTimeMillis()
         val run = update(ticket.runId) { run ->
             if (run.dispatch?.confirmation != ticket.id) throw LabDispatchRejected(LabDispatchStep.QueueChanged)
             checkQueue(run, ticket)
+            val slot = ticket.slot
+            val original = run.completedRounds.firstOrNull { it.slot == slot.original() }?.id.takeIf { slot.generation > 0 }
+            val row = LabAttempt(id, slot, now, LabStatus.InFlight, step = LabDispatchStep.Preparing,
+                retryOf = run.recentAttempt(slot)?.id.takeIf { ticket.retry }, regenerates = original)
             run.copy(attempts = run.attempts + row, dispatch = LabDispatch(LabDispatchStep.Preparing))
         }.runs.single { it.id == ticket.runId }
-        flights[path] = row.id
-        run to row
+        flights[path] = id
+        run to run.attempts.last()
     }
 
-    fun recordWire(runId: UUID, id: UUID, wire: JSONObject, snapshot: ReplyPromptSnapshot, revision: LabWireRevision? = null) = update(runId) { run ->
+    fun recordWire(runId: UUID, id: UUID, wire: JSONObject, snapshot: ReplyPromptSnapshot, revision: LabWireRevision? = null,
+        historyAttempts: List<UUID>? = null) = update(runId) { run ->
         check(flights[path] == id && run.state == LabRunState.Ready)
-        run.changeAttempt(id) { row -> row.copy(request = wire, snapshot = snapshot, revision = revision) }
+        run.changeAttempt(id) { row -> row.copy(request = wire, snapshot = snapshot, revision = revision, step = LabDispatchStep.Connecting, historyAttempts = historyAttempts) }
             .copy(dispatch = LabDispatch(LabDispatchStep.Connecting))
     }
 
     fun finish(runId: UUID, id: UUID, status: LabStatus, reply: String?, snapshot: ReplyPromptSnapshot?, elapsed: Long,
-        step: LabDispatchStep, bodyWritten: Boolean, requiredTokens: Int? = null, detail: String? = null): LabWorkspace = synchronized(lock) {
+        step: LabDispatchStep, bodyWritten: Boolean, requiredTokens: Int? = null, detail: String? = null, clientCancelled: Boolean = false): LabWorkspace = synchronized(lock) {
         try {
             check(flights[path] == id && status != LabStatus.InFlight)
             if (status == LabStatus.Completed) {
@@ -297,7 +352,8 @@ internal class PersonaLabRepository(private val file: File, private val protecti
             val saved = update(runId) { run ->
                 val changed = run.changeAttempt(id) { row ->
                     check(status != LabStatus.Completed || row.request != null && snapshot != null && reply != null)
-                    row.copy(snapshot = snapshot ?: row.snapshot, status = status, reply = reply, elapsed = elapsed, bodyWritten = bodyWritten)
+                    row.copy(snapshot = snapshot ?: row.snapshot, status = status, reply = reply, elapsed = elapsed, bodyWritten = bodyWritten,
+                        step = step, clientCancelled = clientCancelled)
                 }.copy(dispatch = LabDispatch(step, requiredTokens = requiredTokens, detail = detail))
                 if (status == LabStatus.Completed || changed.state == LabRunState.Cancelled) changed else changed.copy(state = LabRunState.Paused)
             }
@@ -310,7 +366,7 @@ internal class PersonaLabRepository(private val file: File, private val protecti
 
     private fun checkQueue(run: LabExperiment, ticket: LabSendTicket) {
         val earlier = run.recentAttempt(ticket.slot)
-        val mayTry = if (ticket.retry) earlier?.status in setOf(LabStatus.Failed, LabStatus.Uncertain) else earlier == null
+        val mayTry = if (ticket.retry) earlier?.status in setOf(LabStatus.Failed, LabStatus.Uncertain, LabStatus.Cancelled) else earlier == null
         val available = if (ticket.slot.generation == 0) run.ready(ticket.slot) else run.nextRegeneration(ticket.slot.original()) == ticket.slot
         if (run.state != LabRunState.Ready || !available || !mayTry || run.attempts.size >= 240) {
             throw LabDispatchRejected(LabDispatchStep.QueueChanged)

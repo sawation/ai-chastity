@@ -139,19 +139,28 @@ internal data class LabSlot(val role: UUID, val scene: String, val turn: Int, va
     companion object { fun from(row: JSONObject) = LabSlot(row.uuid("role"), row.getString("scene"), row.getInt("turn"), row.optInt("repeat"), row.optInt("generation")) }
 }
 
-internal enum class LabStatus { InFlight, Uncertain, Failed, Blocked, Completed }
+internal enum class LabStatus { InFlight, Uncertain, Failed, Blocked, Completed, Cancelled }
 internal data class LabAttempt(
     val id: UUID, val slot: LabSlot, val started: Long, val status: LabStatus,
     val request: JSONObject? = null, val snapshot: ReplyPromptSnapshot? = null,
     val reply: String? = null, val elapsed: Long? = null, val bodyWritten: Boolean? = null, val revision: LabWireRevision? = null,
+    val step: LabDispatchStep? = null, val clientCancelled: Boolean = false, val retryOf: UUID? = null, val regenerates: UUID? = null,
+    val historyAttempts: List<UUID>? = null,
 ) {
     fun json() = JSONObject().put("id", id.toString()).put("slot", slot.json()).put("started", started).put("status", status.name)
         .put("request", request).put("snapshot", snapshot?.encodePromptSnapshot()).put("reply", reply).put("elapsed", elapsed)
-        .put("bodyWritten", bodyWritten).put("revision", revision?.json())
+        .put("bodyWritten", bodyWritten).put("revision", revision?.json()).put("step", step?.name)
+        .put("retryOf", retryOf?.toString()).put("regenerates", regenerates?.toString()).apply {
+            if (clientCancelled) put("clientCancelled", true)
+            historyAttempts?.let { put("historyAttempts", JSONArray(it.map(UUID::toString))) }
+        }
     companion object {
         fun from(row: JSONObject) = LabAttempt(row.uuid("id"), LabSlot.from(row.getJSONObject("slot")), row.getLong("started"),
             LabStatus.valueOf(row.getString("status")), row.optJSONObject("request"), row.optJSONObject("snapshot")?.decodePromptSnapshot(),
-            row.opt("reply") as? String, (row.opt("elapsed") as? Number)?.toLong(), row.opt("bodyWritten") as? Boolean, row.optJSONObject("revision")?.let(LabWireRevision::from))
+            row.opt("reply") as? String, (row.opt("elapsed") as? Number)?.toLong(), row.opt("bodyWritten") as? Boolean, row.optJSONObject("revision")?.let(LabWireRevision::from),
+            (row.opt("step") as? String)?.let(LabDispatchStep::valueOf), row.optBoolean("clientCancelled"),
+            (row.opt("retryOf") as? String)?.let(UUID::fromString), (row.opt("regenerates") as? String)?.let(UUID::fromString),
+            row.optJSONArray("historyAttempts")?.strings()?.map(UUID::fromString))
     }
 }
 
@@ -166,6 +175,7 @@ internal data class LabExperiment(
     val previews: Map<LabSlot, LabPreviewRevision> = emptyMap(),
     val selectedReplies: Map<LabSlot, Int> = emptyMap(),
     val contrast: LabCloneLink? = null,
+    val collection: LabCollectionRef? = null,
 ) {
     val allSlots: List<LabSlot> get() {
         if (mode == LabMode.Free) return freeRounds.flatMapIndexed { turn, round ->
@@ -202,23 +212,23 @@ internal data class LabExperiment(
             versions.firstOrNull { it.slot.generation == selected } ?: versions.minBy { it.slot.generation }
         }
     fun nextRegeneration(base: LabSlot): LabSlot? {
-        if (base.generation != 0 || completedRounds.none { it.slot == base }) return null
+        if (collection?.kind == LabCollectionKind.Holdout || base.generation != 0 || completedRounds.none { it.slot == base }) return null
         val latest = attempts.lastOrNull { it.slot.original() == base && it.slot.generation > 0 }
         return when (latest?.status) {
             null -> base.copy(generation = 1)
             LabStatus.Completed -> base.copy(generation = latest.slot.generation + 1)
-            LabStatus.Failed, LabStatus.Uncertain -> latest.slot
+            LabStatus.Failed, LabStatus.Uncertain, LabStatus.Cancelled -> latest.slot
             else -> null
         }
     }
     fun editableDraft() = LabPlanDraft(roles, scenes, settings, mode, repeats, order,
-        scenes.maxOfOrNull { it.turns.size } ?: 20)
+        scenes.maxOfOrNull { it.turns.size } ?: 20, collectionId = collection?.id)
     fun json() = JSONObject().put("id", id.toString()).put("created", created)
         .put("mode", mode.wire).put("repeats", repeats).put("order", order.name)
         .put("freeRounds", JSONArray(freeRounds.map(LabFreeRound::json))).put("roles", JSONArray(roles.map(LabVersion::json))).put("scenes", JSONArray(scenes.map(LabScene::json)))
         .put("settings", settings.json()).put("pilot", pilot).put("pilotApproved", pilotApproved).put("state", state.name)
         .put("attempts", JSONArray(attempts.map(LabAttempt::json))).put("humanReviews", JSONArray(reviews.map(LabHumanReview::json)))
-        .put("dispatch", dispatch?.json()).put("phase", phaseLabel).put("contrast", contrast?.json())
+        .put("dispatch", dispatch?.json()).put("phase", phaseLabel).put("contrast", contrast?.json()).put("collection", collection?.json())
         .put("previews", JSONArray(previews.map { (slot, proof) -> JSONObject().put("slot", slot.json()).put("proof", proof.json()) }))
         .put("selectedReplies", JSONArray(selectedReplies.map { (slot, generation) -> JSONObject().put("slot", slot.json()).put("generation", generation) }))
     companion object {
@@ -234,7 +244,7 @@ internal data class LabExperiment(
                 LabSlot.from(it.getJSONObject("slot")) to LabPreviewRevision.from(it.getJSONObject("proof"))
             }.orEmpty(), row.optJSONArray("selectedReplies")?.objects()?.associate {
                 LabSlot.from(it.getJSONObject("slot")) to it.getInt("generation")
-            }.orEmpty(), row.optJSONObject("contrast")?.let(LabCloneLink::from))
+            }.orEmpty(), row.optJSONObject("contrast")?.let(LabCloneLink::from), row.optJSONObject("collection")?.let(LabCollectionRef::from))
     }
 }
 
@@ -245,18 +255,23 @@ internal data class LabWorkspace(
     val draft: LabPlanDraft? = null,
     val publications: List<PersonaPublication> = emptyList(),
     val preferences: PreferenceArchive = PreferenceArchive(),
+    val collections: List<LabScenarioCollection> = emptyList(),
 ) {
     fun json() = JSONObject().put("format", 1).put("versions", JSONArray(versions.map(LabVersion::json)))
         .put("scenes", JSONArray(scenes.map(LabScene::json))).put("runs", JSONArray(runs.map(LabExperiment::json))).put("draft", draft?.json())
         .put("publications", JSONArray(publications.map(PersonaPublication::json)))
-        .apply { if (preferences.records.isNotEmpty()) put("preferences", preferences.json()) }
+        .apply {
+            if (preferences.records.isNotEmpty()) put("preferences", preferences.json())
+            if (collections.isNotEmpty()) put("collections", JSONArray(collections.map(LabScenarioCollection::json)))
+        }
     companion object {
         fun from(row: JSONObject): LabWorkspace {
             check(row.getInt("format") == 1)
             return LabWorkspace(row.getJSONArray("versions").objects().map(LabVersion::from),
                 row.getJSONArray("scenes").objects().map(LabScene::from), row.getJSONArray("runs").objects().map(LabExperiment::from),
                 row.optJSONObject("draft")?.let(LabPlanDraft::from), row.optJSONArray("publications")?.objects()?.map(PersonaPublication::from).orEmpty(),
-                row.optJSONObject("preferences")?.let(PreferenceArchive::from) ?: PreferenceArchive())
+                row.optJSONObject("preferences")?.let(PreferenceArchive::from) ?: PreferenceArchive(),
+                row.optJSONArray("collections")?.objects()?.map(LabScenarioCollection::from).orEmpty())
         }
     }
 }

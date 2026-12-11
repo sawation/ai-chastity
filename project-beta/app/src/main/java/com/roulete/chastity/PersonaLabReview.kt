@@ -2,8 +2,6 @@ package com.roulete.chastity
 
 import java.io.OutputStream
 import java.util.UUID
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -87,36 +85,4 @@ internal fun LabExperiment.blindReview(scene: String, turn: Int?, repeat: Int): 
     }
 }
 
-internal fun LabExperiment.humanReviewsJson() = JSONObject().put("experiment", id.toString())
-    .put("origin", "human").put("reviews", JSONArray(reviews.map(LabHumanReview::json)))
-
-internal fun LabExperiment.writeZip(output: OutputStream) = ZipOutputStream(output).use { zip ->
-    fun add(name: String, body: String) {
-        zip.putNextEntry(ZipEntry(name))
-        zip.write(body.toByteArray(Charsets.UTF_8))
-        zip.closeEntry()
-    }
-    val metadata = json().apply { remove("attempts"); remove("humanReviews") }
-        .put("requestPolicy", "foreground-explicit-single-turn").put("aiReviews", "disabled").put("remainingQuota", JSONObject.NULL)
-    add("experiment.json", metadata.toString(2))
-    add("scenes.json", JSONArray(scenes.map(LabScene::json)).toString(2))
-    add("attempts.json", JSONArray(attempts.map(LabAttempt::json)).toString(2))
-    add("human-review.json", humanReviewsJson().toString(2))
-    add("blind-map.json", JSONObject(scenes.associate { scene -> scene.id to JSONArray(blind(scene, null).map {
-        JSONObject().put("number", it.number).put("role", it.role.toString())
-    }) }).toString(2))
-    add("role-differences.json", JSONArray(roles.drop(1).map { target ->
-        JSONObject().put("base", roles.first().id.toString()).put("target", target.id.toString()).put("modules", JSONObject().apply {
-            target.pack.diffFrom(roles.first().pack).forEach { (module, diff) ->
-                put(module.file, JSONObject().put("before", JSONArray(diff.before)).put("after", JSONArray(diff.after)))
-            }
-        })
-    }).toString(2))
-    add("stats.json", JSONObject().put("planned", allSlots.size).put("completed", completedRounds.size).put("attempts", attempts.size)
-        .put("completedRegenerations", completed.size - completedRounds.size)
-        .put("serialized", attempts.count { it.request != null })
-        .put("knownInputTokens", attempts.mapNotNull { it.snapshot?.usage?.input }.sumOf { it.toLong() })
-        .put("knownOutputTokens", attempts.mapNotNull { it.snapshot?.usage?.output }.sumOf { it.toLong() })
-        .put("usageRecords", attempts.count { it.snapshot?.usage != null })
-        .put("remainingQuota", JSONObject.NULL).toString(2))
-}
+internal fun LabExperiment.writeZip(output: OutputStream) = LabExportPacket(this, LabExportSpec()).writeZip(output)

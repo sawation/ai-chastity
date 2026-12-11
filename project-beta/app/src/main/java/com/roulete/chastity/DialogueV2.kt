@@ -291,6 +291,23 @@ internal object DialoguePromptBuilder {
             if (eligible.size != accepted.size) skipped += PromptSelection("近期会话", "按输入预算省略最早的 ${eligible.size - accepted.size} 轮")
             accepted.asReversed()
         }
+        val trace = if (continuity?.traceState == true && !candidate) {
+            val observation = DialogueTraceState.derive(input, nativeRecent)
+            when {
+                observation == null -> {
+                    skipped += PromptSelection("本机会话状态", "没有已纳入的近期轮次或可核对的对话信号")
+                    null
+                }
+                cost(observation.prompt) > room -> {
+                    skipped += PromptSelection("本机会话状态", "预算有限，优先保留核心和近期整轮")
+                    null
+                }
+                else -> observation.also {
+                    room -= cost(it.prompt)
+                    sources += PromptSelection("本机会话状态", it.reason)
+                }
+            }
+        } else null
         val subject = input + "\n" + nativeRecent.lastOrNull()?.user.orEmpty().take(500)
         val modules = core.toMutableList()
         fun loadOptionalModules() {
@@ -491,6 +508,7 @@ internal object DialoguePromptBuilder {
             if (candidate) reviewed(PromptSectionKind.Candidate, "另写一个回复", candidateGuidance)
             if (attachmentCount > 0) reviewed(PromptSectionKind.Photos, "$attachmentCount 张", imageGuidance)
             if (tone != null) reviewed(PromptSectionKind.Tone, tone.label, toneLine(tone))
+            if (trace != null) reviewed(PromptSectionKind.TraceState, trace.name, trace.prompt)
             if (experimentNote != null) privateContent(PromptSectionKind.Scene, experimentNote, "实验附加风格资料")
             hints.forEach {
                 val kind = if (it in growth) PromptSectionKind.Growth else PromptSectionKind.Expression

@@ -69,8 +69,8 @@ internal object DialogueContextBuilder {
         val paired = user.role == "user" && reply.role == "assistant"
         val textOnly = user.imagePath == null && reply.imagePath == null &&
             "张照片）" !in user.text
-        if (paired && textOnly && user.at == reply.at) {
-            DialogueV2Turn(user.text, listOf(reply.chosenReply().text), atMillis = user.at.takeIf { it > 0 })
+        if (paired && textOnly && user.at == reply.at && user.contextOwner == reply.contextOwner) {
+            DialogueV2Turn(user.text, listOf(reply.chosenReply().text), atMillis = user.at.takeIf { it > 0 }, contextOwner = user.contextOwner)
         } else null
     }
 
@@ -118,7 +118,8 @@ internal class UnifiedChat(
             memoryFacts = settings.context?.takeIf { it.memory }?.memoryFacts.orEmpty(),
             role = DialogueRoleGuidance(tone = settings.context?.state), studyPractice = settings.context?.business,
             continuity = ChatContinuity(enabled = settings.context?.history != false, rounds = settings.context?.historyWindow ?: 20, inputTokens = settings.tokens,
-                examples = settings.context?.legacyExamples ?: settings.examples, earlierSummary = settings.context?.earlierSummary == true),
+                examples = settings.context?.legacyExamples ?: settings.examples, earlierSummary = settings.context?.earlierSummary == true,
+                traceState = settings.context?.traceState == true),
             allowSceneModules = false, experimentContext = settings.context)
 
     suspend fun send(
@@ -181,7 +182,10 @@ internal class UnifiedChat(
 
         val relevantRecent = if (continuity != null) {
             if (!continuity.enabled) emptyList()
-            else if (snapshot == null) approvedRecentTurns
+            else if (snapshot == null) {
+                if (mode == UnifiedConversationMode.Ordinary && accountScope != null) approvedRecentTurns.filter { it.contextOwner == accountScope }
+                else approvedRecentTurns
+            }
             else snapshot.turns.filter { accountScope != null && it.contextOwner == accountScope }
         } else if (useLocalReferences && !candidate) {
             DialogueContextBuilder.relevant(text, approvedRecentTurns)

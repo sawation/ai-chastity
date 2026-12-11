@@ -8,6 +8,7 @@ internal data class ChatContinuity(
     val condensedRole: Boolean = false,
     val earlierSummary: Boolean = false,
     val legacyRoleProjection: Boolean = false,
+    val traceState: Boolean = false,
 ) {
     init {
         require(rounds in 1..60)

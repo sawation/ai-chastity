@@ -24,6 +24,7 @@ internal fun ChatContinuityDialog(current: ChatContinuity, onClose: () -> Unit, 
     var condensed by remember { mutableStateOf(current.condensedRole) }
     var examples by remember { mutableStateOf(current.examples) }
     var summary by remember { mutableStateOf(current.earlierSummary) }
+    var traceState by remember { mutableStateOf(current.traceState) }
     var legacyProjection by remember { mutableStateOf(current.legacyRoleProjection) }
     var rounds by remember { mutableStateOf(current.rounds.toString()) }
     var tokens by remember { mutableStateOf(current.inputTokens.toString()) }
@@ -44,7 +45,12 @@ internal fun ChatContinuityDialog(current: ChatContinuity, onClose: () -> Unit, 
                     Text("发送同会话相关的较早用语摘录")
                 }
                 Text("默认关闭。开启后在本机摘录至多两句相关旧话，不改写近期对话或保存为记忆。")
-                if (exactSource) Text("正式角色 D1-Full 使用原文内嵌示例。此预算与实验预算独立。")
+                Row {
+                    Switch(checked = enabled && traceState, enabled = enabled, onCheckedChange = { traceState = it })
+                    Text("在当前会话启用本机动态状态")
+                }
+                Text("只依据本次发送的同会话近期对话，诊断可看理由。切会话时关闭。")
+                if (exactSource) Text("完整角色使用原文内嵌示例。此预算与实验预算独立。")
                 else {
                 Row {
                     Switch(checked = examples, onCheckedChange = { examples = it })
@@ -77,7 +83,7 @@ internal fun ChatContinuityDialog(current: ChatContinuity, onClose: () -> Unit, 
         },
         confirmButton = {
             TextButton(enabled = count != null && budget != null, onClick = {
-                if (count != null && budget != null) onSave(ChatContinuity(enabled, count, budget, examples, condensed, summary, legacyProjection))
+                if (count != null && budget != null) onSave(ChatContinuity(enabled, count, budget, examples, condensed, summary, legacyProjection, enabled && traceState))
             }) { Text("保存") }
         },
         dismissButton = { TextButton(onClick = onClose) { Text("取消") } },

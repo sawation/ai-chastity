@@ -69,6 +69,9 @@ internal fun LabContextControls(
         }
     }
     LabSwitch("同一角色分支的近期历史", options.history, !busy) { onChange(options.copy(history = it)) }
+    LabSwitch("用实际近期轮次推导会话状态", options.history && options.traceState, !busy && options.history) {
+        onChange(options.copy(traceState = it))
+    }
     if (options.history) {
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             listOf(2, 4, 8, 20).forEach { count -> FilterChip(options.historyWindow == count,
@@ -205,7 +208,7 @@ internal fun LabComparisonPanel(
                 }
                 TextButton(enabled = enabled, onClick = { preview(slot) }) { Text("离线预览本轮") }
                 val previous = run.recentAttempt(slot)
-                val retry = previous?.status in setOf(LabStatus.Failed, LabStatus.Uncertain)
+                val retry = previous?.status in setOf(LabStatus.Failed, LabStatus.Uncertain, LabStatus.Cancelled)
                 if (run.ready(slot) && (previous == null || retry)) TextButton(enabled = ready, onClick = { send(slot, retry) }) {
                     Text(if (retry) "准备重试该角色" else "准备发送该角色")
                 }

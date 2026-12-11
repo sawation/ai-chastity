@@ -6,6 +6,7 @@ import org.json.JSONObject
 internal enum class LabDispatchStep(val message: String) {
     AwaitingConfirmation("等待你在底部确认一轮。本轮尚未发送。"),
     ConfirmationCancelled("已取消确认。本轮未发送。"),
+    ClientCancelled("已在确认写出请求前取消。本机没有写出记录。"),
     Preparing("已确认，正在检查授权和准备本轮。"),
     Connecting("已保存请求体，正在连接。尚未确认请求体已写出。"),
     AwaitingSse("客户端已写出请求体，正在等待完整 SSE 回复。"),

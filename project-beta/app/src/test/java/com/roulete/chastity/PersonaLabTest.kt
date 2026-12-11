@@ -95,7 +95,8 @@ class PersonaLabTest {
         ZipInputStream(bytes.toByteArray().inputStream()).use { zip ->
             while (true) { val entry = zip.nextEntry ?: break; entries[entry.name] = zip.readBytes().toString(Charsets.UTF_8) }
         }
-        assertEquals(setOf("experiment.json", "scenes.json", "attempts.json", "human-review.json", "blind-map.json", "role-differences.json", "stats.json"), entries.keys)
+        assertEquals(setOf("README.md", "schema.json", "manifest.json", "experiment.json", "personas.json", "scenes.json", "conversations.json",
+            "attempts.json", "snapshots.json", "human-review.json", "ai-review.json", "role-differences.json", "stats.json"), entries.keys)
         assertEquals("human", JSONObject(entries.getValue("human-review.json")).getString("origin"))
         assertEquals(72, JSONObject(entries.getValue("stats.json")).getInt("completed"))
         assertTrue(entries.values.none { it.contains("Authorization") || it.contains("access_token") })

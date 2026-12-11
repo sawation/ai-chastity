@@ -169,7 +169,8 @@ private fun AccountScopedChatScreen(
             null -> previousContinuity
         }
     }
-    val continuity = continuityFor(official.takeIf { mode != UnifiedConversationMode.Temporary })
+    var scopedTraceState by remember(mode, encryptedHistory, accountScope) { mutableStateOf(false) }
+    val continuity = continuityFor(official.takeIf { mode != UnifiedConversationMode.Temporary }).copy(traceState = scopedTraceState)
     val roleAvailable = mode == UnifiedConversationMode.Temporary || official != null
     var showContinuity by remember { mutableStateOf(false) }
     var ownedReady by remember(mode, accountScope) { mutableStateOf(accountScope == null || mode != UnifiedConversationMode.Ordinary) }
@@ -481,8 +482,9 @@ private fun AccountScopedChatScreen(
     }
     if (showContinuity) ChatContinuityDialog(continuity, onClose = { showContinuity = false },
         exactSource = mode != UnifiedConversationMode.Temporary && official?.profile in setOf(PersonaProfile.D1, PersonaProfile.Published)) { edited ->
+        scopedTraceState = edited.traceState
         if (useD1Preferences) {
-            d1Continuity = edited
+            d1Continuity = edited.copy(traceState = false)
             contextPrefs.edit().putBoolean("d1-context", edited.enabled).putInt("d1-rounds", edited.rounds)
                 .putInt("d1-tokens", edited.inputTokens).putBoolean("d1-summary", edited.earlierSummary).apply()
             if (official?.profile == PersonaProfile.Legacy) {
@@ -492,7 +494,7 @@ private fun AccountScopedChatScreen(
                     .putBoolean("legacyRoleProjection", edited.legacyRoleProjection).apply()
             }
         } else {
-            previousContinuity = edited
+            previousContinuity = edited.copy(traceState = false)
             contextPrefs.edit().putBoolean("enabled", edited.enabled).putInt("rounds", edited.rounds)
             .putInt("tokens", edited.inputTokens).putBoolean("examples", edited.examples)
             .putBoolean("condensedRole", edited.condensedRole).putBoolean("earlierSummary", edited.earlierSummary)
