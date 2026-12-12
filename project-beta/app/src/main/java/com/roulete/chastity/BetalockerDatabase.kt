@@ -14,6 +14,9 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.roulete.chastity.bridge.BridgeLocalBalanceSql
+import com.roulete.chastity.bridge.BridgeLocalTasksSql
+import com.roulete.chastity.bridge.BridgeTaskExcerpt
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "app_meta")
@@ -130,6 +133,12 @@ interface BetalockerDao {
 
     @Query("SELECT * FROM missions")
     fun getMissions(): List<MissionEntity>
+
+    @Query(BridgeLocalBalanceSql)
+    fun getBridgeBalance(): Int?
+
+    @Query(BridgeLocalTasksSql)
+    fun getBridgeTaskExcerpts(titles: List<String>): List<BridgeTaskExcerpt>
 
     @Query("SELECT * FROM history_entries ORDER BY timestampMillis DESC")
     fun getHistory(): List<HistoryEntity>

@@ -36,8 +36,20 @@ internal fun bridgeV3aOfflineCheck(context: Context): String {
             val seed = AppState(tasks = FixtureTask.entries.map(FixtureTask::row), betaTokens = 100)
             room.runInTransaction {
                 dao.insertMeta(seed.toMetaEntity())
-                dao.insertMissions(seed.tasks.map { it.toEntity() })
+                val safeDraft = DailyTask(title = "日语词汇复习")
+                val rewarded = FixtureTask.Study.row().copy(id = "fixture-disallowed-reward", title = safeDraft.title)
+                dao.insertMissions((seed.tasks + listOf(safeDraft, rewarded, DailyTask(title = "合成隐私备注"))).map { it.toEntity() })
             }
+            val denied = BridgeLocalReadGrant()
+            val ticket = denied.allow()
+            val preview = denied.read(ticket) { BridgeLocalReader(room).read({ now }, { 0L }) }
+            check(preview?.getPoints() == 100)
+            val allowed = checkNotNull(preview).listTasks().single()
+            check(allowed.title == "日语词汇复习" && preview.getTask(allowed.alias) == allowed)
+            check(preview.listPointTransactions() == BridgeLocalTransactions.IndependentProvenanceUnavailable)
+            check(preview.isFresh(29_999L) && !preview.isFresh(30_000L))
+            denied.revoke()
+            check(denied.read<Unit>(ticket) { error("revoked read must not reach Room") } == null)
             val fixture = room.fixture({ now }, zone)
             check(fixture.listTasks(FixtureNamespace, completed = false).map { it.id }.toSet() ==
                 FixtureTask.entries.map { it.id }.toSet())
@@ -67,7 +79,7 @@ internal fun bridgeV3aOfflineCheck(context: Context): String {
             check(nextDay.status == FixtureStatus.Applied && nextDay.after == 110)
             check(fixture.listPointTransactions(FixtureNamespace).map { it.delta } == listOf(5, 5))
         }
-        return "V3A 离线 Room 自检通过：合成任务 +5、重开补回执、当日去重与次日结算。"
+        return "V3A 离线 Room 自检通过：本地只读投影、任务隔离、合成任务 +5、回执重开及每日去重。"
     } finally {
         SQLiteDatabase.deleteDatabase(scratch)
     }

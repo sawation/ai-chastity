@@ -63,6 +63,11 @@ private enum class BridgeConfirm(val title: String, val help: String) {
 
 @Composable
 internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
+    var showLocalRead by remember { mutableStateOf(false) }
+    if (showLocalRead) {
+        BridgeLocalReadDialog(onClose = { showLocalRead = false })
+        return
+    }
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
@@ -520,6 +525,11 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                         }
                     }) { Text("离线 SQLite 自检") }
                     if (BuildConfig.ENABLE_DEBUG_TOOLS) {
+                        TextButton(enabled = active && !checkingFixture, onClick = {
+                            page.pause()
+                            command?.cancel()
+                            showLocalRead = true
+                        }) { Text("本机只读预览") }
                         TextButton(enabled = active && !checkingFixture, onClick = {
                             checkingFixture = true
                             scope.launch {

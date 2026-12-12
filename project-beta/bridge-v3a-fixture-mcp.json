@@ -1,5 +1,5 @@
 {
-  "deployment": "offline-fixture-definition-only",
+  "deployment": "sandbox-fixture-definition-only",
   "registered": false,
   "tools": [
     {
@@ -11,6 +11,10 @@
           "namespace": {
             "type": "string",
             "const": "bridge-v3a-fixture"
+          },
+          "require_fresh": {
+            "type": "boolean",
+            "default": false
           }
         },
         "required": [
@@ -36,12 +40,26 @@
           "balance": {
             "type": "integer",
             "minimum": 0
+          },
+          "ok": {
+            "type": "boolean",
+            "const": true
+          },
+          "freshness": {
+            "type": "string",
+            "const": "offline_fixture"
+          },
+          "observed_at": {
+            "type": "null"
           }
         },
         "required": [
           "namespace",
           "fixture_only",
-          "balance"
+          "balance",
+          "ok",
+          "freshness",
+          "observed_at"
         ],
         "additionalProperties": false
       }
@@ -55,6 +73,10 @@
           "namespace": {
             "type": "string",
             "const": "bridge-v3a-fixture"
+          },
+          "require_fresh": {
+            "type": "boolean",
+            "default": false
           }
         },
         "required": [
@@ -107,12 +129,26 @@
               ],
               "additionalProperties": false
             }
+          },
+          "ok": {
+            "type": "boolean",
+            "const": true
+          },
+          "freshness": {
+            "type": "string",
+            "const": "offline_fixture"
+          },
+          "observed_at": {
+            "type": "null"
           }
         },
         "required": [
           "namespace",
           "fixture_only",
-          "transactions"
+          "transactions",
+          "ok",
+          "freshness",
+          "observed_at"
         ],
         "additionalProperties": false
       }
@@ -129,6 +165,10 @@
           },
           "completed": {
             "type": "boolean"
+          },
+          "require_fresh": {
+            "type": "boolean",
+            "default": false
           }
         },
         "required": [
@@ -187,12 +227,26 @@
               ],
               "additionalProperties": false
             }
+          },
+          "ok": {
+            "type": "boolean",
+            "const": true
+          },
+          "freshness": {
+            "type": "string",
+            "const": "offline_fixture"
+          },
+          "observed_at": {
+            "type": "null"
           }
         },
         "required": [
           "namespace",
           "fixture_only",
-          "tasks"
+          "tasks",
+          "ok",
+          "freshness",
+          "observed_at"
         ],
         "additionalProperties": false
       }
@@ -213,6 +267,10 @@
               "v3a-fixture-study",
               "v3a-fixture-exercise"
             ]
+          },
+          "require_fresh": {
+            "type": "boolean",
+            "default": false
           }
         },
         "required": [
@@ -269,12 +327,26 @@
               "review_status"
             ],
             "additionalProperties": false
+          },
+          "ok": {
+            "type": "boolean",
+            "const": true
+          },
+          "freshness": {
+            "type": "string",
+            "const": "offline_fixture"
+          },
+          "observed_at": {
+            "type": "null"
           }
         },
         "required": [
           "namespace",
           "fixture_only",
-          "task"
+          "task",
+          "ok",
+          "freshness",
+          "observed_at"
         ],
         "additionalProperties": false
       }
