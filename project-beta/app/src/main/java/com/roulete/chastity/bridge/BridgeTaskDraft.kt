@@ -44,6 +44,7 @@ internal data class BridgeDraftRequest(
     val batch: List<BridgeTaskCompletionTarget> = emptyList(),
     val completionTarget: BridgeTaskCompletionTarget? = null,
     val shareCompletionBalances: Boolean = false,
+    val ticket: BusinessTicket? = null,
 )
 
 internal enum class BridgeDraftAction(val wire: String) {

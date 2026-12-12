@@ -1,0 +1,169 @@
+package com.roulete.chastity.bridge
+
+import android.content.Context
+import com.roulete.chastity.AppState
+import com.roulete.chastity.AppStore
+import com.roulete.chastity.BetalockerDatabase
+import com.roulete.chastity.DailyTask
+import com.roulete.chastity.MissionDifficulty
+import com.roulete.chastity.MissionValidationStatus
+import com.roulete.chastity.toDailyTask
+import java.time.LocalDate
+import java.util.UUID
+import java.util.concurrent.Callable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+internal interface BridgeBusiness {
+    suspend fun exchange(device: UUID, generation: String, auto: Boolean, claim: Boolean, gate: () -> Boolean,
+        claimNext: suspend (Set<BusinessScope>) -> BridgeDraftRequest?,
+        send: suspend (BridgeDraftReceipt, () -> Boolean) -> Unit): BridgeDraftRequest?
+}
+
+// Main-thread publication only. When the UI is absent, the existing Room tables remain authoritative.
+internal object BridgeDisplay {
+    var current: (() -> AppState)? = null
+    var publish: ((BridgeDraftResult) -> Unit)? = null
+}
+
+internal fun BridgeDraftResult.publishBusiness(before: AppState): AppState {
+    var next = settlement?.publish(before) ?: before
+    settlements.forEach { next = it.publish(next) }
+    next = timer?.publish(next) ?: next
+    next = originalTask?.publish(next) ?: next
+    val tasks = next.tasks.publishBridgeDraft(this)
+    return if (tasks === next.tasks) next else next.copy(tasks = tasks)
+}
+
+internal fun DailyTask.evidenceId(device: UUID, nonce: String, day: LocalDate) =
+    "evidence:$nonce:${bridgeTaskReference(device)}:$bridgeRevision:$day"
+
+internal fun automaticEvidence(request: BridgeDraftRequest, tasks: List<DailyTask>, hasEvidence: (DailyTask) -> Boolean): Boolean {
+    val device = request.sandbox?.device ?: return false
+    if (request.softwareCompletion) {
+        val targets = request.batch + listOfNotNull(request.completionTarget)
+        if (targets.isEmpty()) return false // untargeted v15 commands require selection on the phone
+        return targets.all { target ->
+            val task = tasks.singleOrNull { target.matches(it, device) }
+            // Unavailable targets can only produce a failed item; never attest on behalf of a user.
+            task == null || !task.isOrdinarySoftwareRewardCandidate() || hasEvidence(task)
+        }
+    }
+    val change = request.taskManagement
+    if (change?.action == BridgeOrdinaryTaskAction.Review) {
+        val task = tasks.singleOrNull { it.bridgeTaskReference(device) == change.reference &&
+            it.bridgeRevision == change.expectedRevision } ?: return true
+        val proposed = task.difficulty ?: MissionDifficulty.Easy
+        return task.validationStatus == MissionValidationStatus.Draft && hasEvidence(task) &&
+            (change.difficulty == null || change.difficulty == proposed)
+    }
+    return true
+}
+
+internal class AndroidBridgeBusiness(private val context: Context) : BridgeBusiness {
+    private val db get() = BetalockerDatabase.get(context)
+    private val dao get() = db.dao()
+    private fun available() = BridgeSoftwareRuntime.status(context) == BridgeSoftwareStatus.Available
+    var lastResult: BridgeDraftResult? = null
+    var awaitingOwner = false
+
+    override suspend fun exchange(device: UUID, generation: String, auto: Boolean, claim: Boolean, gate: () -> Boolean,
+        claimNext: suspend (Set<BusinessScope>) -> BridgeDraftRequest?,
+        send: suspend (BridgeDraftReceipt, () -> Boolean) -> Unit): BridgeDraftRequest? {
+        if (!gate() || !available()) return null
+        val access = BridgeAccess(dao, generation)
+        suspend fun flush(background: Boolean): Boolean {
+            for (receipt in dao.pendingBridgeDraftReceipts(device.toString())) {
+                val canSend = { access.deliverable(receipt, background) }
+                if (!canSend()) {
+                    // A previous pairing's outbox must never be disclosed in this pairing.
+                    val origin = dao.businessRow("call:${receipt.operationId}")?.pairing
+                    if (origin != null && origin != generation || origin == null && !generation.endsWith(":legacy")) continue
+                    if (background) return false
+                    throw BridgeException(BridgeIssue.TaskConsent)
+                }
+                send(receipt, canSend)
+                dao.acknowledgeBridgeDraftReceipt(receipt.operationId, device.toString(), System.currentTimeMillis())
+            }
+            return true
+        }
+        if (!flush(auto) || !claim) return null
+        val scopes = access.active(auto)
+        if (scopes.isEmpty()) return null
+        val request = claimNext(scopes.keys) ?: return null
+        if (!gate() || request.sandbox?.device != device || !request.validPayload()) throw BridgeException(BridgeIssue.Protocol)
+        val row = scopes[request.scope()] ?: throw BridgeException(BridgeIssue.TaskConsent)
+        val ticket = BusinessTicket(generation, row.nonce, false, scopes[BusinessScope.PointsRead]?.nonce)
+        val pending = request.copy(ticket = ticket)
+        val original = db.runInTransaction(Callable {
+            val old = dao.businessRow("call:${request.operationId}")
+            if (old == null && gate() && access.accepts(pending, ticket, System.currentTimeMillis()))
+                access.record(pending, ticket, "Waiting")
+            old
+        })
+        if (original != null && original.result != "Waiting") return null
+        if (row.mode == AccessMode.Auto.name && !access.paused()) {
+            val ready = request.copy(ticket = ticket.copy(automatic = true))
+            val result = withContext(Dispatchers.Main.immediate) {
+                execute(ready, gate, BridgeDisplay.current?.invoke()).also { BridgeDisplay.publish?.invoke(it) }
+            }
+            if (result.receipt != null) {
+                lastResult = result
+                flush(auto)
+                return null
+            }
+            awaitingOwner = true
+        }
+        return if (auto) null else pending
+    }
+
+    fun execute(input: BridgeDraftRequest, gate: () -> Boolean, visible: AppState?): BridgeDraftResult {
+        val denied = BridgeDraftResult(BridgeDraftStatus.Denied)
+        val ticket = input.ticket ?: return denied
+        val device = input.sandbox?.device ?: return denied
+        if (!input.validPayload() || !gate() || !available()) return denied
+        val access = BridgeAccess(dao, ticket.pair)
+        val permitted = { gate() && access.accepts(input, ticket, System.currentTimeMillis()) }
+        return db.runInTransaction(Callable {
+            if (!permitted()) return@Callable denied
+            val meta = dao.getMeta() ?: return@Callable denied
+            val tasks = dao.getOriginalCustomMissions().map { it.toDailyTask() }
+            val state = visible ?: AppState(tasks = tasks, betaTokens = meta.betaTokens,
+                lastResetDay = meta.lastResetDay, strictMode = meta.strictMode,
+                bridgeSettlementEpoch = meta.bridgeSettlementEpoch, bridgeTimerOwned = meta.bridgeTimerOwned,
+                bridgeTimerAdjustmentSeconds = meta.bridgeTimerAdjustmentSeconds,
+                bridgeTimerRevision = meta.bridgeTimerRevision, bridgeTimerStartedAtMillis = meta.bridgeTimerStartedAtMillis,
+                lockedUntilMillis = meta.lockedUntilMillis)
+            val day = LocalDate.now()
+            if (!input.decline && input.softwareCompletion && meta.lastResetDay != day.toString()) return@Callable denied
+            val request = if (!ticket.automatic) input else {
+                if (!automaticEvidence(input, tasks) { task ->
+                    dao.businessRow(task.evidenceId(device, ticket.grant, day))?.pairing == ticket.pair
+                }) return@Callable denied
+                input.copy(
+                    selectedTask = input.completionTarget?.let { target ->
+                        tasks.singleOrNull { it.isOriginalSoftwareTask() && it.bridgeTaskReference(device) == target.reference }?.id
+                    },
+                    approvedTaskRead = input.taskManagement?.takeIf { it.action.readsText }?.let {
+                        softwareTaskReadStamp(softwareTaskReadPreview(tasks, it, device), device)
+                    },
+                    approvedStateRead = input.stateRead?.let {
+                        BridgeSoftwareStateReader(RoomBridgeSoftwareSettlementRows(db)).preview(it, device, input.pointReceiptCursor)?.toString()
+                    })
+            }
+            val legacy = request.scope() in setOf(BusinessScope.NewDraft, BusinessScope.EditDraft, BusinessScope.ArchiveDraft)
+            val result = if (legacy) AppStore.createBridgeDraft(context, request) {
+                permitted() && (request.decline || !meta.strictMode && !state.strictMode && meta.proofCheckJson == null)
+            } else AppStore.applyBridgeSoftwareWrite(context, request, state, permitted)
+            if (result.receipt != null) {
+                // Abort the entire outer transaction if the grant, clock, lease or pairing changed.
+                if (!permitted() || !available() || result.status == BridgeDraftStatus.Saved &&
+                    (System.currentTimeMillis() >= request.expiresAt.toEpochMilli() || day != LocalDate.now()))
+                    throw BridgeException(BridgeIssue.TaskConsent)
+                access.record(input, ticket, result.status.name)
+                if (!gate()) throw BridgeException(BridgeIssue.Disabled)
+            }
+            result
+        })
+    }
+}

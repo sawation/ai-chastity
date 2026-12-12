@@ -322,7 +322,9 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
     const at = clock();
     if (url.pathname === path + "claim") {
         const taskWriteFields = ["software_task_create", "software_task_update", "software_task_review", "software_task_archive"];
-        if (!shape(body, [], ["software_only", "software_batch", "revision_protocol", "software_completion", "software_points", "software_timer", "software_task_read", "software_timer_read", "software_wallet_read", ...taskWriteFields]) ||
+        if (!shape(body, [], ["draft_actions", "software_only", "software_batch", "revision_protocol", "software_completion", "software_points", "software_timer", "software_task_read", "software_timer_read", "software_wallet_read", ...taskWriteFields]) ||
+            (Object.hasOwn(body, "draft_actions") && (!Array.isArray(body.draft_actions) || body.draft_actions.length > 3 ||
+                body.draft_actions.some(action => !["create_task_draft","update_task_draft","archive_task_draft"].includes(action)))) ||
             (Object.hasOwn(body, "software_only") && body.software_only !== 1) ||
             (Object.hasOwn(body, "software_batch") && (body.software_batch !== 1 || body.software_completion !== 1)) ||
             (Object.hasOwn(body, "revision_protocol") && body.revision_protocol !== 1) ||
@@ -334,7 +336,8 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
             (Object.hasOwn(body, "software_timer_read") && body.software_timer_read !== 1) ||
             (Object.hasOwn(body, "software_wallet_read") && body.software_wallet_read !== 1)) return json(invalid(), 400);
         const batchAllowed = Number(body.software_batch === 1);
-        const softwareOnly = Number(body.software_only === 1);
+        const drafts = ["create_task_draft","update_task_draft","archive_task_draft"].map(action =>
+            Number(body.software_only !== 1 && (!body.draft_actions || body.draft_actions.includes(action))));
         const supportsRevisions = body.revision_protocol === 1 ? 1 : 0;
         const supportsCompletion = body.software_completion === 1 ? 1 : 0;
         const supportsPoints = body.software_points === 1 ? 1 : 0;
@@ -349,7 +352,8 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
                     WHERE owner_key=? AND device_id=? AND status='pending' AND expires_at>?
                     AND (command_type='create_task_draft' OR ?=1) AND (software_completion=0 OR ?=1)
                     AND (batch_targets IS NULL OR ?=1)
-                    AND (?=0 OR task_management IS NOT NULL OR state_read_kind IS NOT NULL OR requested_points_delta IS NOT NULL
+                    AND ((command_type='create_task_draft' AND ?=1) OR (command_type='update_task_draft' AND ?=1)
+                        OR (command_type='archive_task_draft' AND ?=1) OR task_management IS NOT NULL OR state_read_kind IS NOT NULL OR requested_points_delta IS NOT NULL
                         OR timer_delta_seconds IS NOT NULL OR software_completion=1)
                     AND (requested_points_delta IS NULL OR ?=1) AND (timer_delta_seconds IS NULL OR ?=1)
                     AND (task_management IS NULL OR (task_management IN ('list','get') AND ?=1)
@@ -358,11 +362,12 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
                     AND (state_read_kind IS NULL OR (state_read_kind='timer' AND ?=1)
                          OR (state_read_kind IN ('points','point_transactions') AND ?=1)) ORDER BY created_at, operation_id LIMIT 1)
                 AND NOT EXISTS (SELECT 1 FROM ${table} WHERE owner_key=? AND device_id=? AND status='processing' AND expires_at>?)`)
-                .bind(at, owner, device, at, supportsRevisions, supportsCompletion, batchAllowed, softwareOnly, supportsPoints, supportsTimer, taskRead, ...taskWrites, timerRead, walletRead, owner, device, at),
+                .bind(at, owner, device, at, supportsRevisions, supportsCompletion, batchAllowed, ...drafts, supportsPoints, supportsTimer, taskRead, ...taskWrites, timerRead, walletRead, owner, device, at),
             db.prepare(`SELECT * FROM ${table} WHERE owner_key=? AND device_id=? AND status='processing' AND expires_at>?
                 AND (command_type='create_task_draft' OR ?=1) AND (software_completion=0 OR ?=1)
                     AND (batch_targets IS NULL OR ?=1)
-                    AND (?=0 OR task_management IS NOT NULL OR state_read_kind IS NOT NULL OR requested_points_delta IS NOT NULL
+                    AND ((command_type='create_task_draft' AND ?=1) OR (command_type='update_task_draft' AND ?=1)
+                        OR (command_type='archive_task_draft' AND ?=1) OR task_management IS NOT NULL OR state_read_kind IS NOT NULL OR requested_points_delta IS NOT NULL
                         OR timer_delta_seconds IS NOT NULL OR software_completion=1)
                     AND (requested_points_delta IS NULL OR ?=1) AND (timer_delta_seconds IS NULL OR ?=1)
                     AND (task_management IS NULL OR (task_management IN ('list','get') AND ?=1)
@@ -370,7 +375,7 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
                          OR (task_management='review' AND ?=1) OR (task_management='archive' AND ?=1))
                     AND (state_read_kind IS NULL OR (state_read_kind='timer' AND ?=1)
                          OR (state_read_kind IN ('points','point_transactions') AND ?=1)) ORDER BY claimed_at, operation_id LIMIT 1`)
-                .bind(owner, device, at, supportsRevisions, supportsCompletion, batchAllowed, softwareOnly, supportsPoints, supportsTimer, taskRead, ...taskWrites, timerRead, walletRead),
+                .bind(owner, device, at, supportsRevisions, supportsCompletion, batchAllowed, ...drafts, supportsPoints, supportsTimer, taskRead, ...taskWrites, timerRead, walletRead),
         ]);
         const row = result[1].results[0];
         return json({ operation: row ? wire(row) : null });

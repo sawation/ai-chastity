@@ -1,6 +1,9 @@
 package com.roulete.chastity
 
 import com.roulete.chastity.bridge.BridgeSimulatorDialog
+import com.roulete.chastity.bridge.AndroidBridgeBusiness
+import com.roulete.chastity.bridge.BridgeDisplay
+import com.roulete.chastity.bridge.publishBusiness
 import com.roulete.chastity.bridge.BridgeDraftRequest
 import com.roulete.chastity.bridge.BridgeDraftResult
 import com.roulete.chastity.bridge.BridgeDraftStatus
@@ -20,7 +23,6 @@ import com.roulete.chastity.bridge.BridgeTaskDraftWriter
 import com.roulete.chastity.bridge.RoomBridgeDraftRows
 import com.roulete.chastity.bridge.isBridgeDraft
 import com.roulete.chastity.bridge.legacyMissions
-import com.roulete.chastity.bridge.publishBridgeDraft
 import androidx.annotation.DrawableRes
 import android.content.Context
 import android.graphics.Bitmap
@@ -644,6 +646,17 @@ private fun RouleteApp() {
         return
     }
     var state by remember { mutableStateOf(initial) }
+    if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME) DisposableEffect(Unit) {
+        val read = { state }
+        BridgeDisplay.current = read
+        BridgeDisplay.publish = { result -> state = result.publishBusiness(state) }
+        onDispose {
+            if (BridgeDisplay.current === read) {
+                BridgeDisplay.current = null
+                BridgeDisplay.publish = null
+            }
+        }
+    }
     var selected by remember { mutableStateOf(Screen.Dashboard) }
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -1248,15 +1261,10 @@ private fun RouleteApp() {
                             onOpenCharacter = { showRuriko = true },
                             onOpenChatMemory = { showChatMemory = true },
                             onCreateBridgeDraft = { request, permitted ->
-                                val result = if (request.softwareCompletion || request.pointsChange != null || request.timerChange != null || request.taskManagement != null || request.stateRead != null) {
-                                    AppStore.applyBridgeSoftwareWrite(context, request, state, permitted)
-                                } else AppStore.createBridgeDraft(context, request) { permitted() && (request.decline || !state.strictMode) }
-                                result.settlement?.let { state = it.publish(state) }
-                                result.settlements.forEach { state = it.publish(state) }
-                                result.timer?.let { state = it.publish(state) }
-                                result.originalTask?.let { state = it.publish(state) }
-                                val updated = state.tasks.publishBridgeDraft(result)
-                                if (updated !== state.tasks) state = state.copy(tasks = updated)
+                                val result = if (request.sandbox == null) {
+                                    AppStore.createBridgeDraft(context, request) { permitted() && !state.strictMode }
+                                } else AndroidBridgeBusiness(context).execute(request, permitted, state)
+                                state = result.publishBusiness(state)
                                 result
                             },
                             onOpenTasks = { selected = Screen.Tasks },

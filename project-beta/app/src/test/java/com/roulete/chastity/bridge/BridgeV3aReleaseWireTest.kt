@@ -66,6 +66,8 @@ class BridgeV3aReleaseWireTest {
                             request.timerChange != null -> timer.adjust(request, roomModel.state, authorized)
                             request.pointsChange != null -> wallet.adjust(request, roomModel.state, authorized)
                             request.taskManagement != null -> task.run(request, roomModel.state, authorized)
+                            request.batch.isNotEmpty() -> BridgeBatch(roomModel, { now }, { ZoneId.of("Asia/Shanghai") })
+                                .complete(request, roomModel.state, authorized)
                             request.softwareCompletion -> reward.complete(request, roomModel.state, authorized)
                             else -> error("unexpected caller input")
                         }
@@ -151,6 +153,27 @@ class BridgeV3aReleaseWireTest {
                 assertEquals(5, awarded.getInt("earned_points"))
                 assertEquals(19, awarded.getJSONObject("completion_report").getInt("before_balance"))
                 assertEquals(tomorrow, awarded.getJSONObject("completion_report").getString("ledger_id"))
+
+                val newTask = roomModel.state.tasks.single().copy(id = "template-study",
+                    title = "锻炼或拉伸", missionSource = com.roulete.chastity.MissionSource.Template,
+                    completed = false, rewardClaimedDay = null, bridgeRevision = 0)
+                roomModel.state = roomModel.state.copy(tasks = roomModel.state.tasks + newTask)
+                val batch = worker.queue("sandbox_complete_ordinary_tasks", JSONObject().put("targets", org.json.JSONArray()
+                    .put(JSONObject().put("task_ref", newTask.bridgeTaskReference(device)).put("expected_task_revision", 0))
+                    .put(JSONObject().put("task_ref", ref).put("expected_task_revision", 0))))
+                val batchClaim = checkNotNull(claim(complete = true))
+                assertEquals(2, batchClaim.batch.size)
+                val result = confirm(batchClaim)
+                assertEquals(1, result.settlements.size)
+                worker.loseNextReceiptResponse = true
+                assertTrue(runCatching { claim(fetch = false) }.exceptionOrNull() is BridgeException)
+                claim(fetch = false)
+                assertEquals(29, roomModel.state.betaTokens)
+                val items = worker.status(batch).getJSONObject("batch_report").getJSONArray("batch")
+                assertEquals(5, items.getJSONObject(0).getInt("earned_points"))
+                assertEquals("stale_revision", items.getJSONObject(1).getString("reason"))
+                assertTrue(confirm(batchClaim).settlements.isEmpty())
+                assertTrue(roomModel.pending(device).isEmpty())
 
                 val cancelled = worker.queue("sandbox_adjust_points", JSONObject().put("delta", 1)
                     .put("expected_balance_version", 3).put("reason", "可撤销的合成调整"))

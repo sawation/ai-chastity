@@ -56,7 +56,7 @@ class BridgeSimulatorWorker(context: Context, parameters: WorkerParameters) : Co
                 val permitted = { !isStopped && runCatching { ledger.scheduledJob()?.lease == lease }.getOrDefault(false) }
                 val meter = BridgeTrafficMeter()
                 val engine = BridgeEngine(ledger, LocalBridgeVault(File(directory, "pairing.encrypted")),
-                    BridgeApi(meter = meter, foreground = permitted), permitted, serial = bridgeSyncLock, meter = meter)
+                    BridgeApi(meter = meter, foreground = permitted), permitted, serial = bridgeSyncLock, meter = meter, business = AndroidBridgeBusiness(applicationContext))
                 when (engine.syncInBackground(lease)) {
                     BridgeBackgroundResult.Completed -> Result.success()
                     BridgeBackgroundResult.Retry -> Result.retry()

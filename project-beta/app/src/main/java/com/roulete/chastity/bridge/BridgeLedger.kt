@@ -55,6 +55,8 @@ internal class BridgeLedger(private val db: BridgeSql) {
             CREATE TABLE IF NOT EXISTS sync_stats (result TEXT PRIMARY KEY, attempts INTEGER NOT NULL,
                 elapsed_ms INTEGER NOT NULL, http_calls INTEGER NOT NULL, body_bytes INTEGER NOT NULL)
         """.trimIndent())
+        db.execute("CREATE TABLE IF NOT EXISTS business_pair (id INTEGER PRIMARY KEY, generation TEXT NOT NULL)")
+        db.execute("INSERT OR IGNORE INTO business_pair VALUES (1,'legacy')")
         if (db.query("SELECT singleton FROM simulator WHERE singleton=1").isEmpty()) {
             db.execute("INSERT INTO simulator(singleton,device_id,points,version,enabled) VALUES(1,?,?,0,0)",
                 UUID.randomUUID().toString(), BridgeInitialPoints)
@@ -166,7 +168,10 @@ internal class BridgeLedger(private val db: BridgeSql) {
             if (stop) null else lease.toString(), now.toString(), issue?.name, lease.toString())
     }
 
+    fun businessPair() = state().id.toString() + ":" + db.query("SELECT generation FROM business_pair WHERE id=1").single().single()!!
+
     fun bind(origin: BridgeOrigin) = db.transaction {
+        db.execute("UPDATE business_pair SET generation=? WHERE id=1", UUID.randomUUID().toString())
         ensureOrigin(origin)
         disableBackground()
         db.execute("UPDATE simulator SET origin=?,enabled=0,repair_required=0 WHERE singleton=1", origin.value)

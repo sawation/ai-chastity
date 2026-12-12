@@ -29,7 +29,7 @@ internal interface BridgePeer {
 }
 
 internal interface BridgeSandboxDraftPeer {
-    suspend fun claimSandboxDraft(auth: BridgePairing, device: UUID, revisions: Boolean, softwareCompletion: Boolean = false, pointsAdjustment: Boolean = false, timerAdjustment: Boolean = false, taskRead: Boolean = false, taskWrites: Set<BridgeOrdinaryTaskAction> = emptySet(), walletRead: Boolean = false, timerRead: Boolean = false): BridgeDraftRequest?
+    suspend fun claimSandboxDraft(auth: BridgePairing, device: UUID, revisions: Boolean, softwareCompletion: Boolean = false, pointsAdjustment: Boolean = false, timerAdjustment: Boolean = false, taskRead: Boolean = false, taskWrites: Set<BridgeOrdinaryTaskAction> = emptySet(), walletRead: Boolean = false, timerRead: Boolean = false, draftActions: List<String>? = null): BridgeDraftRequest?
     suspend fun acknowledgeSandboxDraft(auth: BridgePairing, receipt: BridgeDraftReceipt)
 }
 
@@ -101,8 +101,9 @@ internal class BridgeApi(
         parse { check(response.get("revoked") == true) }
     }
 
-    override suspend fun claimSandboxDraft(auth: BridgePairing, device: UUID, revisions: Boolean, softwareCompletion: Boolean, pointsAdjustment: Boolean, timerAdjustment: Boolean, taskRead: Boolean, taskWrites: Set<BridgeOrdinaryTaskAction>, walletRead: Boolean, timerRead: Boolean): BridgeDraftRequest? {
+    override suspend fun claimSandboxDraft(auth: BridgePairing, device: UUID, revisions: Boolean, softwareCompletion: Boolean, pointsAdjustment: Boolean, timerAdjustment: Boolean, taskRead: Boolean, taskWrites: Set<BridgeOrdinaryTaskAction>, walletRead: Boolean, timerRead: Boolean, draftActions: List<String>?): BridgeDraftRequest? {
         val input = JSONObject().apply {
+            draftActions?.let { put("draft_actions", org.json.JSONArray(it)) }
             if (revisions) put("revision_protocol", 1)
             if (softwareCompletion) {
                 put("software_completion", 1)

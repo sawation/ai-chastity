@@ -17,7 +17,8 @@ def without_columns(statements, *columns):
     return [re.sub(declaration, "", stmt) for stmt in statements]
 
 
-v18_sql = without_columns(current_sql, "bridgeAcceptance")
+v19_sql = [s for s in current_sql if "bridge_access" not in s]
+v18_sql = without_columns(v19_sql, "bridgeAcceptance")
 v17_sql = without_columns(v18_sql, "bridgeTimerStartedAtMillis", "stateReportJson", "stateReportType", "balanceBefore", "balanceAfter", "softwareEntryReason")
 v16_sql = without_columns(v17_sql, "taskReportJson", "taskReportSharesText")
 v15_sql = without_columns(v16_sql, "bridgeTimerRevision", "bridgeTimerOwned", "bridgeTimerPositiveSeconds",
@@ -54,6 +55,8 @@ timer_sql = migration("addSoftwareTimer", 15, 16)
 task_report_sql = migration("addSoftwareTaskReports", 16, 17)
 state_report_sql = migration("addSoftwareStateReports", 17, 18)
 acceptance_sql = migration("addTaskAcceptance", 18, 19)
+access_sql = migration("addBridgeAccess", 19, 20)
+assert len(access_sql) == 1
 assert len(acceptance_sql) == 1
 assert len(drafts_sql) == 2 and len(sandbox_sql) == 6 and len(revision_sql) == 6 and len(settlement_sql) == 4 and len(points_sql) == 3 and len(timer_sql) == 8 and len(task_report_sql) == 2 and len(state_report_sql) == 6
 revision_query = re.search(r'@Query\("""\s*(UPDATE missions SET title=.*?)"""\)\s*fun reviseSandboxDraft', source, re.S).group(1)
@@ -98,9 +101,9 @@ def shape(db, table):
 with sqlite3.connect(":memory:") as reference:
     for stmt in current_sql:
         reference.execute(stmt)
-    expected_shape = {table: shape(reference, table) for table in [*fixtures, "bridge_draft_receipts"]}
+    expected_shape = {table: shape(reference, table) for table in [*fixtures, "bridge_draft_receipts", "bridge_access"]}
 
-for version, original_sql in [(10, v10_sql), (11, v11_sql), (12, v12_sql), (13, v13_sql), (14, v14_sql), (15, v15_sql), (16, v16_sql), (17, v17_sql), (18, v18_sql)]:
+for version, original_sql in [(10, v10_sql), (11, v11_sql), (12, v12_sql), (13, v13_sql), (14, v14_sql), (15, v15_sql), (16, v16_sql), (17, v17_sql), (18, v18_sql), (19, v19_sql)]:
     with TemporaryDirectory(prefix="bridge-draft-compat-") as scratch:
         path = Path(scratch) / "fixture.sqlite"
         with sqlite3.connect(path) as db:
@@ -121,10 +124,10 @@ for version, original_sql in [(10, v10_sql), (11, v11_sql), (12, v12_sql), (13, 
             assert db.execute("PRAGMA user_version").fetchone()[0] == version
             with db:
                 migrations = ([*drafts_sql] if version == 10 else []) + ([*sandbox_sql] if version < 12 else []) + (
-                    revision_sql if version < 13 else []) + (settlement_sql if version < 14 else []) + (points_sql if version < 15 else []) + (timer_sql if version < 16 else []) + (task_report_sql if version < 17 else []) + (state_report_sql if version < 18 else []) + acceptance_sql
+                    revision_sql if version < 13 else []) + (settlement_sql if version < 14 else []) + (points_sql if version < 15 else []) + (timer_sql if version < 16 else []) + (task_report_sql if version < 17 else []) + (state_report_sql if version < 18 else []) + (acceptance_sql if version < 19 else []) + access_sql
                 for stmt in migrations:
                     db.execute(stmt)
-                db.execute("PRAGMA user_version=19")
+                db.execute("PRAGMA user_version=20")
             assert {table: shape(db, table) for table in expected_shape} == expected_shape
             for table, old_rows in preserved.items():
                 columns = len(old_rows[0])
@@ -156,7 +159,7 @@ for version, original_sql in [(10, v10_sql), (11, v11_sql), (12, v12_sql), (13, 
                 seed(db, "missions", fixtures["missions"])
 
         with sqlite3.connect(path) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 19
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 20
             assert db.execute("SELECT title,bridgeDetails,bridgeSchedule,bridgeRevision,bridgeArchived FROM missions WHERE id='bridge-draft-remote'").fetchone() == (
                 "日语叙述练习", "读第二章", "once", 2, 1)
             assert db.execute("SELECT taskId,sandboxDevice,deliveredAt FROM bridge_draft_receipts WHERE operationId='remote'").fetchone() == (
@@ -276,4 +279,4 @@ for version, original_sql in [(10, v10_sql), (11, v11_sql), (12, v12_sql), (13, 
                 db.execute(ledger_retention_query)
             assert ledger_page(None) == first
             assert db.execute("SELECT 1 FROM token_transactions WHERE id='fixture-balance-row'").fetchone() is None
-        print(f"Room v{version}→v19 preserved old data; task, points and timer transactions roll back and reopen with unchanged proof data.")
+        print(f"Room v{version}→v20 preserved old data; task, points and timer transactions roll back and reopen with unchanged proof data.")

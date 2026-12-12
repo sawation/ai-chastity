@@ -23,6 +23,7 @@ internal class BridgeEngine(
     private val foreground: () -> Boolean, private val now: () -> Instant = Instant::now,
     private val serial: Mutex = Mutex(),
     private val meter: BridgeTrafficMeter? = null,
+    private val business: BridgeBusiness? = null,
 ) {
     private var observed: BridgeRemoteState? = null
     private var receipt: BridgeAck? = null
@@ -145,6 +146,11 @@ internal class BridgeEngine(
         var issue: BridgeIssue? = null
         try {
             synchronize(lease, permitted)
+            if (business != null && ledger.enabled() && ledger.state().origin?.value == BridgeSandboxOrigin) {
+                val job = currentCoroutineContext()[kotlinx.coroutines.Job]
+                val valid = { job?.isActive != false && permitted() && (lease == null || ledger.background().lease == lease) }
+                if (valid()) businessExchangeLocked(business, true, true, valid)
+            }
         } catch (failure: BridgeException) {
             issue = failure.issue
             throw failure
@@ -177,6 +183,33 @@ internal class BridgeEngine(
             permitted()
         }
         acknowledge(auth, recorded, permitted)
+    }
+
+    fun localPair() = ledger.businessPair()
+
+    suspend fun businessExchange(client: BridgeBusiness, claim: Boolean, allowed: () -> Boolean) =
+        serial.withLock { businessExchangeLocked(client, false, claim, allowed) }
+
+    private suspend fun businessExchangeLocked(client: BridgeBusiness, auto: Boolean, claim: Boolean,
+        allowed: () -> Boolean): BridgeDraftRequest? = sandboxAction(allowed) { auth, device ->
+        val generation = ledger.businessPair()
+        val gate = { allowed() && foreground() && ledger.enabled() && !ledger.repairRequired() &&
+            auth.expires > now() && ledger.businessPair() == generation }
+        val transport = peer as? BridgeSandboxDraftPeer ?: throw BridgeException(BridgeIssue.Protocol)
+        client.exchange(device, generation, auto, claim, gate, claimNext = { grants ->
+            outbound(gate) {
+                transport.claimSandboxDraft(auth, device, true, BusinessScope.Complete in grants,
+                    BusinessScope.PointsWrite in grants, BusinessScope.TimerWrite in grants, BusinessScope.TasksRead in grants,
+                    BridgeOrdinaryTaskAction.entries.filter { !it.readsText && it.scope() in grants }.toSet(),
+                    BusinessScope.PointsRead in grants, BusinessScope.TimerRead in grants, buildList {
+                        if (BusinessScope.NewDraft in grants) add("create_task_draft")
+                        if (BusinessScope.EditDraft in grants) add("update_task_draft")
+                        if (BusinessScope.ArchiveDraft in grants) add("archive_task_draft")
+                    })
+            }
+        }, send = { receipt, maySend ->
+            outbound({ gate() && maySend() }) { transport.acknowledgeSandboxDraft(auth, receipt) }
+        })
     }
 
     suspend fun claimSandboxDraft(
@@ -220,7 +253,8 @@ internal class BridgeEngine(
     ): BridgeDraftResult = serial.withLock {
         sandboxAction(permitted) { auth, device ->
             if (draft.sandbox?.device != device || !draft.validPayload()) throw BridgeException(BridgeIssue.Protocol)
-            commit(draft) { permitted() && foreground() && ledger.enabled() && auth.expires > now() }
+            commit(draft) { permitted() && foreground() && ledger.enabled() && auth.expires > now() &&
+                !ledger.repairRequired() && (draft.ticket == null || draft.ticket.pair == ledger.businessPair()) }
         }
     }
 

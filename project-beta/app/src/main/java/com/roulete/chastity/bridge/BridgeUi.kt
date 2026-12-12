@@ -176,7 +176,7 @@ internal fun BridgeSimulatorDialog(
                 val meter = BridgeTrafficMeter()
                 BridgeEngine(ledger, LocalBridgeVault(File(directory, "pairing.encrypted")),
                     BridgeApi(meter = meter, foreground = page::isResumed),
-                    page::isResumed, serial = bridgeSyncLock, meter = meter).also { opened = it }
+                    page::isResumed, serial = bridgeSyncLock, meter = meter, business = AndroidBridgeBusiness(context)).also { opened = it }
             }
             engine = ready
             val state = withContext(Dispatchers.IO) { ready.view() }
@@ -346,7 +346,7 @@ internal fun BridgeSimulatorDialog(
                     Text(pending.help)
                     Text(if (pending == BridgeConfirm.Pair) origin.trim() else snapshot?.local?.origin?.value.orEmpty())
                 } else {
-                    Text("独立模拟点数。手动模式按需同步，可单独启用页面自动同步。")
+                    Text("模拟点数与软件业务分账。同步也会执行你在「虚拟业务授权」里开启的自动项目。")
                     if (snapshot != null) {
                         Text("本机模拟点数 ${snapshot.local.points} · 版本 ${snapshot.local.version}")
                         Text("待补发回执 ${snapshot.pending} 条 · 设备 ${snapshot.local.id.toString().take(8)}")
@@ -552,7 +552,7 @@ internal fun BridgeSimulatorDialog(
                         TextButton(enabled = active && command == null, onClick = {
                             page.pause()
                             showSandboxDraft = true
-                        }) { Text("沙盒任务与回执") }
+                        }) { Text("虚拟业务授权、领取与回执") }
                         TextButton(enabled = active && !checkingFixture, onClick = {
                             checkingFixture = true
                             scope.launch {

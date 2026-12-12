@@ -122,7 +122,7 @@ internal class BridgeForegroundService : Service() {
                 }
                 val meter = BridgeTrafficMeter()
                 val engine = BridgeEngine(ledger, LocalBridgeVault(File(directory, "pairing.encrypted")),
-                    BridgeApi(meter = meter, foreground = allowed), allowed, serial = bridgeSyncLock, meter = meter)
+                    BridgeApi(meter = meter, foreground = allowed), allowed, serial = bridgeSyncLock, meter = meter, business = AndroidBridgeBusiness(applicationContext))
                 val settings = ledger.settings()
                 var activeAt = SystemClock.elapsedRealtime()
                 val timing = BridgeLiveTiming()

@@ -143,6 +143,33 @@ class BridgeSoftwareTasksTest {
         assertEquals("默写五个新词", page(get, get.taskManagement!!).getJSONArray("entries").getJSONObject(0).getString("acceptance"))
     }
 
+    @Test fun nativeAndImportedRowsUseRealIdentityAndOrdinaryPrivacyFilter() {
+        val ordinary = listOf(
+            DailyTask(id = "native", title = "N1 备考", bridgeSchedule = "once", bridgeRevision = 4),
+            DailyTask(id = "template", title = "锻炼或拉伸", missionSource = com.roulete.chastity.MissionSource.Template),
+            DailyTask(id = "daily", title = "听写", missionSource = com.roulete.chastity.MissionSource.Daily, completed = true),
+            DailyTask(id = "bridge-ordinary-fixture", title = "平板支撑", bridgeSchedule = "daily")
+        )
+        val all = ordinary + listOf(ordinary[0].copy(id = "private", title = "日语私聊"),
+            ordinary[1].copy(id = "excluded", bridgeDetails = "私人手机号"),
+            ordinary[2].copy(id = "character", missionSource = com.roulete.chastity.MissionSource.Ai),
+            ordinary[0].copy(id = "bridge-draft-old"))
+        val filter = command(BridgeOrdinaryTaskAction.ListTasks).taskManagement!!
+        assertEquals(ordinary.toSet(), softwareTaskReadPreview(all, filter, device).toSet())
+        assertEquals(3, softwareTaskReadPreview(all, filter.copy(completedFilter = false), device).size)
+        assertEquals(listOf(ordinary.first()), softwareTaskReadPreview(all, filter.copy(scheduleFilter = "once"), device))
+        assertEquals(ordinary[0].bridgeTaskReference(device), ordinary[0].copy(title = "日语学习").bridgeTaskReference(device))
+        assertNotEquals(ordinary[0].bridgeTaskReference(device), ordinary[0].bridgeTaskReference(UUID.randomUUID()))
+        val rows = TaskRows(initial.copy(tasks = all))
+        val writer = BridgeSoftwareTaskWriter(rows) { now }
+        val create = command(BridgeOrdinaryTaskAction.Create)
+        val proposal = create.taskManagement!!.copy(difficulty = com.roulete.chastity.MissionDifficulty.Medium)
+        val draft = writer.run(create.copy(taskManagement = proposal), rows.state) { true }.originalTask!!.task
+        assertEquals(0, draft.rewardTokens)
+        val review = command(BridgeOrdinaryTaskAction.Review, draft)
+        assertEquals(7, writer.run(review, rows.state) { true }.originalTask!!.task.rewardTokens)
+    }
+
     private class TaskRows(var state: AppState) : BridgeSoftwareTaskRows {
         private val receipts = mutableListOf<BridgeDraftReceipt>()
         var failReceipt = false

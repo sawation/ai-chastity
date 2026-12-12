@@ -19,6 +19,7 @@ import com.roulete.chastity.bridge.BridgeLocalBalanceSql
 import com.roulete.chastity.bridge.BridgeLocalTasksSql
 import com.roulete.chastity.bridge.BridgeTaskExcerpt
 import com.roulete.chastity.bridge.BridgeDraftReceipt
+import com.roulete.chastity.bridge.BridgeAccessRow
 import com.roulete.chastity.bridge.ClearLegacyMissionsSql
 import kotlinx.coroutines.flow.Flow
 
@@ -144,6 +145,28 @@ data class ChatMemorySuggestionEntity(
 
 @Dao
 interface BetalockerDao {
+    @Query("SELECT * FROM bridge_access WHERE id=:id")
+    fun businessRow(id: String): BridgeAccessRow?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    fun saveBusinessRow(row: BridgeAccessRow)
+
+    @Query("SELECT * FROM bridge_access WHERE pairing=:pair AND id LIKE 'call:%' ORDER BY issued DESC LIMIT 50")
+    fun recentBusinessCalls(pair: String): List<BridgeAccessRow>
+
+    @Query("DELETE FROM bridge_access WHERE pairing=:pair AND id NOT LIKE 'call:%'")
+    fun revokeBusiness(pair: String)
+
+    @Query("SELECT * FROM bridge_access WHERE pairing=:pair AND scope=:scope AND id LIKE 'call:%' ORDER BY issued DESC LIMIT 1")
+    fun lastBusinessCall(pair: String, scope: String): BridgeAccessRow?
+
+    @Query("SELECT * FROM bridge_draft_receipts WHERE operationId=:id")
+    fun businessReceipt(id: String): BridgeDraftReceipt?
+
+    @Query("DELETE FROM bridge_access WHERE id=:id AND id LIKE 'evidence:%'")
+    fun removeBusinessEvidence(id: String)
+
+
     @Query("SELECT * FROM app_meta WHERE id = 'state' LIMIT 1")
     fun getMeta(): AppMetaEntity?
 
@@ -395,9 +418,9 @@ internal fun requireCompatibleSoftwareDatabase(softwareBuild: Boolean, writeEpoc
         ExpressionFeedbackEntity::class,
         ExpressionLabelEntity::class,
         ExpressionPreferenceEntity::class,
-        BridgeDraftReceipt::class,
+        BridgeDraftReceipt::class, BridgeAccessRow::class,
     ],
-    version = 19,
+    version = 20,
     exportSchema = false,
 )
 abstract class BetalockerDatabase : RoomDatabase() {
@@ -526,6 +549,12 @@ abstract class BetalockerDatabase : RoomDatabase() {
             }
         }
 
+        private val addBridgeAccess = object : Migration(19, 20) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS bridge_access (id TEXT NOT NULL PRIMARY KEY, pairing TEXT NOT NULL, scope TEXT NOT NULL, mode TEXT NOT NULL, issued INTEGER NOT NULL, expiry INTEGER NOT NULL, singleUse INTEGER NOT NULL, nonce TEXT NOT NULL, result TEXT NOT NULL)")
+            }
+        }
+
         fun get(context: Context): BetalockerDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -537,7 +566,7 @@ abstract class BetalockerDatabase : RoomDatabase() {
                         addChatPoints, addChatMemory, addMemorySuggestions, addExpressionFeedback,
                         addExpressionLibrary, addExpressionPreferenceScene,
                         addOriginalLegacyMessageId,
-                        addChatReplyVersions, addOwnedChatContext, addBridgeDraftReceipts, addSandboxTaskDrafts, reviseSandboxTaskDrafts, addSoftwareSettlements, addSoftwarePointAdjustments, addSoftwareTimer, addSoftwareTaskReports, addSoftwareStateReports, addTaskAcceptance,
+                        addChatReplyVersions, addOwnedChatContext, addBridgeDraftReceipts, addSandboxTaskDrafts, reviseSandboxTaskDrafts, addSoftwareSettlements, addSoftwarePointAdjustments, addSoftwareTimer, addSoftwareTaskReports, addSoftwareStateReports, addTaskAcceptance, addBridgeAccess,
                     )
                     .addCallback(object : RoomDatabase.Callback() {
                         override fun onOpen(db: SupportSQLiteDatabase) {

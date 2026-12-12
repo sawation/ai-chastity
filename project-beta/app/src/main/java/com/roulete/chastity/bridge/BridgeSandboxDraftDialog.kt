@@ -45,15 +45,19 @@ internal fun BridgeSandboxDraftDialog(
     var permit by remember { mutableStateOf<Any?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
     val software = remember(active) { BridgeSoftwareRuntime.status(context) }
-    var allowSettlement by remember { mutableStateOf(false) }
-    var allowPoints by remember { mutableStateOf(false) }
-    var allowWalletRead by remember { mutableStateOf(false) }
-    var allowTimerRead by remember { mutableStateOf(false) }
+    var pair by remember { mutableStateOf<String?>(null) }
+    var revision by remember { mutableIntStateOf(0) }
+    val access = remember(pair, revision) { pair?.let { BridgeAccess(BetalockerDatabase.get(context).dao(), it) } }
+    val grants = access?.active(false).orEmpty()
+    val allowSettlement = BusinessScope.Complete in grants
+    val allowPoints = BusinessScope.PointsWrite in grants
+    val allowTimer = BusinessScope.TimerWrite in grants
+    val allowWalletRead = BusinessScope.PointsRead in grants
+    val allowTimerRead = BusinessScope.TimerRead in grants
+    val allowTaskRead = BusinessScope.TasksRead in grants
+    val allowedTaskWrites = BridgeOrdinaryTaskAction.entries.filter { it.scope() in grants }
     var statePreview by remember { mutableStateOf<String?>(null) }
-    var allowTaskRead by remember { mutableStateOf(false) }
-    var allowedTaskWrites by remember { mutableStateOf(emptySet<BridgeOrdinaryTaskAction>()) }
     var taskPreview by remember { mutableStateOf(emptyList<DailyTask>()) }
-    var allowTimer by remember { mutableStateOf(false) }
     var localTimer by remember { mutableStateOf<Pair<Long, Long>?>(null) }
     var localBalance by remember { mutableStateOf<Pair<Int, Long>?>(null) }
     var localCandidates by remember { mutableStateOf(emptyList<DailyTask>()) }
@@ -69,14 +73,8 @@ internal fun BridgeSandboxDraftDialog(
         job?.cancel()
         claimed = null
         previousTitle = null
-        allowSettlement = false
-        allowPoints = false
-        allowTimer = false
-        allowWalletRead = false
-        allowTimerRead = false
+        pair = null
         statePreview = null
-        allowTaskRead = false
-        allowedTaskWrites = emptySet()
         taskPreview = emptyList()
         localTimer = null
         localBalance = null
@@ -119,19 +117,26 @@ internal fun BridgeSandboxDraftDialog(
         job?.start()
     }
 
-    suspend fun exchange(
-        allowed: () -> Boolean, claim: Boolean, withSettlement: Boolean = false, withPoints: Boolean = false, withTimer: Boolean = false,
-    ) =
+    val client = remember { AndroidBridgeBusiness(context) }
+    LaunchedEffect(active, permit) {
+        if (active && permit != null && software == BridgeSoftwareStatus.Available) {
+            try {
+                pair = withSandboxDraftEngine(context, { true }) { it.localPair() }
+                while (true) {
+                    kotlinx.coroutines.delay(5000)
+                    revision++
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { message = "无法读取当前配对，请检查连接。" }
+        }
+    }
+
+    suspend fun exchange(allowed: () -> Boolean, claim: Boolean) =
         withSandboxDraftEngine(context, allowed) { engine ->
-            val dao = BetalockerDatabase.get(context).dao()
-            val softwareReady = BridgeSoftwareRuntime.status(context) == BridgeSoftwareStatus.Available
-            engine.claimSandboxDraft(allowed,
-                pending = { dao.pendingBridgeDraftReceipts(it.toString()) },
-                delivered = { device, receipt, at -> dao.acknowledgeBridgeDraftReceipt(receipt.operationId, device.toString(), at) },
-                claim = claim, revisions = true, softwareCompletion = withSettlement && softwareReady,
-                pointsAdjustment = withPoints && softwareReady, timerAdjustment = withTimer && softwareReady,
-                taskRead = allowTaskRead && softwareReady, taskWrites = if (softwareReady) allowedTaskWrites else emptySet(),
-                walletRead = allowWalletRead && softwareReady, timerRead = allowTimerRead && softwareReady)
+            if (engine.localPair() != pair) throw BridgeException(BridgeIssue.Authorization)
+            client.lastResult = null
+            engine.businessExchange(client, claim, allowed)
         }
 
     suspend fun readLocalBalance() = withContext(Dispatchers.IO) {
@@ -144,14 +149,15 @@ internal fun BridgeSandboxDraftDialog(
     }
 
     fun fetch(claim: Boolean) = runAction(if (claim) "正在补发回执并领取…" else "正在核对待发送回执…") { allowed ->
-        val result = exchange(allowed, claim, withSettlement = claim && allowSettlement, withPoints = claim && allowPoints,
-            withTimer = claim && allowTimer)
+        val result = exchange(allowed, claim)
+        revision++
         if (allowPoints && allowed()) localBalance = readLocalBalance()
         if (allowTimer && allowed()) localTimer = readLocalTimer()
         val candidates = if (result?.softwareCompletion == true && allowed()) withContext(Dispatchers.IO) {
             BetalockerDatabase.get(context).dao().getMissions().map { it.toDailyTask() }
                 .filter { it.isOrdinarySoftwareRewardCandidate() &&
-                    (result.completionTarget?.matches(it, checkNotNull(result.sandbox).device) != false) }
+                    (result.completionTarget?.matches(it, checkNotNull(result.sandbox).device) != false) &&
+                    (result.batch.isEmpty() || result.batch.any { target -> target.matches(it, checkNotNull(result.sandbox).device) }) }
         } else emptyList()
         val taskChange = result?.taskManagement
         val pairedDevice = result?.sandbox?.device
@@ -179,7 +185,8 @@ internal fun BridgeSandboxDraftDialog(
             claimed = result
             message = when {
                 !claim -> "已核对本机待发回执。可在沙盒按操作 ID 查询。"
-                result == null -> "沙盒没有等待确认的任务。"
+                client.lastResult != null -> "自动处理 · ${client.lastResult?.status}，详情见执行历史。"
+                result == null -> "当前授权范围内没有等待确认的操作。"
                 else -> "已领取，等待你确认。"
             }
         }
@@ -202,14 +209,16 @@ internal fun BridgeSandboxDraftDialog(
         val gateForAction = { allowed() && (!draft.softwareCompletion || settledPermission) &&
             (draft.pointsChange == null || pointPermission) && (draft.timerChange == null || timerPermission) && taskPermission && statePermission && (!shareBalances || allowWalletRead) }
         val result = withSandboxDraftEngine(context, gateForAction) { engine ->
-            engine.confirmSandboxDraft(draft.copy(decline = decline, selectedTask = localSelection.takeIf { draft.softwareCompletion }, approvedTaskRead = readStamp, approvedStateRead = approvedState, shareCompletionBalances = shareBalances), gateForAction) { request, permitted ->
+            engine.confirmSandboxDraft(draft.copy(decline = decline, selectedTask = localSelection.takeIf { draft.softwareCompletion && draft.batch.isEmpty() }, approvedTaskRead = readStamp, approvedStateRead = approvedState, shareCompletionBalances = shareBalances), gateForAction) { request, permitted ->
                 // Commit and publish via the existing main-thread AppStore entry.
                 withContext(Dispatchers.Main.immediate) { currentCreate(request, permitted) }
             }
         }
         if (allowed()) {
+            revision++
             val resultLabel = when (result.status) {
                 BridgeDraftStatus.Saved -> when {
+                    draft.batch.isNotEmpty() -> "批次已处理，逐项结果见执行历史"
                     draft.softwareCompletion -> "普通任务已结算"
                     draft.pointsChange != null -> "Beta 点已调整"
                     draft.timerChange != null -> "纯软件倒计时已调整"
@@ -220,7 +229,7 @@ internal fun BridgeSandboxDraftDialog(
                     draft.change?.action == BridgeDraftAction.Archive -> "草稿已归档"
                     else -> "草稿已保存"
                 }
-                BridgeDraftStatus.Denied -> "本页授权或当前任务设置不允许保存"
+                BridgeDraftStatus.Denied -> "授权失效或当前任务不允许，请核对本机业务日期、任务版本和权限"
                 BridgeDraftStatus.Invalid -> "该任务不符合普通学习或运动范围"
                 BridgeDraftStatus.Expired -> "操作已过期"
                 BridgeDraftStatus.Conflict -> "操作标识冲突"
@@ -264,68 +273,12 @@ internal fun BridgeSandboxDraftDialog(
     AlertDialog(
         onDismissRequest = { revoke(); onClose() },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-        title = { Text("沙盒任务与回执") },
+        title = { Text("虚拟业务授权与回执") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("只在本页手动领取已配对的独立沙盒任务。确认后以草稿进入原任务页。离开页面授权失效。")
                 Text(software.label)
-                if (software == BridgeSoftwareStatus.Available && permit != null && claimed == null) {
-                    TextButton(enabled = job == null, onClick = { allowSettlement = !allowSettlement }) {
-                        Text(if (allowSettlement) "关闭本页普通任务结算授权" else "授权本页普通任务结算")
-                    }
-                    TextButton(enabled = job == null, onClick = {
-                        if (allowPoints) {
-                            allowPoints = false
-                            localBalance = null
-                        } else runAction("正在读取本机余额版本…") { allowed ->
-                            val snapshot = readLocalBalance()
-                            if (allowed() && BridgeSoftwareRuntime.status(context) == BridgeSoftwareStatus.Available) {
-                                allowPoints = snapshot != null
-                                localBalance = snapshot
-                                message = if (snapshot == null) "余额尚不可用。" else "本页积分调整授权已启用。"
-                            }
-                        }
-                    }) { Text(if (allowPoints) "关闭本页积分调整授权" else "授权本页积分调整") }
-                }
-                if (software == BridgeSoftwareStatus.Available && permit != null && claimed == null) {
-                    TextButton(enabled = job == null, onClick = {
-                        if (allowTimer) {
-                            allowTimer = false
-                            localTimer = null
-                        } else runAction("正在读取本机纯软件计时…") { allowed ->
-                            val snapshot = readLocalTimer()
-                            if (allowed() && BridgeSoftwareRuntime.status(context) == BridgeSoftwareStatus.Available) {
-                                allowTimer = true
-                                localTimer = snapshot
-                                message = if (snapshot == null) "请先在首页启用纯软件倒计时。" else "本页倒计时调整授权已启用。"
-                            }
-                        }
-                    }) { Text(if (allowTimer) "关闭本页计时调整授权" else "授权本页计时调整") }
-                }
-                if (software == BridgeSoftwareStatus.Available && permit != null && claimed == null) {
-                    TextButton(enabled = job == null, onClick = { allowTaskRead = !allowTaskRead }) {
-                        Text(if (allowTaskRead) "关闭本页任务读取授权" else "授权本页共享普通任务摘要")
-                    }
-                    listOf(
-                        BridgeOrdinaryTaskAction.Create to "创建普通任务",
-                        BridgeOrdinaryTaskAction.Update to "修改普通任务",
-                        BridgeOrdinaryTaskAction.Review to "审核普通任务",
-                        BridgeOrdinaryTaskAction.Archive to "归档普通任务",
-                    ).forEach { (action, label) ->
-                        val enabled = action in allowedTaskWrites
-                        TextButton(enabled = job == null, onClick = {
-                            allowedTaskWrites = if (enabled) allowedTaskWrites - action else allowedTaskWrites + action
-                        }) { Text(if (enabled) "撤销本页：$label" else "授权本页：$label") }
-                    }
-                }
-                if (software == BridgeSoftwareStatus.Available && permit != null && claimed == null) {
-                    TextButton(enabled = job == null, onClick = { allowTimerRead = !allowTimerRead }) {
-                        Text(if (allowTimerRead) "关闭本页倒计时读取授权" else "授权本页共享倒计时状态")
-                    }
-                    TextButton(enabled = job == null, onClick = { allowWalletRead = !allowWalletRead }) {
-                        Text(if (allowWalletRead) "关闭本页积分读取授权" else "授权本页共享余额和普通积分记录")
-                    }
-                }
+                if (access != null) PermissionPanel(BetalockerDatabase.get(context).dao(), access,
+                    job == null && claimed == null) { revision++ }
                 if (allowTimer) localTimer?.let { (end, version) -> Text("本机计时版本 $version · 截止 ${java.time.Instant.ofEpochMilli(end)}") }
                 if (allowPoints) localBalance?.let { (balance, version) -> Text("本机 Beta 点 $balance · 余额版本 $version") }
                 message?.let { Text(it) }
@@ -346,7 +299,7 @@ internal fun BridgeSandboxDraftDialog(
                             BridgeOrdinaryTaskAction.ListTasks, BridgeOrdinaryTaskAction.Get -> "向已配对沙盒共享下列任务摘要，确认后才发送。"
                             BridgeOrdinaryTaskAction.Create -> "创建普通任务"
                             BridgeOrdinaryTaskAction.Update -> "更新普通任务并重新审核"
-                            BridgeOrdinaryTaskAction.Review -> "人工审核普通任务，核准后奖励 ${(management.difficulty ?: com.roulete.chastity.MissionDifficulty.Easy).tokens} 点"
+                            BridgeOrdinaryTaskAction.Review -> "人工审核普通任务，核准后奖励 ${(management.difficulty ?: taskPreview.singleOrNull()?.difficulty ?: com.roulete.chastity.MissionDifficulty.Easy).tokens} 点"
                             BridgeOrdinaryTaskAction.Archive -> "归档普通任务，保留记录"
                         })
                         taskPreview.forEach {
@@ -371,6 +324,7 @@ internal fun BridgeSandboxDraftDialog(
                         }
                         management.content?.let { content ->
                             Text(content.title)
+                            management.difficulty?.let { Text("建议档位 $it · 审核前不发放 ${it.tokens} 点") }
                             if (content.details.isNotEmpty()) Text(content.details)
                             content.acceptance?.let { Text("完成标准：$it") }
                             val category = if (content.category == "study") "学习" else "运动"
@@ -388,6 +342,14 @@ internal fun BridgeSandboxDraftDialog(
                         val signed = if (adjustment.delta > 0) "+${adjustment.delta}" else adjustment.delta.toString()
                         Text("Beta 点 $signed · 预期余额版本 ${adjustment.expectedVersion}")
                         Text(adjustment.reason)
+                    } else if (draft.batch.isNotEmpty()) {
+                        Text("请核实整批 ${draft.batch.size} 项。仅本人确认已完成的合格项目结算，版本变化或不可用项目逐项失败。")
+                        draft.batch.forEachIndexed { index, target ->
+                            val task = localCandidates.singleOrNull { target.matches(it, fields.device) }
+                            Text("${index + 1} · ${target.reference.take(10)} · v${target.expectedRevision} · " +
+                                (task?.let { "${it.title} +${it.rewardTokens} 点" } ?: "不符合或版本已变化"))
+                            task?.bridgeAcceptance?.let { Text("完成标准 · $it") }
+                        }
                     } else if (draft.softwareCompletion) {
                         Text("请从本机选择一项已经审核的普通任务。确认已按完成标准完成后，将发放任务核准的点数。")
                         if (localCandidates.isEmpty()) Text("没有可结算的普通任务，或指定任务版本已变化。")
@@ -425,9 +387,9 @@ internal fun BridgeSandboxDraftDialog(
             val draft = claimed
             when {
                 permit == null -> TextButton(enabled = active, onClick = { permit = Any().also(gate::set) }) {
-                    Text("授权本页沙盒任务")
+                    Text("管理本机业务授权")
                 }
-                draft != null -> TextButton(enabled = job == null && (!draft.softwareCompletion || selectedTask != null), onClick = { save(draft) }) {
+                draft != null -> TextButton(enabled = job == null && (!draft.softwareCompletion || draft.batch.isNotEmpty() || selectedTask != null), onClick = { save(draft) }) {
                     Text(when {
                         draft.softwareCompletion -> "确认已完成并结算"
                         draft.pointsChange != null || draft.timerChange != null -> "确认调整并发送回执"
@@ -438,10 +400,10 @@ internal fun BridgeSandboxDraftDialog(
                         else -> "确认保存并发送回执"
                     })
                 }
-                else -> TextButton(enabled = job == null, onClick = { fetch(true) }) { Text("领取下一项") }
+                else -> TextButton(enabled = job == null && grants.isNotEmpty(), onClick = { fetch(true) }) { Text("领取下一项") }
             }
         },
-        dismissButton = { TextButton(onClick = { revoke(); onClose() }) { Text("关闭并撤销") } },
+        dismissButton = { TextButton(onClick = { revoke(); onClose() }) { Text("关闭（保留授权）") } },
     )
 }
 
