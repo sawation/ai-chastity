@@ -12,8 +12,28 @@ generated = (root / "app/build/generated/ksp/debug/kotlin/com/roulete/chastity/B
 create_section = generated.split("override fun createAllTables(", 1)[1].split("override fun dropAllTables(", 1)[0]
 current_sql = [stmt for stmt in re.findall(r'connection.execSQL\("([^"\n]+)"\)', create_section)
                if "room_master_table" not in stmt]
-new_columns = ("bridgeCategory", "bridgeDetails", "bridgeSchedule", "bridgeDueAt", "sandboxDevice", "deliveredAt")
-v11_sql = [re.sub(r", `(" + "|".join(new_columns) + r")` (?:TEXT|INTEGER)", "", stmt) for stmt in current_sql]
+def without_columns(statements, *columns):
+    declaration = r", `(" + "|".join(columns) + r")` (?:TEXT|INTEGER)(?: NOT NULL DEFAULT 0)?"
+    return [re.sub(declaration, "", stmt) for stmt in statements]
+
+
+v17_sql = without_columns(current_sql, "bridgeTimerStartedAtMillis", "stateReportJson", "stateReportType", "balanceBefore", "balanceAfter", "softwareEntryReason")
+v16_sql = without_columns(v17_sql, "taskReportJson", "taskReportSharesText")
+v15_sql = without_columns(v16_sql, "bridgeTimerRevision", "bridgeTimerOwned", "bridgeTimerPositiveSeconds",
+                           "timerVersion", "timerBeforeEndMillis", "timerAfterEndMillis",
+                           "timerBeforeRemainingSeconds", "timerAfterRemainingSeconds")
+v14_sql = without_columns(v15_sql, "bridgeBalanceRevision", "balanceVersion")
+v14_sql = [re.sub(r", `pointsDelta` INTEGER", "", stmt) if "CREATE TABLE IF NOT EXISTS `bridge_draft_receipts`" in stmt else stmt
+           for stmt in v14_sql]
+v13_sql = without_columns(
+    [stmt for stmt in v14_sql if "index_bridge_draft_receipts_completionClaim" not in stmt],
+    "bridgeSettlementEpoch", "completionClaim", "earnedPoints",
+)
+v12_sql = without_columns(v13_sql, "bridgeRevision", "bridgeArchived", "requestDigest", "outcome", "reason", "taskRevision")
+# Avoid removing other tables' independently named columns.
+v12_sql = [v12 if "CREATE TABLE IF NOT EXISTS `missions`" in original or "CREATE TABLE IF NOT EXISTS `bridge_draft_receipts`" in original
+           else original for original, v12 in zip(v13_sql, v12_sql)]
+v11_sql = without_columns(v12_sql, "bridgeCategory", "bridgeDetails", "bridgeSchedule", "bridgeDueAt", "sandboxDevice", "deliveredAt")
 v10_sql = [stmt for stmt in v11_sql if "bridge_draft_receipts" not in stmt]
 
 
@@ -26,12 +46,22 @@ def migration(name, start, end):
 
 drafts_sql = migration("addBridgeDraftReceipts", 10, 11)
 sandbox_sql = migration("addSandboxTaskDrafts", 11, 12)
-assert len(drafts_sql) == 2 and len(sandbox_sql) == 6
+revision_sql = migration("reviseSandboxTaskDrafts", 12, 13)
+settlement_sql = migration("addSoftwareSettlements", 13, 14)
+points_sql = migration("addSoftwarePointAdjustments", 14, 15)
+timer_sql = migration("addSoftwareTimer", 15, 16)
+task_report_sql = migration("addSoftwareTaskReports", 16, 17)
+state_report_sql = migration("addSoftwareStateReports", 17, 18)
+assert len(drafts_sql) == 2 and len(sandbox_sql) == 6 and len(revision_sql) == 6 and len(settlement_sql) == 4 and len(points_sql) == 3 and len(timer_sql) == 8 and len(task_report_sql) == 2 and len(state_report_sql) == 6
+revision_query = re.search(r'@Query\("""\s*(UPDATE missions SET title=.*?)"""\)\s*fun reviseSandboxDraft', source, re.S).group(1)
 draft_source = (java / "bridge/BridgeTaskDraft.kt").read_text()
+completion_query = re.search(r'@Query\("""\s*(UPDATE missions SET completed=1,.*?)"""\)\s*fun completeSoftwareMission', source, re.S).group(1)
+balance_query = re.search(r'@Query\("""\s*(UPDATE app_meta SET betaTokens=:next.*?)"""\)\s*fun settleSoftwareMission', source, re.S).group(1)
+timer_query = re.search(r'@Query\("""\s*(UPDATE app_meta SET lockedUntilMillis=:newEnd.*?)"""\)\s*fun writeSoftwareTimer', source, re.S).group(1)
 snapshot_delete = re.search(r'ClearLegacyMissionsSql = "([^"]+)"', draft_source).group(1)
 
 fixtures = {
-    "app_meta": {"id": "state", "betaTokens": 77, "lockedUntilMillis": 123456},
+    "app_meta": {"id": "state", "betaTokens": 77, "lockedUntilMillis": 123456, "strictMode": 0, "proofCheckJson": None},
     "missions": {"id": "fixture-existing-task", "title": "旧普通任务", "validationStatus": "Draft"},
     "history_entries": {"id": "fixture-history"},
     "token_transactions": {"id": "fixture-balance-row"},
@@ -65,7 +95,7 @@ with sqlite3.connect(":memory:") as reference:
         reference.execute(stmt)
     expected_shape = {table: shape(reference, table) for table in [*fixtures, "bridge_draft_receipts"]}
 
-for version, original_sql in [(10, v10_sql), (11, v11_sql)]:
+for version, original_sql in [(10, v10_sql), (11, v11_sql), (12, v12_sql), (13, v13_sql), (14, v14_sql), (15, v15_sql), (16, v16_sql), (17, v17_sql)]:
     with TemporaryDirectory(prefix="bridge-draft-compat-") as scratch:
         path = Path(scratch) / "fixture.sqlite"
         with sqlite3.connect(path) as db:
@@ -77,35 +107,149 @@ for version, original_sql in [(10, v10_sql), (11, v11_sql)]:
             if version == 11:
                 db.execute("INSERT INTO missions VALUES('bridge-draft-local','旧本机草稿',0,0,NULL,'Draft',NULL,NULL,'Custom')")
                 db.execute("INSERT INTO bridge_draft_receipts VALUES('old','key-old','旧本机草稿','bridge-draft-local','start','end',1)")
+            if version == 12:
+                db.execute("INSERT INTO missions VALUES('bridge-draft-before','旧沙盒任务',0,0,NULL,'Draft',NULL,NULL,'Custom','study','复习','once',NULL)")
+                db.execute("INSERT INTO bridge_draft_receipts VALUES('old-remote','legacy-key','旧沙盒任务','bridge-draft-before','start','end',2,'device',NULL)")
             preserved = {table: db.execute(f"SELECT * FROM {table}").fetchall() for table in fixtures}
 
         with sqlite3.connect(path) as db:
             assert db.execute("PRAGMA user_version").fetchone()[0] == version
             with db:
-                for stmt in ([*drafts_sql, *sandbox_sql] if version == 10 else sandbox_sql):
+                migrations = ([*drafts_sql] if version == 10 else []) + ([*sandbox_sql] if version < 12 else []) + (
+                    revision_sql if version < 13 else []) + (settlement_sql if version < 14 else []) + (points_sql if version < 15 else []) + (timer_sql if version < 16 else []) + (task_report_sql if version < 17 else []) + state_report_sql
+                for stmt in migrations:
                     db.execute(stmt)
-                db.execute("PRAGMA user_version=12")
+                db.execute("PRAGMA user_version=18")
             assert {table: shape(db, table) for table in expected_shape} == expected_shape
             for table, old_rows in preserved.items():
-                columns = 9 if table == "missions" else len(old_rows[0])
+                columns = len(old_rows[0])
                 new_rows = db.execute(f"SELECT * FROM {table}").fetchall()
                 assert [row[:columns] for row in new_rows] == old_rows, table
             if version == 11:
                 assert db.execute("SELECT sandboxDevice,deliveredAt FROM bridge_draft_receipts").fetchall() == [(None, None)]
 
+            if version == 12:
+                assert db.execute("SELECT bridgeRevision,bridgeArchived FROM missions WHERE id='bridge-draft-before'").fetchone() == (0, 0)
+                assert db.execute("SELECT requestDigest,outcome FROM bridge_draft_receipts WHERE operationId='old-remote'").fetchone() == (None, None)
             with db:
-                db.execute("INSERT INTO missions VALUES('bridge-draft-remote','日语叙述练习',0,0,NULL,'Draft',NULL,NULL,'Custom','study','读第一章','once',NULL)")
-                db.execute("INSERT INTO bridge_draft_receipts VALUES('remote','key','日语叙述练习','bridge-draft-remote','start','end',2,'device',NULL)")
+                db.execute("INSERT INTO missions VALUES('bridge-draft-remote','日语叙述练习',0,0,NULL,'Draft',NULL,NULL,'Custom','study','读第一章','once',NULL,0,0)")
+                db.execute("""INSERT INTO bridge_draft_receipts
+                    (operationId,idempotencyKey,title,taskId,issuedAt,expiresAt,recordedAt,sandboxDevice)
+                    VALUES ('remote','key','日语叙述练习','bridge-draft-remote','start','end',2,'device')""")
+                fields = dict(title="日语叙述练习", category="study", details="读第二章", schedule="once", due=None,
+                              archived=0, revision=0, id="fixture-existing-task")
+                assert db.execute(revision_query, fields).rowcount == 0
+                fields["id"] = "bridge-draft-remote"
+                assert db.execute(revision_query, fields).rowcount == 1
+                assert db.execute(revision_query, fields).rowcount == 0
+                fields.update(revision=1, archived=1)
+                assert db.execute(revision_query, fields).rowcount == 1
+                fields.update(revision=2, archived=0)
+                assert db.execute(revision_query, fields).rowcount == 0
             with db:
                 db.execute(snapshot_delete)
                 seed(db, "missions", fixtures["missions"])
 
         with sqlite3.connect(path) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 12
-            assert db.execute("SELECT title,bridgeDetails,bridgeSchedule FROM missions WHERE id='bridge-draft-remote'").fetchone() == (
-                "日语叙述练习", "读第一章", "once")
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 18
+            assert db.execute("SELECT title,bridgeDetails,bridgeSchedule,bridgeRevision,bridgeArchived FROM missions WHERE id='bridge-draft-remote'").fetchone() == (
+                "日语叙述练习", "读第二章", "once", 2, 1)
             assert db.execute("SELECT taskId,sandboxDevice,deliveredAt FROM bridge_draft_receipts WHERE operationId='remote'").fetchone() == (
                 "bridge-draft-remote", "device", None)
             for table in fixtures.keys() - {"missions"}:
-                assert db.execute(f"SELECT * FROM {table}").fetchall() == preserved[table]
-        print(f"Room v{version}→v12 migration matches generated schema and preserves legacy data, draft and pending receipt.")
+                old_rows = preserved[table]
+                assert [row[:len(old_rows[0])] for row in db.execute(f"SELECT * FROM {table}")] == old_rows
+            # Settlement uses an original validated mission and the existing balance/ledger tables.
+            with db:
+                db.execute("""INSERT INTO missions (id,title,rewardTokens,completed,validationStatus,difficulty,missionSource)
+                    VALUES ('synthetic-study','阅读日语课文',5,0,'Validated','Easy','Custom')""")
+            def write_existing_ledger():
+                db.execute("""INSERT INTO history_entries
+                    (id,title,detail,minutesDelta,kind,rarity,timestampMillis,pointsDelta)
+                    VALUES ('software-op','任务完成','阅读日语课文 得到 5 Beta 点。',0,'task',NULL,0,5)""")
+                db.execute("""INSERT INTO token_transactions (id,label,delta,source,timestampMillis)
+                    VALUES ('software-op','任务完成',5,'task',0)""")
+
+            fields = dict(id="synthetic-study", title="阅读日语课文", day="2026-01-01")
+            balance_fields = dict(previous=77, next=82, epoch=0, balanceRevision=0)
+            before = db.execute("SELECT betaTokens,lockedUntilMillis,bridgeSettlementEpoch FROM app_meta").fetchone()
+            try:
+                with db:
+                    assert db.execute(completion_query, fields).rowcount == 1
+                    assert db.execute(balance_query, balance_fields).rowcount == 1
+                    write_existing_ledger()
+                    # Force the outbox to fail on the existing operation ID.
+                    db.execute("INSERT INTO bridge_draft_receipts SELECT * FROM bridge_draft_receipts WHERE operationId='remote'")
+                raise AssertionError("outbox accepted a repeated id")
+            except sqlite3.IntegrityError:
+                pass
+            assert db.execute("SELECT completed FROM missions WHERE id='synthetic-study'").fetchone() == (0,)
+            assert db.execute("SELECT betaTokens,lockedUntilMillis,bridgeSettlementEpoch FROM app_meta").fetchone() == before
+            assert db.execute("SELECT 1 FROM token_transactions WHERE id='software-op'").fetchone() is None
+            assert db.execute("SELECT 1 FROM history_entries WHERE id='software-op'").fetchone() is None
+            with db:
+                db.execute("UPDATE app_meta SET proofCheckJson='synthetic-active'")
+                assert db.execute(balance_query, balance_fields).rowcount == 0
+                db.execute("UPDATE app_meta SET proofCheckJson=NULL")
+                assert db.execute(completion_query, fields).rowcount == 1
+                assert db.execute(balance_query, balance_fields).rowcount == 1
+                write_existing_ledger()
+                db.execute("""INSERT INTO bridge_draft_receipts
+                    (operationId,idempotencyKey,title,taskId,issuedAt,expiresAt,recordedAt,completionClaim,earnedPoints)
+                    VALUES ('software-op','software-key','','synthetic-study','start','end',2,'synthetic-study-day',5)""")
+                assert db.execute(completion_query, fields).rowcount == 0
+                assert db.execute(balance_query, balance_fields).rowcount == 0
+            assert db.execute("SELECT betaTokens,lockedUntilMillis,bridgeSettlementEpoch,bridgeBalanceRevision FROM app_meta").fetchone() == (
+                82, 123456, 1, 1)
+            direct = dict(previous=82, next=79, epoch=1, balanceRevision=1)
+            with db:
+                assert db.execute(balance_query, {**direct, "balanceRevision": 0}).rowcount == 0
+                assert db.execute(balance_query, direct).rowcount == 1
+                db.execute("""INSERT INTO bridge_draft_receipts
+                    (operationId,idempotencyKey,title,taskId,issuedAt,expiresAt,recordedAt,pointsDelta,balanceVersion)
+                    VALUES ('points-op','points-key','','','start','end',3,-3,2)""")
+                db.execute("""INSERT INTO history_entries
+                    (id,title,detail,minutesDelta,kind,rarity,timestampMillis,pointsDelta)
+                    VALUES ('points-op','Bridge 积分调整','合成记录更正',0,'bridge_points',NULL,0,-3)""")
+                db.execute("""INSERT INTO token_transactions (id,label,delta,source,timestampMillis)
+                    VALUES ('points-op','Bridge 积分调整 · 合成记录更正',-3,'bridge_points',0)""")
+            assert db.execute("SELECT betaTokens,lockedUntilMillis,bridgeSettlementEpoch,bridgeBalanceRevision FROM app_meta").fetchone() == (
+                79, 123456, 2, 2)
+        with sqlite3.connect(path) as db:
+            assert db.execute("SELECT delta FROM token_transactions WHERE id='software-op'").fetchall() == [(5,)]
+            assert db.execute("SELECT pointsDelta FROM history_entries WHERE id='software-op'").fetchall() == [(5,)]
+            assert db.execute("SELECT earnedPoints FROM bridge_draft_receipts WHERE operationId='software-op'").fetchall() == [(5,)]
+            assert db.execute("SELECT pointsDelta,balanceVersion FROM bridge_draft_receipts WHERE operationId='points-op'").fetchall() == [(-3, 2)]
+            assert db.execute("SELECT delta FROM token_transactions WHERE id='points-op'").fetchall() == [(-3,)]
+            db.execute("UPDATE app_meta SET proofCheckJson='synthetic-proof'")
+            db.commit()
+            timer_inputs = dict(oldEnd=123456, newEnd=120000, revision=0, epoch=2, owned=0, positiveSeconds=0, started=None)
+            try:
+                with db:
+                    assert db.execute(timer_query, timer_inputs).rowcount == 1
+                    db.execute("INSERT INTO bridge_draft_receipts SELECT * FROM bridge_draft_receipts WHERE operationId='remote'")
+                raise AssertionError("timer outbox accepted a repeated id")
+            except sqlite3.IntegrityError:
+                pass
+            assert db.execute("SELECT lockedUntilMillis,bridgeTimerRevision,proofCheckJson FROM app_meta").fetchone() == (
+                123456, 0, "synthetic-proof")
+            with db:
+                assert db.execute(timer_query, {**timer_inputs, "oldEnd": 120000}).rowcount == 0
+                assert db.execute(timer_query, timer_inputs).rowcount == 1
+                db.execute("""INSERT INTO bridge_draft_receipts
+                    (operationId,idempotencyKey,title,taskId,issuedAt,expiresAt,recordedAt,
+                    timerVersion,timerBeforeEndMillis,timerAfterEndMillis,timerBeforeRemainingSeconds,timerAfterRemainingSeconds)
+                    VALUES ('timer-op','timer-key','','','start','end',4,1,123456,120000,4,0)""")
+        with sqlite3.connect(path) as db:
+            assert db.execute("SELECT lockedUntilMillis, bridgeTimerRevision, bridgeTimerOwned, betaTokens, proofCheckJson FROM app_meta").fetchone() == (
+                120000, 1, 1, 79, "synthetic-proof")
+            assert db.execute("SELECT timerAfterRemainingSeconds FROM bridge_draft_receipts WHERE operationId='timer-op'").fetchall() == [(0,)]
+            assert db.execute("SELECT taskReportSharesText FROM bridge_draft_receipts WHERE operationId='timer-op'").fetchone() == (0,)
+            with db:
+                db.execute("""INSERT INTO bridge_draft_receipts
+                    (operationId,idempotencyKey,title,taskId,issuedAt,expiresAt,recordedAt,taskReportJson,taskReportSharesText)
+                    VALUES ('ordinary-report','ordinary-key','','','start','end',5,'{"entries":[],"truncated":false}',1)""")
+        with sqlite3.connect(path) as db:
+            assert db.execute("SELECT taskReportSharesText FROM bridge_draft_receipts WHERE operationId='ordinary-report'").fetchone() == (1,)
+            assert db.execute("SELECT stateReportType FROM bridge_draft_receipts WHERE operationId='ordinary-report'").fetchone() == (None,)
+        print(f"Room v{version}→v18 preserved old data; task, points and timer transactions roll back and reopen with unchanged proof data.")

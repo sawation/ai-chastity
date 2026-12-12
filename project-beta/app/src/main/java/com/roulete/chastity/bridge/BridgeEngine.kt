@@ -184,16 +184,32 @@ internal class BridgeEngine(
         pending: (UUID) -> List<BridgeDraftReceipt>,
         delivered: (UUID, BridgeDraftReceipt, Long) -> Unit,
         claim: Boolean = true,
+        revisions: Boolean = false,
+        softwareCompletion: Boolean = false,
+        pointsAdjustment: Boolean = false,
+        timerAdjustment: Boolean = false,
+        taskRead: Boolean = false,
+        taskWrites: Set<BridgeOrdinaryTaskAction> = emptySet(),
+        walletRead: Boolean = false,
+        timerRead: Boolean = false,
     ): BridgeDraftRequest? = serial.withLock {
         sandboxAction(permitted) { auth, device ->
             val networkAllowed = { permitted() && ledger.enabled() && auth.expires > now() }
             val draftPeer = peer as? BridgeSandboxDraftPeer ?: throw BridgeException(BridgeIssue.Protocol)
             pending(device).forEach { local ->
                 check(local.sandboxDevice == device.toString())
+                if (local.taskReportSharesText && !taskRead) throw BridgeException(BridgeIssue.TaskConsent)
+                val mayShareState = when (local.stateReportType) {
+                    null -> true
+                    BridgeSoftwareStateKind.Timer.wire -> timerRead
+                    BridgeSoftwareStateKind.Points.wire, BridgeSoftwareStateKind.PointTransactions.wire -> walletRead
+                    else -> false
+                }
+                if (!mayShareState) throw BridgeException(BridgeIssue.StateConsent)
                 outbound(networkAllowed) { draftPeer.acknowledgeSandboxDraft(auth, local) }
                 delivered(device, local, now().toEpochMilli())
             }
-            if (claim) outbound(networkAllowed) { draftPeer.claimSandboxDraft(auth, device) } else null
+            if (claim) outbound(networkAllowed) { draftPeer.claimSandboxDraft(auth, device, revisions, softwareCompletion, pointsAdjustment, timerAdjustment, taskRead, taskWrites, walletRead, timerRead) } else null
         }
     }
 

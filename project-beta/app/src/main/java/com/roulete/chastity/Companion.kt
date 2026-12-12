@@ -175,6 +175,7 @@ private fun AppState.applyActions(context: Context, actions: JSONArray, now: Lon
                 notes += "她取消了任务：${task.title}"
             }
             "adjust_minutes" -> {
+                if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME) continue
                 val requested = action.optInt("minutes", 0)
                 val applied = next.clampMinutes(requested, now)
                 if (applied == 0) {

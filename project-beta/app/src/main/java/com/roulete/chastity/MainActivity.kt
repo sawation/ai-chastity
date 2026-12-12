@@ -4,6 +4,16 @@ import com.roulete.chastity.bridge.BridgeSimulatorDialog
 import com.roulete.chastity.bridge.BridgeDraftRequest
 import com.roulete.chastity.bridge.BridgeDraftResult
 import com.roulete.chastity.bridge.BridgeDraftStatus
+import com.roulete.chastity.bridge.BridgeSoftwareRuntime
+import com.roulete.chastity.bridge.BridgeSoftwareStatus
+import com.roulete.chastity.bridge.BridgeSoftwareSettlementWriter
+import com.roulete.chastity.bridge.BridgeSoftwarePointsWriter
+import com.roulete.chastity.bridge.BridgeSoftwareTimerWriter
+import com.roulete.chastity.bridge.BridgeSoftwareTaskWriter
+import com.roulete.chastity.bridge.BridgeSoftwareStateReader
+import com.roulete.chastity.bridge.LocalSoftwareTimerAction
+import androidx.compose.material.icons.filled.Schedule
+import com.roulete.chastity.bridge.RoomBridgeSoftwareSettlementRows
 import com.roulete.chastity.bridge.BridgeTaskDraftWriter
 import com.roulete.chastity.bridge.RoomBridgeDraftRows
 import com.roulete.chastity.bridge.isBridgeDraft
@@ -258,6 +268,8 @@ internal data class DailyTask(
     val bridgeDetails: String? = null,
     val bridgeSchedule: String? = null,
     val bridgeDueAt: String? = null,
+    val bridgeRevision: Int = 0,
+    val bridgeArchived: Boolean = false,
 )
 
 internal data class HistoryEntry(
@@ -394,6 +406,11 @@ internal data class AppState(
     val chatPointsBudgetDay: String = "",
     val chatPointsBudgetUsed: Int = 0,
     val vaultGrantUntil: Long = 0L,
+    val bridgeSettlementEpoch: Long = 0L,
+    val bridgeTimerRevision: Long = 0L,
+    val bridgeTimerOwned: Boolean = false,
+    val bridgeTimerPositiveSeconds: Int = 0,
+    val bridgeTimerStartedAtMillis: Long? = null,
 )
 
 internal fun AppState.canAskAi(): Boolean = when (aiProvider) {
@@ -604,7 +621,23 @@ private const val WinningPrizeIndex = 52
 private fun RouleteApp() {
     val context = androidx.compose.ui.platform.LocalContext.current
     val reduceMotion = (context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == 0
-    var state by remember { mutableStateOf(AppStore.load(context).withDailyReset()) }
+    val initial = remember {
+        try {
+            AppStore.load(context).withDailyReset()
+        } catch (_: SoftwareDatabaseRequired) {
+            null
+        }
+    }
+    if (initial == null) {
+        RouleteTheme {
+            Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("当前构建无法打开纯软件数据")
+                Text("本机记录保留。使用兼容的纯软件构建继续。")
+            }
+        }
+        return
+    }
+    var state by remember { mutableStateOf(initial) }
     var selected by remember { mutableStateOf(Screen.Dashboard) }
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -650,10 +683,12 @@ private fun RouleteApp() {
     var doubleAttempt by remember { mutableStateOf(0) }
     var tutorialStep by remember { mutableStateOf(0) }
     val tutorialBounds = remember { mutableStateMapOf<TutorialTarget, Rect>() }
+    val softwareOnly = BuildConfig.BRIDGE_SOFTWARE_RUNTIME
     val strictActive = state.strictMode
-    val rejectedMissionBlock = state.tasks.legacyMissions().any { it.validationStatus == MissionValidationStatus.Rejected }
+    val rejectedMissionBlock = !softwareOnly && state.tasks.legacyMissions().any { it.validationStatus == MissionValidationStatus.Rejected }
 
     fun startProofCheck() {
+        if (softwareOnly) return
         val now = System.currentTimeMillis()
         val remaining = max(0L, state.lockedUntilMillis - now)
         if (remaining <= 0L || state.proofCheck != null) return
@@ -675,6 +710,7 @@ private fun RouleteApp() {
     }
 
     fun applyProofVerdict(verdict: ProofVerdict) {
+        if (softwareOnly) return
         val proof = state.proofCheck ?: return
         val penaltyMinutes = if (verdict.passed) 0 else state.proofFailurePenaltyMinutes
         val proofLog = ProofLog(
@@ -807,7 +843,7 @@ private fun RouleteApp() {
         }
     }
 
-    LaunchedEffect(
+    if (!softwareOnly) LaunchedEffect(
         state.proofChecksEnabled,
         state.proofCheck,
         state.lockedUntilMillis,
@@ -829,6 +865,13 @@ private fun RouleteApp() {
 
     RouleteTheme {
         if (!state.onboardingComplete) {
+            if (softwareOnly) {
+                Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Project Beta · 纯软件模式")
+                    Button(onClick = { state = state.copy(onboardingComplete = true) }) { Text("进入") }
+                }
+                return@RouleteTheme
+            }
             OnboardingScreen(
                 onEnter = {
                     state = state.copy(
@@ -963,7 +1006,13 @@ private fun RouleteApp() {
                                 state = state.toggleTask(task, checked)
                             },
                             onStartProofCheck = { startProofCheck() },
+                            onLocalSoftwareTimer = { action ->
+                                val result = AppStore.applyLocalSoftwareTimer(context, action, state)
+                                result.timer?.let { state = it.publish(state) }
+                                result.status
+                            },
                             onEmergency = {
+                                if (softwareOnly) return@DashboardScreen
                                 val next = state.emergencyUnlock()
                                 if (next == null) {
                                     proofStatus = "紧急解锁还在冷却，三天一次。"
@@ -972,8 +1021,9 @@ private fun RouleteApp() {
                                     proofStatus = "紧急解锁已经生效。"
                                 }
                             },
-                            onBeginLock = { hours -> state = state.beginLock(hours) },
+                            onBeginLock = { hours -> if (!softwareOnly) state = state.beginLock(hours) },
                             onVerifyProof = { bitmap ->
+                                if (softwareOnly) return@DashboardScreen
                                 val proof = state.proofCheck ?: return@DashboardScreen
                                 if (!state.canAskAi()) {
                                     proofStatus = state.aiMissingMessage()
@@ -1065,7 +1115,9 @@ private fun RouleteApp() {
                             onTourTargetBounds = { target, bounds -> tutorialBounds[target] = bounds },
                         )
 
-                        Screen.Gacha -> GamblingScreen(
+                        Screen.Gacha -> if (softwareOnly) {
+                            EmptyPanel("时间类奖励在纯软件构建中暂停。")
+                        } else GamblingScreen(
                             state = state,
                             reel = reel,
                             opening = opening,
@@ -1165,19 +1217,24 @@ private fun RouleteApp() {
                                 if (!strictActive) {
                                     state = state.copy(
                                         tasks = state.tasks.map {
-                                            it.copy(completed = false, rewardClaimedDay = null)
+                                            it.copy(completed = false, rewardClaimedDay = if (softwareOnly) it.rewardClaimedDay else null)
                                         },
                                     )
                                 }
                             },
                             onClearHistory = { if (!strictActive) state = state.copy(history = emptyList()) },
-                            onResetLock = { if (!strictActive) state = state.resetLock() },
+                            onResetLock = { if (!softwareOnly && !strictActive) state = state.resetLock() },
                             onReplayTutorial = { state = state.copy(tutorialComplete = false) },
                             onTourTargetBounds = { target, bounds -> tutorialBounds[target] = bounds },
                             onOpenCharacter = { showRuriko = true },
                             onOpenChatMemory = { showChatMemory = true },
                             onCreateBridgeDraft = { request, permitted ->
-                                val result = AppStore.createBridgeDraft(context, request) { permitted() && !state.strictMode }
+                                val result = if (request.softwareCompletion || request.pointsChange != null || request.timerChange != null || request.taskManagement != null || request.stateRead != null) {
+                                    AppStore.applyBridgeSoftwareWrite(context, request, state, permitted)
+                                } else AppStore.createBridgeDraft(context, request) { permitted() && (request.decline || !state.strictMode) }
+                                result.settlement?.let { state = it.publish(state) }
+                                result.timer?.let { state = it.publish(state) }
+                                result.originalTask?.let { state = it.publish(state) }
                                 val updated = state.tasks.publishBridgeDraft(result)
                                 if (updated !== state.tasks) state = state.copy(tasks = updated)
                                 result
@@ -1185,7 +1242,9 @@ private fun RouleteApp() {
                             onOpenTasks = { selected = Screen.Tasks },
                         )
                         Screen.History -> HistoryScreen(state.history)
-                        Screen.Shop -> ShopScreen(
+                        Screen.Shop -> if (softwareOnly) {
+                            EmptyPanel("商店换时与纯软件倒计时独立。")
+                        } else ShopScreen(
                             state = state,
                             onBuyShopMercy = { minutes, cost -> state = state.buyShopMercy(minutes, cost) },
                         )
@@ -1202,7 +1261,7 @@ private fun RouleteApp() {
                 }
             }
         }
-        pendingLockHours?.let { hours ->
+        if (!softwareOnly) pendingLockHours?.let { hours ->
             val subject = ProofSubject.fromStorage(state.proofSubject)
             LockStartDialog(
                 hours = hours,
@@ -1644,6 +1703,7 @@ private fun DashboardScreen(
     onTaskChecked: (DailyTask, Boolean) -> Unit,
     onStartProofCheck: () -> Unit,
     onVerifyProof: (Bitmap) -> Unit,
+    onLocalSoftwareTimer: (LocalSoftwareTimerAction) -> BridgeDraftStatus,
     onEmergency: () -> Unit,
     onBeginLock: (Int) -> Unit,
     onTourTargetBounds: (TutorialTarget, Rect) -> Unit,
@@ -1651,7 +1711,9 @@ private fun DashboardScreen(
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val reduceMotion = (context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == 0
-    val isLocked = state.proofCheck != null || state.lockedUntilMillis > now
+    val softwareOnly = BuildConfig.BRIDGE_SOFTWARE_RUNTIME
+    val isLocked = if (softwareOnly) state.bridgeTimerOwned && state.lockedUntilMillis > now
+        else state.proofCheck != null || state.lockedUntilMillis > now
     val glowAlpha = remember { Animatable(0.3f) }
     val tickAlpha = remember { Animatable(1f) }
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
@@ -1709,16 +1771,22 @@ private fun DashboardScreen(
 
         item {
             CountdownCard(
-                remainingMillis = state.remainingMillis(now),
+                remainingMillis = if (softwareOnly) {
+                    if (state.bridgeTimerOwned) (state.lockedUntilMillis - now).coerceAtLeast(0L) else 0L
+                } else state.remainingMillis(now),
                 lockedUntilMillis = state.lockedUntilMillis,
-                frozen = state.proofCheck != null,
+                frozen = !softwareOnly && state.proofCheck != null,
+                software = softwareOnly,
+                softwareActive = isLocked,
                 glowAlpha = glowAlpha.value,
                 tickAlpha = tickAlpha.value,
                 modifier = Modifier.tutorialTarget(TutorialTarget.Countdown, onTourTargetBounds),
             )
         }
 
-        item {
+        if (softwareOnly) item {
+            SoftwareTimerControls(state, now, onLocalSoftwareTimer)
+        } else item {
             LockControlCard(
                 locked = isLocked,
                 emergencyReady = state.emergencyAvailable(now),
@@ -1728,7 +1796,7 @@ private fun DashboardScreen(
             )
         }
 
-        item {
+        if (!softwareOnly) item {
             ProofCheckCard(
                 state = state,
                 proofBusy = proofBusy,
@@ -1756,7 +1824,8 @@ private fun DashboardScreen(
                 GlassCard(modifier = Modifier.weight(1f), tier = 1) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Text("已完成", color = Muted, fontSize = 13.sp)
-                        Text("${state.tasks.count { it.completed }}/${state.tasks.size}", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        val activeTasks = state.tasks.filterNot { it.bridgeArchived }
+                        Text("${activeTasks.count { it.completed }}/${activeTasks.size}", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -1770,7 +1839,7 @@ private fun DashboardScreen(
             )
         }
 
-        val dashboardTasks = state.tasks.filter { !it.completed }.take(4)
+        val dashboardTasks = state.tasks.filter { !it.completed && !it.bridgeArchived }.take(4)
         if (dashboardTasks.isEmpty()) {
             item {
                 EmptyPanel("还没有任务。到任务页加几条。")
@@ -1785,6 +1854,52 @@ private fun DashboardScreen(
 }
 
 @Composable
+private fun SoftwareTimerControls(
+    state: AppState, now: Long, submit: (LocalSoftwareTimerAction) -> BridgeDraftStatus,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val runtime = remember { BridgeSoftwareRuntime.status(context) }
+    val active = state.lockedUntilMillis > now
+    var minutes by remember { mutableStateOf("25") }
+    var message by remember { mutableStateOf<String?>(null) }
+    fun apply(action: LocalSoftwareTimerAction) {
+        message = when (submit(action)) {
+            BridgeDraftStatus.Saved -> if (action == LocalSoftwareTimerAction.Stop) "已在本机停止。" else "纯软件倒计时已启用。"
+            BridgeDraftStatus.Stale -> "本机倒计时已变化，请重试。"
+            else -> "当前配置或计时状态无法执行此动作。"
+        }
+    }
+
+    GlassCard(modifier = Modifier.fillMaxWidth(), tier = 1) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(runtime.label)
+            if (runtime == BridgeSoftwareStatus.Available) {
+                when {
+                    active && state.bridgeTimerOwned -> OutlinedButton(onClick = { apply(LocalSoftwareTimerAction.Stop) }) {
+                        Text("离线停止倒计时")
+                    }
+                    active -> {
+                        Text("检测到旧计时。只在确认它完全用于软件时接管。")
+                        OutlinedButton(enabled = !state.strictMode && state.proofCheck == null,
+                            onClick = { apply(LocalSoftwareTimerAction.Adopt) }) { Text("确认接管为纯软件倒计时") }
+                    }
+                    else -> {
+                        val duration = minutes.toIntOrNull()
+                        OutlinedTextField(value = minutes, onValueChange = { minutes = it.filter(Char::isDigit).take(4) },
+                            singleLine = true, label = { Text("分钟（1–1440）") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                        Button(enabled = duration != null && duration in 1..1440 && !state.strictMode && state.proofCheck == null,
+                            onClick = { apply(LocalSoftwareTimerAction.Start(checkNotNull(duration))) }) { Text("开始纯软件倒计时") }
+                    }
+                }
+                if (state.bridgeTimerOwned) Text("本机计时版本 ${state.bridgeTimerRevision}")
+            }
+            message?.let { Text(it) }
+        }
+    }
+}
+
+@Composable
 private fun LockControlCard(
     locked: Boolean,
     emergencyReady: Boolean,
@@ -1794,7 +1909,9 @@ private fun LockControlCard(
 ) {
     GlassCard(modifier = Modifier.fillMaxWidth(), tier = 1) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (locked) {
+            if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME) {
+                LockBoxPanel(extraMinutes = extraMinutes, onBeginLock = onBeginLock)
+            } else if (locked) {
                 Text("锁定还没到点，不会连接锁盒。到点之后这里才会出现连接和打开。", color = Color.White, fontWeight = FontWeight.Bold)
                 Text("紧急解锁三天一次。点下去立刻结束这次锁定，扣 20 Beta 点，下一次锁定加 24 小时。结束后才能连接锁盒取钥匙。", color = Muted, fontSize = 13.sp)
                 Button(onClick = onEmergency, enabled = emergencyReady, modifier = Modifier.fillMaxWidth()) {
@@ -1805,63 +1922,6 @@ private fun LockControlCard(
             }
         }
     }
-}
-
-@Composable
-private fun LockBoxPanel(extraMinutes: Int, onBeginLock: (Int) -> Unit) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val session = remember { LockBoxSession(context) }
-    DisposableEffect(session) { onDispose { session.close() } }
-    var hours by remember { mutableStateOf("1") }
-    val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
-        if (granted.values.all { it }) session.scan() else session.phase = "没有蓝牙权限。"
-    }
-    fun connectScan() {
-        val needed = if (android.os.Build.VERSION.SDK_INT >= 31) {
-            arrayOf(android.Manifest.permission.BLUETOOTH_SCAN, android.Manifest.permission.BLUETOOTH_CONNECT)
-        } else {
-            arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION)
-        }
-        val missing = needed.any {
-            context.checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
-        }
-        if (missing) permissions.launch(needed) else session.scan()
-    }
-    Text("没有锁定。先连接锁盒，打开，放入钥匙，关上，再开始。到点之后也是先连接，再打开取钥匙。", color = Color.White, fontWeight = FontWeight.Bold)
-    Text(if (session.connected) "锁盒已连接" else "没有连接", color = if (session.connected) Cyan else Muted, fontWeight = FontWeight.Bold)
-    Text(session.phase, color = Muted, fontSize = 13.sp)
-    if (extraMinutes > 0) {
-        Text("下一次会额外加上 ${extraMinutes / 60} 小时。", color = Coral, fontSize = 13.sp)
-    }
-    if (session.savedName.isNotBlank()) {
-        OutlinedButton(onClick = { session.connectSaved() }, modifier = Modifier.fillMaxWidth()) {
-            Text("连接上次的锁盒：${session.savedName}")
-        }
-    }
-    OutlinedButton(onClick = { connectScan() }, modifier = Modifier.fillMaxWidth()) { Text("搜索锁盒") }
-    session.devices.forEach { device ->
-        TextButton(onClick = { session.connect(device) }, modifier = Modifier.fillMaxWidth()) {
-            Text(device.name)
-        }
-    }
-    Button(onClick = { session.requestOpen() }, enabled = session.connected, modifier = Modifier.fillMaxWidth()) {
-        Text("打开锁盒")
-    }
-    OutlinedTextField(
-        value = hours,
-        onValueChange = { value -> hours = value.filter { it.isDigit() }.take(3) },
-        label = { Text("小时") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth(),
-    )
-    Button(
-        onClick = {
-            onBeginLock((hours.toIntOrNull() ?: 1).coerceAtLeast(1))
-            session.markClosed()
-        },
-        enabled = session.opened && hours.isNotBlank(),
-        modifier = Modifier.fillMaxWidth(),
-    ) { Text("锁盒已关上，开始锁定") }
 }
 
 @Composable
@@ -1907,7 +1967,8 @@ private fun TasksScreen(
             addProofShots(decoded)
         }
     }
-    val visibleTasks = state.tasks.filter {
+    var showArchivedDrafts by remember { mutableStateOf(false) }
+    val visibleTasks = state.tasks.filter { !it.bridgeArchived || showArchivedDrafts }.filter {
         !it.completed || it.id in completingIds ||
             it.validationStatus == MissionValidationStatus.Rejected ||
             it.validationStatus == MissionValidationStatus.Failed
@@ -1959,6 +2020,11 @@ private fun TasksScreen(
             }
             validationStatus?.let {
                 StatusBanner(message = it, isLoading = validationBusy)
+            }
+            if (state.tasks.any { it.bridgeArchived }) {
+                TextButton(onClick = { showArchivedDrafts = !showArchivedDrafts }) {
+                    Text(if (showArchivedDrafts) "隐藏归档草稿" else "显示归档草稿")
+                }
             }
             if (rejectedCount > 0) {
                 Text(
@@ -2083,7 +2149,7 @@ private fun TasksScreen(
                                         Text("${task.rewardTokens}", color = Gold, fontSize = 13.sp)
                                     }
                                 }
-                                if (task.isBridgeDraft && task.bridgeCategory != null) {
+                                if (task.bridgeCategory != null) {
                                     val category = if (task.bridgeCategory == "study") "学习" else "运动"
                                     val schedule = if (task.bridgeSchedule == "daily") "每日" else "一次性"
                                     Text("$category · $schedule", color = Muted, fontSize = 11.sp)
@@ -2095,13 +2161,19 @@ private fun TasksScreen(
                                 }
                             }
                             if (task.isBridgeDraft) {
-                                Text(if (task.bridgeCategory == null) "本机草稿" else "沙盒草稿", color = Muted, fontSize = 11.sp)
+                                Text(when {
+                                    task.bridgeArchived -> "已归档草稿"
+                                    task.bridgeCategory != null -> "沙盒草稿 · 版本 ${task.bridgeRevision}"
+                                    else -> "本机草稿"
+                                }, color = Muted, fontSize = 11.sp)
+                            } else if (task.bridgeArchived) {
+                                Text("已归档", color = Muted, fontSize = 11.sp)
                             } else if (task.missionSource == MissionSource.Custom) {
                                 IconButton(onClick = { editorTask = task }, enabled = !strictActive) {
                                     Icon(Icons.Filled.Edit, contentDescription = "修改")
                                 }
                             }
-                            if (!task.isBridgeDraft && !task.completed && task.validationStatus == MissionValidationStatus.Validated) {
+                            if (!task.isBridgeDraft && !task.bridgeArchived && !task.completed && task.validationStatus == MissionValidationStatus.Validated) {
                                 TextButton(onClick = {
                                     proofShots.clear()
                                     proofTask = task
@@ -3556,6 +3628,7 @@ private fun SettingsScreen(
                             onConfirmed = onChatGptConfirmed,
                         )
                     }
+                    if (!BuildConfig.BRIDGE_SOFTWARE_RUNTIME) {
                     Text("证明照片看什么", color = Muted, fontSize = 13.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         ProofSubject.entries.forEach { subject ->
@@ -3566,11 +3639,12 @@ private fun SettingsScreen(
                             )
                         }
                     }
+                    }
                 }
             }
         }
         item {
-            SectionTitle("证明检查")
+            SectionTitle(if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME) "模型密钥" else "证明检查")
             Card(
                 modifier = Modifier.tutorialTarget(TutorialTarget.GeminiSetup, onTourTargetBounds),
                 colors = CardDefaults.cardColors(containerColor = Panel),
@@ -3593,6 +3667,7 @@ private fun SettingsScreen(
                         Spacer(Modifier.width(8.dp))
                         Text(if (hasKey) "Gemini 密钥已填写" else "填写 Gemini 密钥")
                     }
+                    if (!BuildConfig.BRIDGE_SOFTWARE_RUNTIME) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("随机证明检查", color = Color.White, fontWeight = FontWeight.Bold)
@@ -3646,6 +3721,7 @@ private fun SettingsScreen(
                     ) {
                         Text("现在开始一次检查")
                     }
+                    }
                 }
             }
         }
@@ -3672,7 +3748,7 @@ private fun SettingsScreen(
             )
         }
         item {
-            val cageResetEnabled = !strictActive
+            val cageResetEnabled = !BuildConfig.BRIDGE_SOFTWARE_RUNTIME && !strictActive
             SettingsRow(
                 title = "锁定倒计时",
                 subtitle = "把锁定倒计时清成未锁定。",
@@ -3765,7 +3841,7 @@ private fun SettingsScreen(
         )
     }
 
-    if (showResetLockDialog) {
+    if (!BuildConfig.BRIDGE_SOFTWARE_RUNTIME && showResetLockDialog) {
         AlertDialog(
             onDismissRequest = { showResetLockDialog = false },
             title = { Text("重置锁定倒计时？") },
@@ -3873,6 +3949,8 @@ private fun CountdownCard(
     remainingMillis: Long,
     lockedUntilMillis: Long,
     frozen: Boolean,
+    software: Boolean = false,
+    softwareActive: Boolean = false,
     glowAlpha: Float = 0.25f,
     tickAlpha: Float = 1f,
     modifier: Modifier = Modifier,
@@ -3902,12 +3980,13 @@ private fun CountdownCard(
                         .background(Cyan.copy(alpha = 0.16f)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.Filled.Lock, contentDescription = null, tint = Cyan)
+                    Icon(if (software) Icons.Filled.Schedule else Icons.Filled.Lock, contentDescription = null, tint = Cyan)
                 }
                 Spacer(Modifier.width(10.dp))
                 Column {
-                    Text("锁定倒计时", color = Muted, fontSize = 13.sp)
-                    Text(formatDateTime(lockedUntilMillis), color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text(if (software) "纯软件倒计时" else "锁定倒计时", color = Muted, fontSize = 13.sp)
+                    val deadline = if (software && !softwareActive) "未运行" else formatDateTime(lockedUntilMillis)
+                    Text(deadline, color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
             }
             val totalSeconds = remainingMillis / 1_000
@@ -4600,14 +4679,14 @@ private fun RouleteTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = colors, content = content)
 }
 
-private fun AppState.withDailyReset(): AppState {
+internal fun AppState.withDailyReset(legacyTimerEffects: Boolean = !BuildConfig.BRIDGE_SOFTWARE_RUNTIME): AppState {
     val today = todayKey()
     if (lastResetDay == today) return this
 
     val incompleteValidated = tasks.legacyMissions().count { task ->
         !task.completed && task.validationStatus == MissionValidationStatus.Validated
     }
-    val penaltyMinutes = incompleteValidated * 10
+    val penaltyMinutes = if (legacyTimerEffects) incompleteValidated * 10 else 0
 
     val penaltyEntry = if (penaltyMinutes > 0) {
         HistoryEntry(
@@ -4622,7 +4701,7 @@ private fun AppState.withDailyReset(): AppState {
 
     val resetTasks = tasks.map { task ->
         when {
-            task.isBridgeDraft -> task
+            task.isBridgeDraft || (!legacyTimerEffects && (task.bridgeArchived || task.bridgeSchedule == "once")) -> task
             task.completed -> task.copy(
                 completed = false,
                 rewardClaimedDay = null,
@@ -4660,7 +4739,7 @@ private fun AppState.withDailyReset(): AppState {
         } else {
             lockedUntilMillis
         },
-        lockedSinceMillis = System.currentTimeMillis(),
+        lockedSinceMillis = if (legacyTimerEffects) System.currentTimeMillis() else lockedSinceMillis,
         history = penaltyEntry?.let { listOf(it) + history } ?: history,
     )
 }
@@ -4721,6 +4800,7 @@ private fun AppState.applyMissionValidation(results: List<MissionValidationResul
 }
 
 internal fun AppState.adjustTime(minutes: Int, kind: String, label: String): AppState {
+    if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME) return this
     val base = max(lockedUntilMillis, System.currentTimeMillis())
     val newLockedUntil = max(System.currentTimeMillis(), base + minutes.minutesMillis)
     val entry = HistoryEntry(
@@ -5510,10 +5590,27 @@ internal object AppStore {
     fun save(context: Context, state: AppState) {
         val database = BetalockerDatabase.get(context)
         val dao = database.dao()
-        database.runInTransaction {
-            dao.insertMeta(state.toMetaEntity())
+        val saved = database.runInTransaction(java.util.concurrent.Callable {
+            val previous = dao.getMeta()
+            if ((previous?.bridgeSettlementEpoch ?: 0L) != state.bridgeSettlementEpoch) return@Callable false
+            val version = previous?.bridgeBalanceRevision ?: 0L
+            val changedBalance = previous != null && previous.betaTokens != state.betaTokens
+            val snapshot = state.toMetaEntity().copy(bridgeBalanceRevision = if (changedBalance) version + 1 else version)
+            val stored = if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME && previous != null) snapshot.copy(
+                lockedUntilMillis = previous.lockedUntilMillis, bridgeTimerRevision = previous.bridgeTimerRevision,
+                bridgeTimerOwned = previous.bridgeTimerOwned, bridgeTimerPositiveSeconds = previous.bridgeTimerPositiveSeconds,
+                bridgeTimerStartedAtMillis = previous.bridgeTimerStartedAtMillis,
+            ) else snapshot
+            dao.insertMeta(stored)
+            val priorTasks = if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME) dao.getOriginalCustomMissions().associateBy { it.id } else emptyMap()
+            val legacyTasks = state.tasks.legacyMissions().map { task ->
+                val entity = task.toEntity()
+                val prior = priorTasks[task.id] ?: return@map entity
+                val next = entity.copy(bridgeRevision = prior.bridgeRevision)
+                if (next == prior) next else next.copy(bridgeRevision = prior.bridgeRevision + 1)
+            }
             dao.clearLegacyMissions()
-            dao.insertMissions(state.tasks.legacyMissions().map { it.toEntity() })
+            dao.insertMissions(legacyTasks)
             dao.clearHistory()
             dao.insertHistory(state.history.take(150).map { it.toEntity() })
             dao.clearProofLogs()
@@ -5521,8 +5618,14 @@ internal object AppStore {
             dao.clearTokenTransactions()
             dao.insertTokenTransactions(tokenTransactionsFromHistory(state.history))
             MessageRepository(dao).appendLegacy(state.messages)
-        }
+            true
+        })
+        if (!saved) return
         val prefs = context.getSharedPreferences(Prefs, Context.MODE_PRIVATE)
+        if (state.bridgeSettlementEpoch > 0) {
+            // This mirror is read by the same software build, but is excluded from the software build's transfers.
+            check(BuildConfig.BRIDGE_SOFTWARE_RUNTIME)
+        }
         val serialized = state.toLegacyJson()
         val previousMessages = legacyMessages(prefs.getString(StateKey, null))
         val retained = if (previousMessages == null) serialized
@@ -5541,6 +5644,33 @@ internal object AppStore {
         if (!permitted()) return BridgeDraftResult(BridgeDraftStatus.Denied)
         val database = BetalockerDatabase.get(context)
         return BridgeTaskDraftWriter(RoomBridgeDraftRows(database)).create(request, permitted)
+    }
+
+    fun applyBridgeSoftwareWrite(
+        context: Context, request: BridgeDraftRequest, state: AppState, permitted: () -> Boolean,
+    ): BridgeDraftResult {
+        check(android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+        val authorized = {
+            permitted() && (request.decline || request.stateRead != null || request.taskManagement?.action?.readsText == true || (!state.strictMode && state.proofCheck == null)) &&
+                BridgeSoftwareRuntime.status(context) == BridgeSoftwareStatus.Available
+        }
+        if (!authorized()) return BridgeDraftResult(BridgeDraftStatus.Denied)
+        val rows = RoomBridgeSoftwareSettlementRows(BetalockerDatabase.get(context))
+        return when {
+            request.pointsChange != null -> BridgeSoftwarePointsWriter(rows).adjust(request, state, authorized)
+            request.timerChange != null -> BridgeSoftwareTimerWriter(rows).adjust(request, state, authorized)
+            request.taskManagement != null -> BridgeSoftwareTaskWriter(rows).run(request, state, authorized)
+            request.stateRead != null -> BridgeSoftwareStateReader(rows).run(request, authorized)
+            else -> BridgeSoftwareSettlementWriter(rows).complete(request, state, authorized)
+        }
+    }
+
+    fun applyLocalSoftwareTimer(context: Context, action: LocalSoftwareTimerAction, state: AppState): BridgeDraftResult {
+        check(android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+        val authorized = { BridgeSoftwareRuntime.status(context) == BridgeSoftwareStatus.Available }
+        if (!authorized()) return BridgeDraftResult(BridgeDraftStatus.Denied)
+        val rows = RoomBridgeSoftwareSettlementRows(BetalockerDatabase.get(context))
+        return BridgeSoftwareTimerWriter(rows).local(action, state, authorized)
     }
 
     private fun seedState(): AppState = AppState(
@@ -5598,6 +5728,11 @@ internal object AppStore {
             timeBudgetUsed = legacy?.optInt("timeBudgetUsed", 0) ?: 0,
             chatPointsBudgetDay = meta.chatPointsBudgetDay,
             chatPointsBudgetUsed = meta.chatPointsBudgetUsed,
+            bridgeSettlementEpoch = meta.bridgeSettlementEpoch,
+            bridgeTimerRevision = meta.bridgeTimerRevision,
+            bridgeTimerOwned = meta.bridgeTimerOwned,
+            bridgeTimerPositiveSeconds = meta.bridgeTimerPositiveSeconds,
+            bridgeTimerStartedAtMillis = meta.bridgeTimerStartedAtMillis,
             vaultGrantUntil = legacy?.optLong("vaultGrantUntil", 0L) ?: 0L,
             proofChecksEnabled = meta.proofChecksEnabled,
             proofCheck = meta.proofCheckJson?.let(::proofCheckFromJson),
@@ -5810,6 +5945,11 @@ internal fun AppState.toMetaEntity(): AppMetaEntity =
         0,
         chatPointsBudgetDay,
         chatPointsBudgetUsed,
+        bridgeSettlementEpoch,
+        bridgeTimerRevision = bridgeTimerRevision,
+        bridgeTimerOwned = bridgeTimerOwned,
+        bridgeTimerPositiveSeconds = bridgeTimerPositiveSeconds,
+        bridgeTimerStartedAtMillis = bridgeTimerStartedAtMillis,
     )
 
 internal fun DailyTask.toEntity(): MissionEntity =
@@ -5827,6 +5967,8 @@ internal fun DailyTask.toEntity(): MissionEntity =
         bridgeDetails = bridgeDetails,
         bridgeSchedule = bridgeSchedule,
         bridgeDueAt = bridgeDueAt,
+        bridgeRevision = bridgeRevision,
+        bridgeArchived = bridgeArchived,
     )
 
 internal fun MissionEntity.toDailyTask(): DailyTask =
@@ -5844,6 +5986,8 @@ internal fun MissionEntity.toDailyTask(): DailyTask =
         bridgeDetails = bridgeDetails,
         bridgeSchedule = bridgeSchedule,
         bridgeDueAt = bridgeDueAt,
+        bridgeRevision = bridgeRevision,
+        bridgeArchived = bridgeArchived,
     )
 
 internal fun HistoryEntry.toEntity(): HistoryEntity =
@@ -5929,7 +6073,7 @@ internal fun tokenTransactionsFromHistory(history: List<HistoryEntry>): List<Tok
         } ?: return@mapNotNull null
         TokenTransactionEntity(
             id = entry.id,
-            label = entry.title,
+            label = if (entry.kind == "bridge_points") "${entry.title} · ${entry.detail}" else entry.title,
             delta = delta,
             source = entry.kind,
             timestampMillis = entry.timestampMillis,

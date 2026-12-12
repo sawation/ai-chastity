@@ -94,6 +94,7 @@ internal fun BridgeDraftDialog(
                             BridgeDraftStatus.Invalid -> "请求不在普通草稿范围内。"
                             BridgeDraftStatus.Expired -> "本次确认已过期。"
                             BridgeDraftStatus.Conflict -> "操作标识冲突。"
+                            BridgeDraftStatus.Declined, BridgeDraftStatus.Unavailable, BridgeDraftStatus.Stale -> "草稿未保存。"
                         })
                         if (it.status == BridgeDraftStatus.Saved) TextButton(onClick = { revoke(); onOpenTasks() }) {
                             Text("查看原任务页")

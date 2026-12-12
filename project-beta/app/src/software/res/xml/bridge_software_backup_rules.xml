@@ -1,0 +1,7 @@
+<full-backup-content>
+    <exclude domain="root" path="no_backup/bridge-simulator-v1/" />
+    <exclude domain="database" path="betalocker.db" />
+    <exclude domain="database" path="betalocker.db-wal" />
+    <exclude domain="database" path="betalocker.db-shm" />
+    <exclude domain="sharedpref" path="roulete_store.xml" />
+</full-backup-content>

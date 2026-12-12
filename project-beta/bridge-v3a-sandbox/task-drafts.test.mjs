@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
-import { readFileSync } from "node:fs";
+import { createFixtureDatabase } from "./test-sqlite.mjs";
 import { createSandboxTaskDraftAdapter } from "./task-drafts-mcp.mjs";
 import { callSandboxTaskDraftTool, handleSandboxTaskDraftDevice } from "./task-drafts.mjs";
 
@@ -11,35 +10,8 @@ const wrongDevice = "00000000-0000-4000-8000-000000000002";
 const key = "00000000-0000-4000-8000-000000000003";
 const fixed = Date.parse("2026-01-01T12:00:00.000Z");
 
-function fixture() {
-    const sqlite = new DatabaseSync(":memory:");
-    sqlite.exec(readFileSync(new URL("migrations/task-drafts.sql", import.meta.url), "utf8"));
-    const db = {
-        prepare(query) {
-            return { bind(...args) {
-                return {
-                    first: async () => sqlite.prepare(query).get(...args),
-                    run: () => {
-                        const stmt = sqlite.prepare(query);
-                        if (query.trim().startsWith("SELECT")) return { results: stmt.all(...args) };
-                        stmt.run(...args);
-                        return { results: [] };
-                    },
-                };
-            } };
-        },
-        async batch(statements) {
-            sqlite.exec("BEGIN");
-            try {
-                const results = statements.map((stmt) => stmt.run());
-                sqlite.exec("COMMIT");
-                return results;
-            } catch (e) {
-                sqlite.exec("ROLLBACK");
-                throw e;
-            }
-        },
-    };
+function fixture(options) {
+    const { sqlite, db } = createFixtureDatabase(options);
     let at = fixed;
     const clock = () => at;
     const make = {
@@ -123,7 +95,8 @@ test("the MCP adapter publishes only its sandbox tools and checks authorized own
     const request = new Request("https://fixture.invalid/mcp", { method: "POST" });
     const noOwner = createSandboxTaskDraftAdapter({ db: f.db });
     const names = noOwner.tools.map((tool) => tool.name);
-    assert.deepEqual(names, ["sandbox_create_task_draft", "sandbox_get_task_draft", "sandbox_cancel_task_draft"]);
+    assert.deepEqual(names, ["sandbox_create_task_draft", "sandbox_update_task_draft", "sandbox_archive_task_draft", "sandbox_complete_ordinary_task", "sandbox_adjust_points", "sandbox_adjust_timer", "sandbox_list_ordinary_tasks", "sandbox_get_ordinary_task", "sandbox_create_ordinary_task",
+        "sandbox_update_ordinary_task", "sandbox_review_ordinary_task", "sandbox_archive_ordinary_task", "sandbox_get_timer", "sandbox_get_points", "sandbox_list_point_transactions", "sandbox_get_task_draft", "sandbox_cancel_task_draft"]);
     assert.equal((await noOwner.mcpCall(request, names[0], f.make)).isError, true);
     const adapter = createSandboxTaskDraftAdapter({
         db: f.db, authorizeMcp: async () => "fixture-owner",
@@ -132,5 +105,251 @@ test("the MCP adapter publishes only its sandbox tools and checks authorized own
     const result = await adapter.mcpCall(request, names[0], f.make);
     assert.equal(result.isError, false);
     assert.equal(JSON.parse(result.content[0].text).status, "pending");
+    f.sqlite.close();
+});
+
+test("updates and archives require a saved same-device creation, v1 cannot claim changes, v2 returns revision", async () => {
+    const f = fixture();
+    const target = await f.tool("create", f.make);
+    const changeKey = crypto.randomUUID();
+    const change = { ...f.make, target_operation_id: target.operation_id, expected_revision: 0,
+        idempotency_key: changeKey, title: "阅读第二章" };
+    assert.equal((await f.tool("update", change)).error, "task_unavailable");
+    await f.mobile("claim", {});
+    await f.mobile("receipt", { operation_id: target.operation_id, status: "applied", idempotency_key: key,
+        recorded_at: new Date(fixed).toISOString() });
+    assert.equal((await f.tool("get", { namespace, operation_id: target.operation_id })).task_revision, 0);
+    const update = await f.tool("update", change);
+    assert.equal(update.status, "pending");
+    assert.equal((await f.tool("update", { ...change, expected_revision: 1 })).error, "idempotency_conflict");
+    assert.equal((await (await f.mobile("claim", {})).json()).operation, null);
+    const v2 = { revision_protocol: 1 };
+    const claimed = (await (await f.mobile("claim", v2)).json()).operation;
+    assert.equal(claimed.type, "update_task_draft");
+    assert.equal(claimed.expected_revision, 0);
+    assert.equal(claimed.title, "阅读第二章");
+    const receipt = { operation_id: update.operation_id, idempotency_key: changeKey, status: "applied",
+        recorded_at: new Date(fixed).toISOString(), task_revision: 1 };
+    assert.equal((await f.mobile("receipt", { ...receipt, task_revision: 2 })).status, 409);
+    assert.equal((await f.mobile("receipt", receipt)).status, 200);
+    assert.equal((await f.mobile("receipt", receipt)).status, 200);
+    assert.equal((await f.tool("get", { namespace, operation_id: update.operation_id })).task_revision, 1);
+    const archive = await f.tool("archive", { namespace, device_id: device, target_operation_id: target.operation_id,
+        expected_revision: 1, idempotency_key: crypto.randomUUID() });
+    const offered = (await (await f.mobile("claim", v2)).json()).operation;
+    assert.equal(archive.operation_id, offered.operation_id);
+    assert.equal(offered.type, "archive_task_draft");
+    assert.equal(offered.title, undefined);
+    const applied = { operation_id: archive.operation_id, idempotency_key: offered.idempotency_key, status: "applied",
+        recorded_at: new Date(fixed).toISOString(), task_revision: 2 };
+    assert.equal((await f.mobile("receipt", applied)).status, 200);
+    assert.equal((await f.tool("get", { namespace, operation_id: archive.operation_id })).task_revision, 2);
+    f.sqlite.close();
+});
+
+test("declined, stale and expired decisions are durable with immutable receipt replay", async () => {
+    const f = fixture();
+    const v2 = { revision_protocol: 1 };
+    const declined = await f.tool("create", f.make);
+    await f.mobile("claim", v2);
+    const refusal = { operation_id: declined.operation_id, idempotency_key: key, status: "rejected",
+        reason: "declined_on_device", recorded_at: new Date(fixed).toISOString() };
+    assert.equal((await f.mobile("receipt", refusal)).status, 200);
+    assert.equal((await f.mobile("receipt", refusal)).status, 200);
+    assert.equal((await f.mobile("receipt", { ...refusal, status: "failed", reason: "stale_revision" })).status, 409);
+    assert.equal((await f.tool("get", { namespace, operation_id: declined.operation_id })).status, "rejected");
+
+    const secondKey = crypto.randomUUID();
+    const saved = await f.tool("create", { ...f.make, idempotency_key: secondKey });
+    await f.mobile("claim", {});
+    assert.equal((await f.mobile("receipt", { operation_id: saved.operation_id, idempotency_key: secondKey,
+        status: "applied", recorded_at: new Date(fixed).toISOString() })).status, 200);
+    const archiveKey = crypto.randomUUID();
+    const stale = await f.tool("archive", { namespace, device_id: device, target_operation_id: saved.operation_id,
+        expected_revision: 1, idempotency_key: archiveKey });
+    await f.mobile("claim", v2);
+    assert.equal((await f.mobile("receipt", { operation_id: stale.operation_id, idempotency_key: archiveKey,
+        status: "failed", reason: "stale_revision", recorded_at: new Date(fixed).toISOString() })).status, 200);
+    assert.equal((await f.tool("get", { namespace, operation_id: stale.operation_id })).reason, "stale_revision");
+    const expKey = crypto.randomUUID();
+    const exp = await f.tool("create", { ...f.make, ttl_seconds: 1, idempotency_key: expKey });
+    await f.mobile("claim", v2);
+    f.advance(1001);
+    assert.equal((await f.mobile("receipt", { operation_id: exp.operation_id, idempotency_key: expKey,
+        status: "failed", reason: "expired", recorded_at: new Date(fixed + 1001).toISOString() })).status, 200);
+    assert.equal((await f.tool("get", { namespace, operation_id: exp.operation_id })).reason, "expired");
+    f.sqlite.close();
+});
+
+test("all ordered D1 migrations preserve v14 receipts and let an old client finish its in-flight claim", async () => {
+    const applied = crypto.randomUUID();
+    const inFlight = crypto.randomUUID();
+    const inFlightKey = crypto.randomUUID();
+    const f = fixture({ beforeUpgrade(sqlite) {
+        const insert = sqlite.prepare(`INSERT INTO bridge_v3a_task_drafts
+            (owner_key, operation_id, idempotency_key, device_id, title, details, category, schedule, created_at, expires_at,
+             ttl_seconds, status, claimed_at, recorded_at, received_at)
+            VALUES ('fixture-owner',?,?,?,?,?,'study','once',?,?,7200,?,?,?,?)`);
+        insert.run(applied, crypto.randomUUID(), device, "已送达草稿", "", fixed, fixed + 7200000, "applied", fixed, fixed, fixed);
+        insert.run(inFlight, inFlightKey, device, "待确认草稿", "", fixed, fixed + 7200000, "processing", fixed, null, null);
+    } });
+    assert.equal((await f.tool("get", { namespace, operation_id: applied })).status, "applied");
+    assert.equal((await f.tool("get", { namespace, operation_id: inFlight })).status, "processing");
+    const olderClaim = await (await f.mobile("claim", {})).json();
+    assert.equal(olderClaim.operation.operation_id, inFlight);
+    assert.equal(olderClaim.operation.type, "create_task_draft");
+    assert.equal(olderClaim.operation.title, "待确认草稿");
+    assert.equal(Object.keys(olderClaim.operation).length, 12);
+    const reply = await f.mobile("receipt", { operation_id: inFlight, idempotency_key: inFlightKey, status: "applied",
+        recorded_at: new Date(fixed).toISOString() });
+    assert.deepEqual(await reply.json(), { operation_id: inFlight, status: "applied" });
+    assert.equal((await f.tool("get", { namespace, operation_id: inFlight })).recorded_at, new Date(fixed).toISOString());
+    assert.equal((await f.tool("get", { namespace, operation_id: applied })).recorded_at, new Date(fixed).toISOString());
+    f.sqlite.close();
+});
+
+test("software completion has capability-gated delivery, a fixed reward and sparse receipt", async () => {
+    const f = fixture();
+    const toolName = "sandbox_complete_ordinary_task";
+    const args = { namespace, device_id: device, idempotency_key: key };
+    const owner = { db: f.db, clock: () => fixed, owner: "fixture-owner", canTargetDevice: async () => true };
+    assert.equal((await callSandboxTaskDraftTool(toolName, { ...args, task_id: "private" }, owner)).error, "invalid_fields");
+    assert.equal((await callSandboxTaskDraftTool(toolName, { ...args, earned_points: 8 }, owner)).error, "invalid_fields");
+    const queued = await callSandboxTaskDraftTool(toolName, args, owner);
+    assert.equal(queued.status, "pending");
+    assert.equal((await (await f.mobile("claim", { revision_protocol: 1 })).json()).operation, null);
+    const wire = (await (await f.mobile("claim", { revision_protocol: 1, software_completion: 1 })).json()).operation;
+    assert.equal(wire.type, "complete_ordinary_task");
+    assert.equal(wire.title, undefined);
+    assert.equal(wire.target_operation_id, undefined);
+    const receipt = { operation_id: queued.operation_id, idempotency_key: key, status: "applied",
+        recorded_at: new Date(fixed).toISOString() };
+    assert.equal((await f.mobile("receipt", receipt)).status, 409);
+    assert.equal((await f.mobile("receipt", { ...receipt, earned_points: 6 })).status, 400);
+    assert.equal((await f.mobile("receipt", { ...receipt, earned_points: 5 })).status, 200);
+    assert.equal((await f.mobile("receipt", { ...receipt, earned_points: 5 })).status, 200);
+    const observed = await f.tool("get", { namespace, operation_id: queued.operation_id });
+    assert.equal(observed.earned_points, 5);
+    assert.equal(observed.task_revision, undefined);
+    f.sqlite.close();
+});
+
+test("existing points adjustment claims only with its capability and keeps the versioned decision", async () => {
+    const f = fixture();
+    const options = { db: f.db, clock: () => fixed, owner: "fixture-owner", canTargetDevice: async () => true };
+    const args = { namespace, device_id: device, idempotency_key: key, delta: -4, expected_balance_version: 9, reason: "更正合成练习记录" };
+    const tool = "sandbox_adjust_points";
+    assert.equal((await callSandboxTaskDraftTool(tool, { ...args, delta: 0 }, options)).error, "invalid_fields");
+    assert.equal((await callSandboxTaskDraftTool(tool, { ...args, delta: 6 }, options)).error, "invalid_fields");
+    assert.equal((await callSandboxTaskDraftTool(tool, { ...args, reason: "密码" }, options)).error, "invalid_fields");
+    const created = await callSandboxTaskDraftTool(tool, args, options);
+    assert.equal(created.status, "pending");
+    assert.equal((await callSandboxTaskDraftTool(tool, { ...args, expected_balance_version: 8 }, options)).error, "idempotency_conflict");
+    assert.equal((await (await f.mobile("claim", { software_completion: 1 })).json()).operation, null);
+    assert.equal((await (await f.mobile("claim", { software_points: 1 }, wrongDevice)).json()).operation, null);
+    const claimed = (await (await f.mobile("claim", { software_points: 1 })).json()).operation;
+    assert.equal(claimed.type, "adjust_points");
+    assert.equal(claimed.reason, args.reason);
+    assert.equal(claimed.expected_balance_version, 9);
+    const body = { operation_id: created.operation_id, idempotency_key: key, status: "applied",
+        recorded_at: new Date(fixed).toISOString(), points_delta: -4, balance_version: 10 };
+    assert.equal((await f.mobile("receipt", { ...body, points_delta: 4 })).status, 409);
+    assert.equal((await f.mobile("receipt", { ...body, balance_version: 11 })).status, 409);
+    assert.equal((await f.mobile("receipt", { ...body, balance: 96 })).status, 400);
+    assert.equal((await f.mobile("receipt", body)).status, 200);
+    assert.equal((await f.mobile("receipt", body)).status, 200);
+    const observed = await f.tool("get", { namespace, operation_id: created.operation_id });
+    assert.equal(observed.status, "applied");
+    assert.equal(observed.points_delta, -4);
+    assert.equal(observed.balance_version, 10);
+    f.sqlite.close();
+});
+
+test("the sandbox gates software countdown adjustments and records clamped same-operation results", async () => {
+    const f = fixture();
+    const options = { db: f.db, clock: () => fixed, owner: "fixture-owner", canTargetDevice: async () => true };
+    const args = { namespace, device_id: device, idempotency_key: key,
+        delta_seconds: -90, expected_timer_version: 3, expected_end_millis: fixed + 30_000 };
+    const tool = "sandbox_adjust_timer";
+    assert.equal((await callSandboxTaskDraftTool(tool, { ...args, delta_seconds: 0 }, options)).error, "invalid_fields");
+    assert.equal((await callSandboxTaskDraftTool(tool, { ...args, mode: "unsafe" }, options)).error, "invalid_fields");
+    const created = await callSandboxTaskDraftTool(tool, args, options);
+    assert.equal(created.status, "pending");
+    assert.equal((await callSandboxTaskDraftTool(tool, { ...args, expected_timer_version: 4 }, options)).error, "idempotency_conflict");
+    assert.equal((await (await f.mobile("claim", { software_points: 1 })).json()).operation, null);
+    const claimed = (await (await f.mobile("claim", { software_timer: 1 })).json()).operation;
+    assert.equal(claimed.type, "adjust_timer");
+    const body = { operation_id: created.operation_id, idempotency_key: key, status: "applied",
+        recorded_at: new Date(fixed).toISOString(), timer_version: 4, before_end_millis: fixed + 30_000,
+        after_end_millis: fixed, before_remaining_seconds: 30, after_remaining_seconds: 0 };
+    assert.equal((await f.mobile("receipt", { ...body, timer_version: 5 })).status, 409);
+    assert.equal((await f.mobile("receipt", { ...body, after_remaining_seconds: 1 })).status, 400);
+    assert.equal((await f.mobile("receipt", body)).status, 200);
+    assert.equal((await f.mobile("receipt", body)).status, 200);
+    const observed = await f.tool("get", { namespace, operation_id: created.operation_id });
+    assert.equal(observed.timer_version, 4);
+    assert.equal(observed.after_end_millis, fixed);
+
+    const key2 = crypto.randomUUID();
+    const noActive = await callSandboxTaskDraftTool(tool, { ...args, idempotency_key: key2, expected_end_millis: fixed }, options);
+    await f.mobile("claim", { software_timer: 1 });
+    assert.equal((await f.mobile("receipt", { operation_id: noActive.operation_id, idempotency_key: key2, status: "failed",
+        recorded_at: new Date(fixed).toISOString(), reason: "no_active_timer" })).status, 200);
+    f.sqlite.close();
+});
+
+test("original task management and task sharing have separate versioned claims and sparse receipts", async () => {
+    const f = fixture();
+    const options = { db: f.db, clock: () => fixed, owner: "fixture-owner", canTargetDevice: async () => true };
+    const standard = { namespace, device_id: device };
+    const reference = "a".repeat(64);
+    const build = await callSandboxTaskDraftTool("sandbox_create_ordinary_task", {
+        ...standard, idempotency_key: key, title: "日语阅读", category: "study", schedule: "daily",
+    }, options);
+    assert.equal((await (await f.mobile("claim", { software_task_read: 1 })).json()).operation, null);
+    assert.equal((await (await f.mobile("claim", { software_task_create: 1 })).json()).operation.task_action, "create");
+    assert.equal((await (await f.mobile("claim", { software_task_review: 1 })).json()).operation, null);
+    const body = { operation_id: build.operation_id, idempotency_key: key, status: "applied", recorded_at: new Date(fixed).toISOString() };
+    const item = { task_ref: reference, revision: 0, archived: false, completed: false, review: "Draft", reward_points: 0 };
+    assert.equal((await f.mobile("receipt", body)).status, 409);
+    assert.equal((await f.mobile("receipt", { ...body, task_report: { entries: [{ ...item, title: "日语阅读" }], truncated: false } })).status, 400);
+    assert.equal((await f.mobile("receipt", { ...body, task_report: { entries: [item], truncated: false } })).status, 200);
+    const otherKey = crypto.randomUUID();
+    const read = await callSandboxTaskDraftTool("sandbox_get_ordinary_task", {
+        ...standard, idempotency_key: otherKey, task_ref: reference,
+    }, options);
+    assert.equal((await (await f.mobile("claim", { software_task_create: 1 })).json()).operation, null);
+    assert.equal((await (await f.mobile("claim", { software_task_read: 1 })).json()).operation.task_ref, reference);
+    const accepted = { ...body, operation_id: read.operation_id, idempotency_key: otherKey,
+        task_report: { entries: [{ ...item, title: "日语阅读" }], truncated: false } };
+    assert.equal((await f.mobile("receipt", accepted)).status, 200);
+    assert.equal((await f.mobile("receipt", accepted)).status, 200);
+    const summary = await f.tool("get", { namespace, operation_id: read.operation_id });
+    assert.equal(summary.task_report.entries[0].title, "日语阅读");
+    f.sqlite.close();
+});
+
+test("the two software-state read scopes reject cross-capability claims and out-of-schema data", async () => {
+    const f = fixture();
+    const options = { db: f.db, clock: () => fixed, owner: "fixture-owner", canTargetDevice: async () => true };
+    const standard = { namespace, device_id: device };
+    const timer = await callSandboxTaskDraftTool("sandbox_get_timer", { ...standard, idempotency_key: key }, options);
+    assert.equal((await (await f.mobile("claim", { software_timer: 1, software_wallet_read: 1 })).json()).operation, null);
+    assert.equal((await (await f.mobile("claim", { software_timer_read: 1 })).json()).operation.state_kind, "timer");
+    const timerReceipt = { operation_id: timer.operation_id, idempotency_key: key, status: "applied", recorded_at: new Date(fixed).toISOString() };
+    const view = { timer_version: 2, started_at_millis: null, end_millis: fixed + 14_500, active: true, remaining_seconds: 15 };
+    assert.equal((await f.mobile("receipt", { ...timerReceipt, state_report: { ...view, proof: "unapproved" } })).status, 400);
+    assert.equal((await f.mobile("receipt", { ...timerReceipt, state_report: view })).status, 200);
+    assert.deepEqual((await f.tool("get", { namespace, operation_id: timer.operation_id })).state_report, view);
+    const id = crypto.randomUUID();
+    const points = await callSandboxTaskDraftTool("sandbox_get_points", { ...standard, idempotency_key: id }, options);
+    assert.equal((await (await f.mobile("claim", { software_timer_read: 1 })).json()).operation, null);
+    assert.equal((await (await f.mobile("claim", { software_wallet_read: 1 })).json()).operation.state_kind, "points");
+    const pointsReceipt = { ...timerReceipt, operation_id: points.operation_id, idempotency_key: id,
+        state_report: { balance: 56, balance_version: 2 } };
+    assert.equal((await f.mobile("receipt", pointsReceipt)).status, 200);
+    assert.equal((await f.mobile("receipt", pointsReceipt)).status, 200);
+    const observed = await f.tool("get", { namespace, operation_id: points.operation_id });
+    assert.equal(observed.state_report.balance, 56);
     f.sqlite.close();
 });

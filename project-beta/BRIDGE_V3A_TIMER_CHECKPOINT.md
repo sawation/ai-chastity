@@ -1,0 +1,11 @@
+# Bridge 3A software countdown
+
+The pure software debug configuration keeps the existing application, home screen and Room timer field. The new owner marker, revision and per-session extension quota are metadata on that same row. The home screen can start a timer or adopt an eligible existing deadline after explicit confirmation, and can stop an owned timer offline without pairing, a Bridge request or strict-mode approval. A previous active legacy-proof record prevents adoption and remote adjustment. Stopping an already owned timer leaves any proof metadata unchanged.
+
+The software capability boundary disables the original lock-linked proof scheduling and manual controls, emergency UI, legacy chat time effects and time-related shop and gambling screens. The software daily reset handles tasks without changing timer data or adding a time penalty. The normal app snapshot writer preserves the durable timer columns. Local clock operations write the deadline and its own metadata only. Original hardware build routing remains in its separate source/configuration path and was not exercised.
+
+The owner may separately enable foreground timer requests in the Bridge page. Request claim, stale end/revision checks, reauthorization and origin verification precede the transaction. Adjustments use an active deadline, allow at most one hour in either direction per request, cap the resulting remaining time at 24 hours, and cap accumulated positive changes to four hours per locally established timer. Cutting past zero sets the deadline to the execution instant. No active clock produces `no_active_timer`; Bridge cannot start, adopt or stop a timer by dispatching a local action. An adjustment crossing zero simply reaches zero remaining. The receipt stores previous/new deadline milliseconds, previous/new remaining seconds and the resulting revision. Room commits the change and outbox together.
+
+Only the local verification environment was used. The Android screen was compiled, and the authorizations, state reducers, D1 protocol and migrations have synthetic tests. Phone UI, cover install and hosted sandbox authentication still require verification. No APK is produced in this stage.
+
+[Worker and migration contract](bridge-v3a-sandbox/README.md)

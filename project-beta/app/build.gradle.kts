@@ -6,6 +6,8 @@ plugins {
 }
 
 val siwcPreview = providers.gradleProperty("siwcPreview").map(String::toBoolean).orElse(false)
+val bridgeSoftwareOnly = providers.gradleProperty("bridgeSoftwareOnly").map(String::toBoolean).orElse(false)
+check(!bridgeSoftwareOnly.get() || !siwcPreview.get()) { "Use the existing ProjectBeta debug package for the software-only build." }
 val privateD1Assets = providers.gradleProperty("privateD1Assets").orNull?.let(::file)
 
 android {
@@ -20,6 +22,16 @@ android {
         versionName = "0.1.3"
         manifestPlaceholders["launcherLabel"] = "@string/app_name"
         buildConfigField("boolean", "ENABLE_DEBUG_TOOLS", "false")
+        buildConfigField("boolean", "BRIDGE_SOFTWARE_RUNTIME", "false")
+    }
+
+    sourceSets.getByName("release").java.srcDir("src/hardware/java")
+    sourceSets.getByName("debug").apply {
+        java.srcDir(if (bridgeSoftwareOnly.get()) "src/software/java" else "src/hardware/java")
+        if (bridgeSoftwareOnly.get()) {
+            manifest.srcFile("src/software/AndroidManifest.xml")
+            res.srcDir("src/software/res")
+        }
     }
 
     if (privateD1Assets != null) {
@@ -36,6 +48,7 @@ android {
 
     buildTypes {
         debug {
+            buildConfigField("boolean", "BRIDGE_SOFTWARE_RUNTIME", bridgeSoftwareOnly.get().toString())
             buildConfigField("boolean", "ENABLE_DEBUG_TOOLS", "true")
             applicationIdSuffix = if (siwcPreview.get()) ".siwcpreview" else ".debug"
             if (siwcPreview.get()) manifestPlaceholders["launcherLabel"] = "Project Beta SIWC"

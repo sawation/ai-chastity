@@ -12,6 +12,7 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.Update
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.roulete.chastity.bridge.BridgeLocalBalanceSql
@@ -46,6 +47,12 @@ data class AppMetaEntity(
     val prejacFailures: Int,
     @ColumnInfo(defaultValue = "''") val chatPointsBudgetDay: String = "",
     @ColumnInfo(defaultValue = "0") val chatPointsBudgetUsed: Int = 0,
+    @ColumnInfo(defaultValue = "0") val bridgeSettlementEpoch: Long = 0,
+    @ColumnInfo(defaultValue = "0") val bridgeBalanceRevision: Long = 0,
+    @ColumnInfo(defaultValue = "0") val bridgeTimerRevision: Long = 0,
+    @ColumnInfo(defaultValue = "0") val bridgeTimerOwned: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val bridgeTimerPositiveSeconds: Int = 0,
+    val bridgeTimerStartedAtMillis: Long? = null,
 )
 
 @Entity(tableName = "missions")
@@ -63,6 +70,8 @@ data class MissionEntity(
     val bridgeDetails: String? = null,
     val bridgeSchedule: String? = null,
     val bridgeDueAt: String? = null,
+    @ColumnInfo(defaultValue = "0") val bridgeRevision: Int = 0,
+    @ColumnInfo(defaultValue = "0") val bridgeArchived: Boolean = false,
 )
 
 @Entity(tableName = "history_entries")
@@ -140,6 +149,54 @@ interface BetalockerDao {
     @Query("SELECT * FROM missions")
     fun getMissions(): List<MissionEntity>
 
+    @Query("SELECT * FROM missions WHERE missionSource='Custom' AND id NOT GLOB 'bridge-draft-*'")
+    fun getOriginalCustomMissions(): List<MissionEntity>
+
+    @Update
+    fun writeOriginalCustomMission(task: MissionEntity): Int
+
+    @Query("UPDATE app_meta SET bridgeSettlementEpoch=bridgeSettlementEpoch+1 WHERE id='state' AND bridgeSettlementEpoch=:epoch AND strictMode=0 AND proofCheckJson IS NULL")
+    fun advanceSoftwareTaskEpoch(epoch: Long): Int
+
+    @Query("SELECT * FROM missions WHERE id=:id LIMIT 1")
+    fun getMission(id: String): MissionEntity?
+
+    @Query("""
+        UPDATE missions SET completed=1,rewardClaimedDay=:day
+        WHERE id=:id AND id NOT GLOB 'bridge-draft-*' AND title=:title AND missionSource IN ('Custom','Template')
+          AND completed=0 AND validationStatus='Validated' AND rewardTokens=5 AND difficulty='Easy'
+          AND (rewardClaimedDay IS NULL OR rewardClaimedDay<>:day)
+    """)
+    fun completeSoftwareMission(id: String, title: String, day: String): Int
+
+    @Query("""
+        UPDATE app_meta SET betaTokens=:next,bridgeSettlementEpoch=bridgeSettlementEpoch+1,
+            bridgeBalanceRevision=bridgeBalanceRevision+1
+        WHERE id='state' AND betaTokens=:previous AND bridgeSettlementEpoch=:epoch AND bridgeBalanceRevision=:balanceRevision
+          AND strictMode=0 AND proofCheckJson IS NULL
+    """)
+    fun settleSoftwareMission(previous: Int, next: Int, epoch: Long, balanceRevision: Long): Int
+
+    @Query("""
+        UPDATE app_meta SET lockedUntilMillis=:newEnd,bridgeTimerOwned=1,bridgeTimerPositiveSeconds=:positiveSeconds,
+            bridgeTimerRevision=bridgeTimerRevision+1,bridgeSettlementEpoch=bridgeSettlementEpoch+1,bridgeTimerStartedAtMillis=:started
+        WHERE id='state' AND lockedUntilMillis=:oldEnd AND bridgeTimerRevision=:revision
+            AND bridgeSettlementEpoch=:epoch AND bridgeTimerOwned=:owned
+    """)
+    fun writeSoftwareTimer(oldEnd: Long, newEnd: Long, revision: Long, epoch: Long, owned: Boolean, positiveSeconds: Int, started: Long?): Int
+
+    @Query("""
+        SELECT receipt.* FROM bridge_draft_receipts AS receipt
+        JOIN token_transactions AS token ON token.id=receipt.operationId
+        WHERE receipt.sandboxDevice=:device AND (receipt.earnedPoints IS NOT NULL OR receipt.pointsDelta IS NOT NULL)
+        ORDER BY receipt.recordedAt DESC,receipt.operationId LIMIT 12
+    """)
+    fun getSoftwarePointReceipts(device: String): List<BridgeDraftReceipt>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM bridge_draft_receipts WHERE completionClaim=:claim)")
+    fun hasSoftwareMissionClaim(claim: String): Boolean
+
+
     @Query(BridgeLocalBalanceSql)
     fun getBridgeBalance(): Int?
 
@@ -148,6 +205,28 @@ interface BetalockerDao {
 
     @Query("SELECT * FROM missions WHERE id = :id AND id GLOB 'bridge-draft-*' AND missionSource='Custom' AND validationStatus='Draft' AND rewardTokens=0 AND difficulty IS NULL AND rewardClaimedDay IS NULL AND validationReason IS NULL")
     fun bridgeDraft(id: String): MissionEntity?
+
+    @Query("""
+        SELECT missions.title FROM missions JOIN bridge_draft_receipts AS creation ON creation.taskId=missions.id
+        WHERE missions.id=:taskId AND missions.id GLOB 'bridge-draft-*' AND missions.bridgeCategory IN ('study','exercise')
+          AND missions.missionSource='Custom' AND missions.validationStatus='Draft' AND missions.rewardTokens=0
+          AND creation.operationId=:operation AND creation.sandboxDevice=:device AND creation.reason IS NULL
+    """)
+    fun sandboxDraftTitle(taskId: String, operation: String, device: String): String?
+
+    @Query("""
+        UPDATE missions SET title=:title, bridgeCategory=:category, bridgeDetails=:details,
+            bridgeSchedule=:schedule, bridgeDueAt=:due, bridgeRevision=bridgeRevision+1, bridgeArchived=:archived
+        WHERE id=:id AND id GLOB 'bridge-draft-*' AND missionSource='Custom' AND validationStatus='Draft'
+          AND rewardTokens=0 AND completed=0 AND difficulty IS NULL
+          AND rewardClaimedDay IS NULL AND validationReason IS NULL AND bridgeCategory IS NOT NULL
+          AND bridgeArchived=0 AND bridgeRevision=:revision
+    """)
+    fun reviseSandboxDraft(id: String, revision: Int, title: String, category: String?, details: String?,
+        schedule: String?, due: String?, archived: Boolean): Int
+
+    @Query("UPDATE bridge_draft_receipts SET requestDigest=:digest WHERE operationId=:id AND requestDigest IS NULL")
+    fun freezeSandboxDraftIdentity(id: String, digest: String)
 
     @Query("SELECT * FROM bridge_draft_receipts WHERE operationId=:operation OR idempotencyKey=:key")
     fun bridgeDraftReceipts(operation: String, key: String): List<BridgeDraftReceipt>
@@ -277,6 +356,14 @@ interface BetalockerDao {
     fun clearTokenTransactions()
 }
 
+internal class SoftwareDatabaseRequired : IllegalStateException(
+    "此数据库含纯软件结算，当前构建未打开它。请使用兼容的纯软件构建。",
+)
+
+internal fun requireCompatibleSoftwareDatabase(softwareBuild: Boolean, writeEpoch: Long) {
+    if (!softwareBuild && writeEpoch > 0) throw SoftwareDatabaseRequired()
+}
+
 @Database(
     entities = [
         AppMetaEntity::class,
@@ -293,7 +380,7 @@ interface BetalockerDao {
         ExpressionPreferenceEntity::class,
         BridgeDraftReceipt::class,
     ],
-    version = 12,
+    version = 18,
     exportSchema = false,
 )
 abstract class BetalockerDatabase : RoomDatabase() {
@@ -357,6 +444,65 @@ abstract class BetalockerDatabase : RoomDatabase() {
             }
         }
 
+        private val reviseSandboxTaskDrafts = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE missions ADD COLUMN bridgeRevision INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE missions ADD COLUMN bridgeArchived INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN requestDigest TEXT")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN outcome TEXT")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN reason TEXT")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN taskRevision INTEGER")
+            }
+        }
+
+        private val addSoftwareSettlements = object : Migration(13, 14) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE app_meta ADD COLUMN bridgeSettlementEpoch INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN completionClaim TEXT")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN earnedPoints INTEGER")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_bridge_draft_receipts_completionClaim ON bridge_draft_receipts (completionClaim)")
+            }
+        }
+
+        private val addSoftwarePointAdjustments = object : Migration(14, 15) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE app_meta ADD COLUMN bridgeBalanceRevision INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN pointsDelta INTEGER")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN balanceVersion INTEGER")
+            }
+        }
+
+        private val addSoftwareTimer = object : Migration(15, 16) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE app_meta ADD COLUMN bridgeTimerRevision INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_meta ADD COLUMN bridgeTimerOwned INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_meta ADD COLUMN bridgeTimerPositiveSeconds INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN timerVersion INTEGER")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN timerBeforeEndMillis INTEGER")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN timerAfterEndMillis INTEGER")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN timerBeforeRemainingSeconds INTEGER")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN timerAfterRemainingSeconds INTEGER")
+            }
+        }
+
+        private val addSoftwareTaskReports = object : Migration(16, 17) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN taskReportJson TEXT")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN taskReportSharesText INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        private val addSoftwareStateReports = object : Migration(17, 18) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE app_meta ADD COLUMN bridgeTimerStartedAtMillis INTEGER")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN stateReportJson TEXT")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN stateReportType TEXT")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN balanceBefore INTEGER")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN balanceAfter INTEGER")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN softwareEntryReason TEXT")
+            }
+        }
+
         fun get(context: Context): BetalockerDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -368,8 +514,16 @@ abstract class BetalockerDatabase : RoomDatabase() {
                         addChatPoints, addChatMemory, addMemorySuggestions, addExpressionFeedback,
                         addExpressionLibrary, addExpressionPreferenceScene,
                         addOriginalLegacyMessageId,
-                        addChatReplyVersions, addOwnedChatContext, addBridgeDraftReceipts, addSandboxTaskDrafts,
+                        addChatReplyVersions, addOwnedChatContext, addBridgeDraftReceipts, addSandboxTaskDrafts, reviseSandboxTaskDrafts, addSoftwareSettlements, addSoftwarePointAdjustments, addSoftwareTimer, addSoftwareTaskReports, addSoftwareStateReports,
                     )
+                    .addCallback(object : RoomDatabase.Callback() {
+                        override fun onOpen(db: SupportSQLiteDatabase) {
+                            if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME) return
+                            val epoch = db.query("SELECT bridgeSettlementEpoch FROM app_meta WHERE id='state' LIMIT 1")
+                                .use { if (it.moveToFirst()) it.getLong(0) else 0L }
+                            requireCompatibleSoftwareDatabase(false, epoch)
+                        }
+                    })
                     .allowMainThreadQueries()
                     .build()
                     .also { instance = it }

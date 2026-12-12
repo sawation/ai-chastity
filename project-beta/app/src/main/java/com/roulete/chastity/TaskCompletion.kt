@@ -10,7 +10,7 @@ internal fun AppState.toggleTask(
     today: String = LocalDate.now(ZoneId.systemDefault()).toString(),
     now: () -> Long = System::currentTimeMillis,
 ): AppState {
-    if (task.isBridgeDraft || task.completed == checked) return this
+    if (task.isBridgeDraft || task.bridgeArchived || task.completed == checked) return this
     val canClaimReward = checked &&
         task.rewardClaimedDay != today &&
         task.validationStatus == MissionValidationStatus.Validated &&
