@@ -26,6 +26,8 @@ internal fun bridgeV3aOfflineCheck(context: Context): String {
     var now = Instant.now()
     var replay: FixtureRequest? = null
     var applied: FixtureReceipt? = null
+    val draft = BridgeDraftRequest(BridgeDraftNamespace, UUID.randomUUID(), UUID.randomUUID(),
+        "拉伸练习", now, now.plusSeconds(60))
     fun request(revision: Long, task: FixtureTask = FixtureTask.Study) = FixtureRequest(
         FixtureNamespace, UUID.randomUUID(), UUID.randomUUID(), task, now, now.plusSeconds(7_200), revision,
     )
@@ -50,6 +52,18 @@ internal fun bridgeV3aOfflineCheck(context: Context): String {
             check(preview.isFresh(29_999L) && !preview.isFresh(30_000L))
             denied.revoke()
             check(denied.read<Unit>(ticket) { error("revoked read must not reach Room") } == null)
+            val writer = BridgeTaskDraftWriter(RoomBridgeDraftRows(room)) { now }
+            check(writer.create(draft) { false }.status == BridgeDraftStatus.Denied)
+            val saved = writer.create(draft) { true }
+            check(saved.status == BridgeDraftStatus.Saved && saved.task?.rewardTokens == 0)
+            check(seed.tasks.publishBridgeDraft(saved).size == seed.tasks.size + 1)
+            // Emulate the old UI snapshot saver after the authoritative draft commit.
+            room.runInTransaction {
+                dao.clearLegacyMissions()
+                dao.insertMissions(seed.tasks.map { it.toEntity() })
+            }
+            check(dao.getMissions().any { it.id == saved.task?.id })
+            check(dao.getBridgeBalance() == 100 && dao.getTokenTransactions().isEmpty())
             val fixture = room.fixture({ now }, zone)
             check(fixture.listTasks(FixtureNamespace, completed = false).map { it.id }.toSet() ==
                 FixtureTask.entries.map { it.id }.toSet())
@@ -67,6 +81,9 @@ internal fun bridgeV3aOfflineCheck(context: Context): String {
         }
         withFixtureRoom(context, scratch) { room ->
             val fixture = room.fixture({ now }, zone)
+            val repeatedDraft = BridgeTaskDraftWriter(RoomBridgeDraftRows(room)) { now }.create(draft) { true }
+            check(repeatedDraft.status == BridgeDraftStatus.Saved && repeatedDraft.task?.title == "拉伸练习")
+            check(room.dao().getMissions().count { it.id == repeatedDraft.task?.id } == 1)
             val receipt = checkNotNull(applied)
             check(receipt in fixture.pending())
             check(fixture.complete(checkNotNull(replay)) { error("replay must not request approval") } == receipt)
@@ -79,7 +96,7 @@ internal fun bridgeV3aOfflineCheck(context: Context): String {
             check(nextDay.status == FixtureStatus.Applied && nextDay.after == 110)
             check(fixture.listPointTransactions(FixtureNamespace).map { it.delta } == listOf(5, 5))
         }
-        return "V3A 离线 Room 自检通过：本地只读投影、任务隔离、合成任务 +5、回执重开及每日去重。"
+        return "V3A 离线 Room 自检通过：现有任务表草稿、旧快照保护、回执重开与合成结算。"
     } finally {
         SQLiteDatabase.deleteDatabase(scratch)
     }

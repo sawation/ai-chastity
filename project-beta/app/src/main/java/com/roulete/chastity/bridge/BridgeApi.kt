@@ -28,6 +28,11 @@ internal interface BridgePeer {
     suspend fun revoke(auth: BridgePairing)
 }
 
+internal interface BridgeSandboxDraftPeer {
+    suspend fun claimSandboxDraft(auth: BridgePairing, device: UUID): BridgeDraftRequest?
+    suspend fun acknowledgeSandboxDraft(auth: BridgePairing, receipt: BridgeDraftReceipt)
+}
+
 private class BridgeAuthorityException : IOException()
 
 internal class BridgeApi(
@@ -35,7 +40,7 @@ internal class BridgeApi(
     private val meter: BridgeTrafficMeter? = null,
     private val now: () -> Instant = Instant::now,
     private val foreground: () -> Boolean,
-) : BridgePeer {
+) : BridgePeer, BridgeSandboxDraftPeer {
     private val http = client.newBuilder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .cookieJar(CookieJar.NO_COOKIES).cache(null).callTimeout(12, TimeUnit.SECONDS)
         .addNetworkInterceptor { chain ->
@@ -94,6 +99,38 @@ internal class BridgeApi(
     override suspend fun revoke(auth: BridgePairing) {
         val response = device(auth, "revoke")
         parse { check(response.get("revoked") == true) }
+    }
+
+    override suspend fun claimSandboxDraft(auth: BridgePairing, device: UUID): BridgeDraftRequest? {
+        val response = sandboxDraft(auth, "claim", JSONObject())
+        return parse {
+            when (val operation = response.get("operation")) {
+                JSONObject.NULL -> null
+                is JSONObject -> operation.run {
+                    check(keys().asSequence().toSet() == setOf("namespace", "operation_id", "idempotency_key",
+                        "type", "status", "created_at", "expires_at", "title", "details", "category", "schedule", "due_at"))
+                    check(get("type") == "create_task_draft" && get("status") == "processing")
+                    val fields = BridgeSandboxDraft(device, string("category"), string("details"), string("schedule"),
+                        if (isNull("due_at")) null else time("due_at"))
+                    BridgeDraftRequest(string("namespace"), uuid("operation_id"), uuid("idempotency_key"),
+                        string("title"), time("created_at"), time("expires_at"), fields).also { check(it.validPayload()) }
+                }
+                else -> error("invalid draft envelope")
+            }
+        }
+    }
+
+    override suspend fun acknowledgeSandboxDraft(auth: BridgePairing, receipt: BridgeDraftReceipt) {
+        val input = JSONObject().put("operation_id", receipt.operationId)
+            .put("idempotency_key", receipt.idempotencyKey).put("status", "applied")
+            .put("recorded_at", Instant.ofEpochMilli(receipt.recordedAt).toString())
+        val response = sandboxDraft(auth, "receipt", input)
+        parse(response) { check(string("operation_id") == receipt.operationId && string("status") == "applied") }
+    }
+
+    private suspend fun sandboxDraft(auth: BridgePairing, action: String, body: JSONObject): JSONObject {
+        if (auth.origin.value != BridgeSandboxOrigin) throw BridgeException(BridgeIssue.OriginPinned)
+        return required(auth.origin, auth.siteToken, auth.deviceToken, listOf("task-drafts", action), "POST", body, setOf(200))
     }
 
     private suspend fun device(auth: BridgePairing, path: String, body: JSONObject = JSONObject(), success: Set<Int> = setOf(200)) =

@@ -1,6 +1,14 @@
 package com.roulete.chastity
 
 import com.roulete.chastity.bridge.BridgeSimulatorDialog
+import com.roulete.chastity.bridge.BridgeDraftRequest
+import com.roulete.chastity.bridge.BridgeDraftResult
+import com.roulete.chastity.bridge.BridgeDraftStatus
+import com.roulete.chastity.bridge.BridgeTaskDraftWriter
+import com.roulete.chastity.bridge.RoomBridgeDraftRows
+import com.roulete.chastity.bridge.isBridgeDraft
+import com.roulete.chastity.bridge.legacyMissions
+import com.roulete.chastity.bridge.publishBridgeDraft
 import androidx.annotation.DrawableRes
 import android.content.Context
 import android.graphics.Bitmap
@@ -246,6 +254,10 @@ internal data class DailyTask(
     val difficulty: MissionDifficulty? = null,
     val validationReason: String? = null,
     val missionSource: MissionSource = MissionSource.Custom,
+    val bridgeCategory: String? = null,
+    val bridgeDetails: String? = null,
+    val bridgeSchedule: String? = null,
+    val bridgeDueAt: String? = null,
 )
 
 internal data class HistoryEntry(
@@ -639,7 +651,7 @@ private fun RouleteApp() {
     var tutorialStep by remember { mutableStateOf(0) }
     val tutorialBounds = remember { mutableStateMapOf<TutorialTarget, Rect>() }
     val strictActive = state.strictMode
-    val rejectedMissionBlock = state.tasks.any { it.validationStatus == MissionValidationStatus.Rejected }
+    val rejectedMissionBlock = state.tasks.legacyMissions().any { it.validationStatus == MissionValidationStatus.Rejected }
 
     fun startProofCheck() {
         val now = System.currentTimeMillis()
@@ -739,7 +751,7 @@ private fun RouleteApp() {
 
     fun validateMissions() {
         if (missionValidationBusy) return
-        val draftTasks = state.tasks.filter { it.validationStatus == MissionValidationStatus.Draft }
+        val draftTasks = state.tasks.legacyMissions().filter { it.validationStatus == MissionValidationStatus.Draft }
         if (draftTasks.isEmpty()) {
             val validated = state.tasks.count { it.validationStatus == MissionValidationStatus.Validated }
             missionValidationStatus = "$validated/${state.tasks.size} 个任务已经校验过。被拒绝的先改掉再试。"
@@ -1009,17 +1021,18 @@ private fun RouleteApp() {
                             onValidateMissions = { validateMissions() },
                             onAdd = { title -> if (!strictActive) state = state.addTask(title) },
                             onEdit = { task, title ->
-                                if (!strictActive && task.missionSource != MissionSource.Daily) {
+                                if (!strictActive && !task.isBridgeDraft && task.missionSource != MissionSource.Daily) {
                                     state = state.editTask(task, title)
                                 }
                             },
                             onDelete = { task ->
-                                if (!strictActive && task.missionSource != MissionSource.Daily) {
+                                if (!strictActive && !task.isBridgeDraft && task.missionSource != MissionSource.Daily) {
                                     state = state.copy(tasks = state.tasks.filterNot { it.id == task.id })
                                 }
                             },
                             onTaskChecked = { task, checked -> state = state.toggleTask(task, checked) },
                             onAskProof = { task, shots ->
+                                if (task.isBridgeDraft) return@TasksScreen
                                 if (!state.canAskAi()) {
                                     missionValidationStatus = state.aiMissingMessage()
                                     return@TasksScreen
@@ -1163,6 +1176,13 @@ private fun RouleteApp() {
                             onTourTargetBounds = { target, bounds -> tutorialBounds[target] = bounds },
                             onOpenCharacter = { showRuriko = true },
                             onOpenChatMemory = { showChatMemory = true },
+                            onCreateBridgeDraft = { request, permitted ->
+                                val result = AppStore.createBridgeDraft(context, request) { permitted() && !state.strictMode }
+                                val updated = state.tasks.publishBridgeDraft(result)
+                                if (updated !== state.tasks) state = state.copy(tasks = updated)
+                                result
+                            },
+                            onOpenTasks = { selected = Screen.Tasks },
                         )
                         Screen.History -> HistoryScreen(state.history)
                         Screen.Shop -> ShopScreen(
@@ -2063,16 +2083,25 @@ private fun TasksScreen(
                                         Text("${task.rewardTokens}", color = Gold, fontSize = 13.sp)
                                     }
                                 }
+                                if (task.isBridgeDraft && task.bridgeCategory != null) {
+                                    val category = if (task.bridgeCategory == "study") "学习" else "运动"
+                                    val schedule = if (task.bridgeSchedule == "daily") "每日" else "一次性"
+                                    Text("$category · $schedule", color = Muted, fontSize = 11.sp)
+                                    task.bridgeDetails?.takeIf { it.isNotBlank() }?.let { Text(it, color = Muted, fontSize = 12.sp) }
+                                    task.bridgeDueAt?.let { Text("截止 $it", color = Muted, fontSize = 11.sp) }
+                                }
                                 task.validationReason?.let {
                                     Text(it, color = Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
-                            if (task.missionSource == MissionSource.Custom) {
+                            if (task.isBridgeDraft) {
+                                Text(if (task.bridgeCategory == null) "本机草稿" else "沙盒草稿", color = Muted, fontSize = 11.sp)
+                            } else if (task.missionSource == MissionSource.Custom) {
                                 IconButton(onClick = { editorTask = task }, enabled = !strictActive) {
                                     Icon(Icons.Filled.Edit, contentDescription = "修改")
                                 }
                             }
-                            if (!task.completed && task.validationStatus == MissionValidationStatus.Validated) {
+                            if (!task.isBridgeDraft && !task.completed && task.validationStatus == MissionValidationStatus.Validated) {
                                 TextButton(onClick = {
                                     proofShots.clear()
                                     proofTask = task
@@ -3413,6 +3442,8 @@ private fun SettingsScreen(
     onTourTargetBounds: (TutorialTarget, Rect) -> Unit,
     onOpenCharacter: () -> Unit,
     onOpenChatMemory: () -> Unit,
+    onCreateBridgeDraft: (BridgeDraftRequest, () -> Boolean) -> BridgeDraftResult,
+    onOpenTasks: () -> Unit,
 ) {
     var showBridgeSimulator by remember { mutableStateOf(false) }
     var showApiDialog by remember { mutableStateOf(false) }
@@ -3693,7 +3724,7 @@ private fun SettingsScreen(
         }
     }
 
-    if (showBridgeSimulator) BridgeSimulatorDialog { showBridgeSimulator = false }
+    if (showBridgeSimulator) BridgeSimulatorDialog(onCreateBridgeDraft, onOpenTasks) { showBridgeSimulator = false }
 
     if (showApiDialog) {
         var draftKey by remember { mutableStateOf(state.geminiApiKey) }
@@ -4573,7 +4604,7 @@ private fun AppState.withDailyReset(): AppState {
     val today = todayKey()
     if (lastResetDay == today) return this
 
-    val incompleteValidated = tasks.count { task ->
+    val incompleteValidated = tasks.legacyMissions().count { task ->
         !task.completed && task.validationStatus == MissionValidationStatus.Validated
     }
     val penaltyMinutes = incompleteValidated * 10
@@ -4591,6 +4622,7 @@ private fun AppState.withDailyReset(): AppState {
 
     val resetTasks = tasks.map { task ->
         when {
+            task.isBridgeDraft -> task
             task.completed -> task.copy(
                 completed = false,
                 rewardClaimedDay = null,
@@ -4662,7 +4694,7 @@ private fun AppState.applyMissionValidation(results: List<MissionValidationResul
     val updated = tasks.map { task ->
         val result = byId[task.id]
         when {
-            result == null -> task
+            task.isBridgeDraft || result == null -> task
             result.valid && result.difficulty != null -> task.copy(
                 rewardTokens = result.difficulty.tokens,
                 validationStatus = MissionValidationStatus.Validated,
@@ -5480,8 +5512,8 @@ internal object AppStore {
         val dao = database.dao()
         database.runInTransaction {
             dao.insertMeta(state.toMetaEntity())
-            dao.clearMissions()
-            dao.insertMissions(state.tasks.map { it.toEntity() })
+            dao.clearLegacyMissions()
+            dao.insertMissions(state.tasks.legacyMissions().map { it.toEntity() })
             dao.clearHistory()
             dao.insertHistory(state.history.take(150).map { it.toEntity() })
             dao.clearProofLogs()
@@ -5502,6 +5534,13 @@ internal object AppStore {
             .putString(ProofSubjectKey, state.proofSubject)
             .putString(StateKey, retained)
             .apply()
+    }
+
+    fun createBridgeDraft(context: Context, request: BridgeDraftRequest, permitted: () -> Boolean): BridgeDraftResult {
+        check(android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+        if (!permitted()) return BridgeDraftResult(BridgeDraftStatus.Denied)
+        val database = BetalockerDatabase.get(context)
+        return BridgeTaskDraftWriter(RoomBridgeDraftRows(database)).create(request, permitted)
     }
 
     private fun seedState(): AppState = AppState(
@@ -5669,7 +5708,7 @@ private fun AppState.toLegacyJson(): String = JSONObject().apply {
     put(
         "tasks",
         JSONArray().apply {
-            tasks.forEach { task ->
+            tasks.legacyMissions().forEach { task ->
                 val taskJson = JSONObject()
                     .put("id", task.id)
                     .put("title", task.title)
@@ -5784,6 +5823,10 @@ internal fun DailyTask.toEntity(): MissionEntity =
         difficulty = difficulty?.name,
         validationReason = validationReason,
         missionSource = missionSource.name,
+        bridgeCategory = bridgeCategory,
+        bridgeDetails = bridgeDetails,
+        bridgeSchedule = bridgeSchedule,
+        bridgeDueAt = bridgeDueAt,
     )
 
 internal fun MissionEntity.toDailyTask(): DailyTask =
@@ -5797,6 +5840,10 @@ internal fun MissionEntity.toDailyTask(): DailyTask =
         difficulty = difficulty?.let { runCatching { MissionDifficulty.valueOf(it) }.getOrNull() },
         validationReason = validationReason,
         missionSource = runCatching { MissionSource.valueOf(missionSource) }.getOrDefault(MissionSource.Custom),
+        bridgeCategory = bridgeCategory,
+        bridgeDetails = bridgeDetails,
+        bridgeSchedule = bridgeSchedule,
+        bridgeDueAt = bridgeDueAt,
     )
 
 internal fun HistoryEntry.toEntity(): HistoryEntity =

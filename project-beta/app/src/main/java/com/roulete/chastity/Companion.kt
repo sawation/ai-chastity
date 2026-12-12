@@ -1,5 +1,8 @@
 package com.roulete.chastity
 
+import com.roulete.chastity.bridge.isBridgeDraft
+import com.roulete.chastity.bridge.legacyMissions
+
 import android.content.Context
 import android.graphics.Bitmap
 import org.json.JSONArray
@@ -167,7 +170,7 @@ private fun AppState.applyActions(context: Context, actions: JSONArray, now: Lon
             }
             "cancel_task" -> {
                 val id = action.optString("id")
-                val task = next.tasks.firstOrNull { it.id == id } ?: continue
+                val task = next.tasks.firstOrNull { it.id == id && !it.isBridgeDraft } ?: continue
                 next = next.copy(tasks = next.tasks.filterNot { it.id == id })
                 notes += "她取消了任务：${task.title}"
             }
@@ -336,11 +339,12 @@ internal fun chatPrompt(
     now: Long = System.currentTimeMillis(),
 ): String {
     val pack = RurikoStore.snapshot(context)
-    val routed = RurikoLogic.route(userText, state.tasks.count { !it.completed }, RurikoLogic.hasActivePunishment(pack.memoryTasks))
+    val visibleLegacyTasks = state.tasks.legacyMissions()
+    val routed = RurikoLogic.route(userText, visibleLegacyTasks.count { !it.completed }, RurikoLogic.hasActivePunishment(pack.memoryTasks))
     val persona = RurikoLogic.assemble(pack, routed)
     val remaining = max(0L, state.lockedUntilMillis - now) / 60_000L
     val openTasks = JSONArray().apply {
-        state.tasks.filterNot { it.completed }.forEach { task ->
+        visibleLegacyTasks.filterNot { it.completed }.forEach { task ->
             put(
                 JSONObject()
                     .put("id", task.id)
@@ -351,7 +355,7 @@ internal fun chatPrompt(
         }
     }
     val doneTasks = JSONArray().apply {
-        state.tasks.filter { it.completed }.take(12).forEach { task ->
+        visibleLegacyTasks.filter { it.completed }.take(12).forEach { task ->
             put(JSONObject().put("id", task.id).put("title", task.title))
         }
     }

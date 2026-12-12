@@ -17,6 +17,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import com.roulete.chastity.bridge.BridgeLocalBalanceSql
 import com.roulete.chastity.bridge.BridgeLocalTasksSql
 import com.roulete.chastity.bridge.BridgeTaskExcerpt
+import com.roulete.chastity.bridge.BridgeDraftReceipt
+import com.roulete.chastity.bridge.ClearLegacyMissionsSql
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "app_meta")
@@ -57,6 +59,10 @@ data class MissionEntity(
     val difficulty: String?,
     val validationReason: String?,
     val missionSource: String,
+    val bridgeCategory: String? = null,
+    val bridgeDetails: String? = null,
+    val bridgeSchedule: String? = null,
+    val bridgeDueAt: String? = null,
 )
 
 @Entity(tableName = "history_entries")
@@ -139,6 +145,25 @@ interface BetalockerDao {
 
     @Query(BridgeLocalTasksSql)
     fun getBridgeTaskExcerpts(titles: List<String>): List<BridgeTaskExcerpt>
+
+    @Query("SELECT * FROM missions WHERE id = :id AND id GLOB 'bridge-draft-*' AND missionSource='Custom' AND validationStatus='Draft' AND rewardTokens=0 AND difficulty IS NULL AND rewardClaimedDay IS NULL AND validationReason IS NULL")
+    fun bridgeDraft(id: String): MissionEntity?
+
+    @Query("SELECT * FROM bridge_draft_receipts WHERE operationId=:operation OR idempotencyKey=:key")
+    fun bridgeDraftReceipts(operation: String, key: String): List<BridgeDraftReceipt>
+
+    @Query("SELECT * FROM bridge_draft_receipts WHERE sandboxDevice = :device AND deliveredAt IS NULL ORDER BY recordedAt, operationId")
+    fun pendingBridgeDraftReceipts(device: String): List<BridgeDraftReceipt>
+
+    @Query("UPDATE bridge_draft_receipts SET deliveredAt = :at WHERE operationId = :id AND sandboxDevice = :device AND deliveredAt IS NULL")
+    fun acknowledgeBridgeDraftReceipt(id: String, device: String, at: Long)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    fun insertBridgeDraft(task: MissionEntity)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    fun insertBridgeDraftReceipt(receipt: BridgeDraftReceipt)
+
 
     @Query("SELECT * FROM history_entries ORDER BY timestampMillis DESC")
     fun getHistory(): List<HistoryEntity>
@@ -239,8 +264,8 @@ interface BetalockerDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun insertTokenTransactions(transactions: List<TokenTransactionEntity>)
 
-    @Query("DELETE FROM missions")
-    fun clearMissions()
+    @Query(ClearLegacyMissionsSql)
+    fun clearLegacyMissions()
 
     @Query("DELETE FROM history_entries")
     fun clearHistory()
@@ -266,8 +291,9 @@ interface BetalockerDao {
         ExpressionFeedbackEntity::class,
         ExpressionLabelEntity::class,
         ExpressionPreferenceEntity::class,
+        BridgeDraftReceipt::class,
     ],
-    version = 10,
+    version = 12,
     exportSchema = false,
 )
 abstract class BetalockerDatabase : RoomDatabase() {
@@ -307,6 +333,30 @@ abstract class BetalockerDatabase : RoomDatabase() {
             }
         }
 
+        private val addBridgeDraftReceipts = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS bridge_draft_receipts (
+                        operationId TEXT NOT NULL PRIMARY KEY, idempotencyKey TEXT NOT NULL,
+                        title TEXT NOT NULL, taskId TEXT NOT NULL, issuedAt TEXT NOT NULL,
+                        expiresAt TEXT NOT NULL, recordedAt INTEGER NOT NULL
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_bridge_draft_receipts_idempotencyKey ON bridge_draft_receipts (idempotencyKey)")
+            }
+        }
+
+        private val addSandboxTaskDrafts = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE missions ADD COLUMN bridgeCategory TEXT")
+                db.execSQL("ALTER TABLE missions ADD COLUMN bridgeDetails TEXT")
+                db.execSQL("ALTER TABLE missions ADD COLUMN bridgeSchedule TEXT")
+                db.execSQL("ALTER TABLE missions ADD COLUMN bridgeDueAt TEXT")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN sandboxDevice TEXT")
+                db.execSQL("ALTER TABLE bridge_draft_receipts ADD COLUMN deliveredAt INTEGER")
+            }
+        }
+
         fun get(context: Context): BetalockerDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -318,7 +368,7 @@ abstract class BetalockerDatabase : RoomDatabase() {
                         addChatPoints, addChatMemory, addMemorySuggestions, addExpressionFeedback,
                         addExpressionLibrary, addExpressionPreferenceScene,
                         addOriginalLegacyMessageId,
-                        addChatReplyVersions, addOwnedChatContext,
+                        addChatReplyVersions, addOwnedChatContext, addBridgeDraftReceipts, addSandboxTaskDrafts,
                     )
                     .allowMainThreadQueries()
                     .build()

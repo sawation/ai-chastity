@@ -21,6 +21,7 @@ internal enum class BridgeIssue(val label: String) {
     Storage("本机模拟仓库无法打开，请退出测试页后重试。"),
     CredentialStore("本机安全储存不可用。模拟点数和回执仍保留。"),
     Foreground("测试页离开前台，同步已暂停。"),
+    Disabled("请先在 Bridge 页面开启测试站连接。"),
     BackgroundDisabled("后台授权已关闭，本次同步停止。"),
     Interrupted("本次同步已取消，已写入的回执保留。"),
     Schedule("系统无法安排后台模拟同步。请重试或使用手动同步。"),

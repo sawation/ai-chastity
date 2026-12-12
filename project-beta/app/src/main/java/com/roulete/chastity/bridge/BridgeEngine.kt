@@ -179,6 +179,52 @@ internal class BridgeEngine(
         acknowledge(auth, recorded, permitted)
     }
 
+    suspend fun claimSandboxDraft(
+        permitted: () -> Boolean,
+        pending: (UUID) -> List<BridgeDraftReceipt>,
+        delivered: (UUID, BridgeDraftReceipt, Long) -> Unit,
+        claim: Boolean = true,
+    ): BridgeDraftRequest? = serial.withLock {
+        sandboxAction(permitted) { auth, device ->
+            val networkAllowed = { permitted() && ledger.enabled() && auth.expires > now() }
+            val draftPeer = peer as? BridgeSandboxDraftPeer ?: throw BridgeException(BridgeIssue.Protocol)
+            pending(device).forEach { local ->
+                check(local.sandboxDevice == device.toString())
+                outbound(networkAllowed) { draftPeer.acknowledgeSandboxDraft(auth, local) }
+                delivered(device, local, now().toEpochMilli())
+            }
+            if (claim) outbound(networkAllowed) { draftPeer.claimSandboxDraft(auth, device) } else null
+        }
+    }
+
+    suspend fun confirmSandboxDraft(
+        draft: BridgeDraftRequest,
+        permitted: () -> Boolean,
+        commit: suspend (BridgeDraftRequest, () -> Boolean) -> BridgeDraftResult,
+    ): BridgeDraftResult = serial.withLock {
+        sandboxAction(permitted) { auth, device ->
+            if (draft.sandbox?.device != device || !draft.validPayload()) throw BridgeException(BridgeIssue.Protocol)
+            commit(draft) { permitted() && foreground() && ledger.enabled() && auth.expires > now() }
+        }
+    }
+
+    private suspend fun <T> sandboxAction(
+        permitted: () -> Boolean,
+        action: suspend (BridgePairing, UUID) -> T,
+    ): T {
+        val auth = grant()
+        if (!permitted()) throw BridgeException(BridgeIssue.Foreground)
+        if (!ledger.enabled()) throw BridgeException(BridgeIssue.Disabled)
+        if (auth.origin.value != BridgeSandboxOrigin) throw BridgeException(BridgeIssue.OriginPinned)
+        return try {
+            action(auth, ledger.state().id)
+        } catch (blocked: BridgeException) {
+            blocked.retryAt?.let(ledger::deferNetworkUntil)
+            if (blocked.issue == BridgeIssue.Authorization || blocked.issue == BridgeIssue.Expired) stopOnIssue(blocked.issue)
+            throw blocked
+        }
+    }
+
     suspend fun lookup(id: UUID): BridgeView = serial.withLock {
         runAction {
             val auth = grant()

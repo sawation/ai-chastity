@@ -62,7 +62,21 @@ private enum class BridgeConfirm(val title: String, val help: String) {
 }
 
 @Composable
-internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
+internal fun BridgeSimulatorDialog(
+    onCreateDraft: (BridgeDraftRequest, () -> Boolean) -> BridgeDraftResult,
+    onOpenTasks: () -> Unit,
+    onClose: () -> Unit,
+) {
+    var showDraft by remember { mutableStateOf(false) }
+    if (showDraft) {
+        BridgeDraftDialog(onCreateDraft, onOpenTasks) { showDraft = false }
+        return
+    }
+    var showSandboxDraft by remember { mutableStateOf(false) }
+    if (showSandboxDraft) {
+        BridgeSandboxDraftDialog(onCreateDraft, onOpenTasks) { showSandboxDraft = false }
+        return
+    }
     var showLocalRead by remember { mutableStateOf(false) }
     if (showLocalRead) {
         BridgeLocalReadDialog(onClose = { showLocalRead = false })
@@ -530,6 +544,15 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                             command?.cancel()
                             showLocalRead = true
                         }) { Text("本机只读预览") }
+                        TextButton(enabled = active && !checkingFixture, onClick = {
+                            page.pause()
+                            command?.cancel()
+                            showDraft = true
+                        }) { Text("添加普通任务草稿") }
+                        TextButton(enabled = active && command == null, onClick = {
+                            page.pause()
+                            showSandboxDraft = true
+                        }) { Text("沙盒任务与回执") }
                         TextButton(enabled = active && !checkingFixture, onClick = {
                             checkingFixture = true
                             scope.launch {
