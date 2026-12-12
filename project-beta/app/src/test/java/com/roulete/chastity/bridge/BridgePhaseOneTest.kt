@@ -736,6 +736,45 @@ class BridgePhaseOneTest {
     private fun engine(ledger: BridgeLedger, vault: MemoryVault, peer: SimulatedPeer, foreground: () -> Boolean) =
         BridgeEngine(ledger, vault, peer, foreground, now = { clock })
 
+    @Test fun explicitPageForegroundServiceAndWorkerReachSameBusinessGate() = runBlocking {
+        JdbcBridgeSql(files.newFile()).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize() }
+            val simulated = SimulatedPeer()
+            val peer = object : BridgePeer by simulated, BridgeSandboxDraftPeer by BridgeApi(foreground = { false }) {}
+            val vault = MemoryVault()
+            var calls = 0
+            var stop = false
+            val business = object : BridgeBusiness {
+                override suspend fun exchange(device: UUID, generation: String, auto: Boolean, claim: Boolean, gate: () -> Boolean,
+                    claimNext: suspend (Set<BusinessScope>) -> BridgeDraftRequest?,
+                    send: suspend (BridgeDraftReceipt, () -> Boolean) -> Unit): BridgeDraftRequest? {
+                    assertEquals(ledger.businessPair(),generation)
+                    assertTrue(auto && claim && gate())
+                    if (stop) ledger.disableBackground()
+                    if (gate()) calls++
+                    return null
+                }
+            }
+            val engine = BridgeEngine(ledger,vault,peer,{true},{clock},business = business)
+            engine.pair(origin,demoSite,code)
+            engine.allowConnection(true)
+            engine.syncOnce(explicit = true)
+            engine.syncOnce(pageResumed = { true })
+            assertEquals(2,calls)
+            for (mode in listOf(BridgeMode.Live,BridgeMode.Balanced,BridgeMode.Saving)) {
+                engine.configure(BridgeSyncSettings(mode))
+                if (mode.usesService) engine.authorizeLive()
+                assertEquals(BridgeBackgroundResult.Completed,engine.syncInBackground(ledger.background().lease!!))
+            }
+            assertEquals(5,calls)
+            stop = true
+            assertEquals(BridgeBackgroundResult.Stopped,engine.syncInBackground(ledger.background().lease!!))
+            simulated.authDenied = true
+            assertEquals(BridgeIssue.Authorization,engine.syncOnce(explicit = true).issue)
+            assertEquals(5,calls)
+        }
+    }
+
     private class MemoryVault : BridgeVault {
         private var data: BridgePairing? = null
         var failSave = false

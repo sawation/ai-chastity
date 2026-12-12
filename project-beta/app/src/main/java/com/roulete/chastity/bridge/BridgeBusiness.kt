@@ -60,17 +60,20 @@ internal fun automaticEvidence(request: BridgeDraftRequest, tasks: List<DailyTas
     return true
 }
 
-internal class AndroidBridgeBusiness(private val context: Context) : BridgeBusiness {
-    private val db get() = BetalockerDatabase.get(context)
-    private val dao get() = db.dao()
-    private fun available() = BridgeSoftwareRuntime.status(context) == BridgeSoftwareStatus.Available
+internal abstract class BusinessQueue : BridgeBusiness {
+    protected abstract val dao: com.roulete.chastity.BetalockerDao
+    protected abstract fun available(): Boolean
+    protected abstract fun <T> atomic(block: () -> T): T
+    protected abstract suspend fun automatic(ready: BridgeDraftRequest, gate: () -> Boolean): BridgeDraftResult
     var lastResult: BridgeDraftResult? = null
-    var awaitingOwner = false
 
     override suspend fun exchange(device: UUID, generation: String, auto: Boolean, claim: Boolean, gate: () -> Boolean,
         claimNext: suspend (Set<BusinessScope>) -> BridgeDraftRequest?,
         send: suspend (BridgeDraftReceipt, () -> Boolean) -> Unit): BridgeDraftRequest? {
-        if (!gate() || !available()) return null
+        if (!gate() || !available()) {
+            if (!auto) throw BridgeException(BridgeIssue.Disabled)
+            return null
+        }
         val access = BridgeAccess(dao, generation)
         suspend fun flush(background: Boolean): Boolean {
             for (receipt in dao.pendingBridgeDraftReceipts(device.toString())) {
@@ -80,7 +83,7 @@ internal class AndroidBridgeBusiness(private val context: Context) : BridgeBusin
                     val origin = dao.businessRow("call:${receipt.operationId}")?.pairing
                     if (origin != null && origin != generation || origin == null && !generation.endsWith(":legacy")) continue
                     if (background) return false
-                    throw BridgeException(BridgeIssue.TaskConsent)
+                    throw BridgeException(if (receipt.stateReportType != null) BridgeIssue.StateConsent else BridgeIssue.TaskConsent)
                 }
                 send(receipt, canSend)
                 dao.acknowledgeBridgeDraftReceipt(receipt.operationId, device.toString(), System.currentTimeMillis())
@@ -95,27 +98,37 @@ internal class AndroidBridgeBusiness(private val context: Context) : BridgeBusin
         val row = scopes[request.scope()] ?: throw BridgeException(BridgeIssue.TaskConsent)
         val ticket = BusinessTicket(generation, row.nonce, false, scopes[BusinessScope.PointsRead]?.nonce)
         val pending = request.copy(ticket = ticket)
-        val original = db.runInTransaction(Callable {
+        val original = atomic {
             val old = dao.businessRow("call:${request.operationId}")
             if (old == null && gate() && access.accepts(pending, ticket, System.currentTimeMillis()))
                 access.record(pending, ticket, "Waiting")
             old
-        })
+        }
         if (original != null && original.result != "Waiting") return null
         if (row.mode == AccessMode.Auto.name && !access.paused()) {
             val ready = request.copy(ticket = ticket.copy(automatic = true))
-            val result = withContext(Dispatchers.Main.immediate) {
-                execute(ready, gate, BridgeDisplay.current?.invoke()).also { BridgeDisplay.publish?.invoke(it) }
-            }
+            val result = if (gate() && access.accepts(ready, checkNotNull(ready.ticket), System.currentTimeMillis()))
+                automatic(ready, gate) else BridgeDraftResult(BridgeDraftStatus.Denied)
             if (result.receipt != null) {
                 lastResult = result
                 flush(auto)
                 return null
             }
-            awaitingOwner = true
         }
         return if (auto) null else pending
     }
+
+}
+
+internal class AndroidBridgeBusiness(private val context: Context) : BusinessQueue() {
+    private val db get() = BetalockerDatabase.get(context)
+    override val dao get() = db.dao()
+    override fun available() = BridgeSoftwareRuntime.status(context) == BridgeSoftwareStatus.Available
+    override fun <T> atomic(block: () -> T) = db.runInTransaction(Callable(block))
+    override suspend fun automatic(ready: BridgeDraftRequest, gate: () -> Boolean) =
+        withContext(Dispatchers.Main.immediate) {
+            execute(ready, gate, BridgeDisplay.current?.invoke()).also { BridgeDisplay.publish?.invoke(it) }
+        }
 
     fun execute(input: BridgeDraftRequest, gate: () -> Boolean, visible: AppState?): BridgeDraftResult {
         val denied = BridgeDraftResult(BridgeDraftStatus.Denied)

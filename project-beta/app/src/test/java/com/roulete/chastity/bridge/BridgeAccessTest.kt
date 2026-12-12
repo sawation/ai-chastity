@@ -22,6 +22,7 @@ class BridgeAccessTest {
     private val data = mutableMapOf<String, BridgeAccessRow>()
     private val dao = Proxy.newProxyInstance(BetalockerDao::class.java.classLoader, arrayOf(BetalockerDao::class.java)) { _, method, args ->
         when (method.name) {
+            "pendingBridgeDraftReceipts" -> emptyList<BridgeDraftReceipt>()
             "businessRow" -> data[args[0] as String]
             "saveBusinessRow" -> (args[0] as BridgeAccessRow).let { data[it.id] = it; null }
             else -> error(method.name)
@@ -113,6 +114,45 @@ class BridgeAccessTest {
         assertNotEquals(evidence,valid.copy(bridgeRevision = 1).evidenceId(device,"grant",day))
         assertNotEquals(evidence,valid.evidenceId(device,"grant",day.plusDays(1)))
         assertNotEquals(evidence,valid.evidenceId(device,"new",day))
+    }
+
+    @Test fun realQueueOnlyDispatchesMatchingActiveAutoScope() = kotlinx.coroutines.runBlocking {
+        var calls = 0
+        var claims = 0
+        val client = object : BusinessQueue() {
+            override val dao get() = this@BridgeAccessTest.dao
+            override fun available() = true
+            override fun <T> atomic(block: () -> T) = block()
+            override suspend fun automatic(ready: BridgeDraftRequest, gate: () -> Boolean): BridgeDraftResult {
+                assertTrue(gate())
+                assertTrue(ready.ticket!!.automatic)
+                calls++
+                return BridgeDraftResult(BridgeDraftStatus.Saved,
+                    BridgeDraftReceipt(ready.operationId.toString(),"fixture","","","","",now))
+            }
+        }
+        suspend fun poll(background: Boolean, duringClaim: () -> Unit = {}) =
+            client.exchange(device,pair,background,true,{true},{ scopes ->
+                assertEquals(setOf(scope),scopes)
+                claims++
+                duringClaim()
+                input.copy(operationId = UUID.randomUUID())
+            },{ _,_ -> error("no outbox in fixture") })
+        assertNull(poll(true))
+        dao.saveBusinessRow(accessGrant(pair,scope,AccessMode.Ask,GrantTerm.Week,now))
+        assertNull(poll(true))
+        assertEquals(0,claims)
+        assertFalse(poll(false)!!.ticket!!.automatic)
+        assertEquals(0,calls)
+        dao.saveBusinessRow(accessGrant(pair,scope,AccessMode.Auto,GrantTerm.Day,now))
+        assertNull(poll(true))
+        assertNull(poll(false))
+        assertEquals(2,calls)
+        val access = BridgeAccess(dao,pair)
+        assertNull(poll(true) { access.pause(true) })
+        access.pause(false)
+        assertNull(poll(true) { dao.saveBusinessRow(accessGrant(pair,scope,AccessMode.Deny,GrantTerm.Once,now)) })
+        assertEquals(2,calls)
     }
 
     @Test fun ledgerPairGenerationPersistsWhileModesChangeAndRotatesOnNewBinding() {

@@ -1,5 +1,7 @@
 # Phase 3A sandbox task drafts
 
+> For build 16 use [the task and authorization upgrade guide](task-auth-v16.md). It supersedes the foreground-only permission rules and task filters described below for older builds.
+
 The existing Bridge engine now supports enqueueing a study or exercise task draft from the independent sandbox once an authorized device confirms it. The app uses the original **Tasks** page, `missions` table and state publisher. It stores the task and its delivery receipt in one Room transaction. The submission has no automatic model, device, points, task-completion or timer side effects. The test app accepts text from the independent sandbox origin `https://projectbeta-auth-sandbox.shortdune10.chatgpt.site` only.
 
 ## Integrate into the independent Sites sandbox

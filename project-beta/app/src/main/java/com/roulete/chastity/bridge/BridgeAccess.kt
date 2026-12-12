@@ -112,7 +112,9 @@ internal class BridgeAccess(private val dao: BetalockerDao, val pair: String) {
             else -> return true
         }
         val row = grant(disclosure) ?: return false
-        return row.permits(pair, disclosure, System.currentTimeMillis(), automatic, paused(), receipt.operationId) &&
-            (call == null || call.scope != disclosure.name || row.nonce == call.nonce || !automatic)
+        val sameApproval = call != null && call.scope == disclosure.name && call.nonce == row.nonce &&
+            call.result == BridgeDraftStatus.Saved.name
+        if (automatic && (paused() || !sameApproval)) return false
+        return row.permits(pair, disclosure, System.currentTimeMillis(), false, paused(), receipt.operationId)
     }
 }
