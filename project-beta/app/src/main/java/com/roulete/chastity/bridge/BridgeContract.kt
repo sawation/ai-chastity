@@ -20,6 +20,8 @@ internal enum class BridgeIssue(val label: String) {
     Storage("本机模拟仓库无法打开，请退出测试页后重试。"),
     CredentialStore("本机安全储存不可用。模拟点数和回执仍保留。"),
     Foreground("测试页离开前台，同步已暂停。"),
+    BackgroundDisabled("后台授权已关闭，本次同步停止。"),
+    Schedule("系统无法安排后台模拟同步。请重试或使用手动同步。"),
     Expired("设备授权已到期。请使用新的测试配对码。"),
     Provisioning("无法解读设备专用密封文件，或本机不支持指定的加密参数。请检查新请求或改用本人手动输入。"),
     InvalidPairing("请检查站点令牌和一次性配对码。"),
@@ -122,4 +124,4 @@ internal data class BridgeAck(val operation: UUID, val status: BridgeReceiptStat
 }
 
 internal data class BridgeOperationStatus(val id: UUID, val status: String, val delta: Int, val expectedVersion: Long)
-internal data class BridgeLocalRecord(val receipt: BridgeReceipt, val pending: Boolean)
+internal data class BridgeLocalRecord(val receipt: BridgeReceipt, val pending: Boolean, val expires: Instant)

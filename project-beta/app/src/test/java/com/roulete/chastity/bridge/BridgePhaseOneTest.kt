@@ -8,7 +8,11 @@ import java.sql.SQLException
 import java.time.Instant
 import java.util.UUID
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.yield
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -265,6 +269,210 @@ class BridgePhaseOneTest {
         val before = paths.size
         assertEquals(BridgeIssue.Foreground, (runCatching { api.state(auth) }.exceptionOrNull() as BridgeException).issue)
         assertEquals(before, paths.size)
+    }
+
+    @Test
+    fun phaseOneUpgradeLeavesExistingBalanceAndReceiptIntactAndStartsWithNoBackgroundLease() = runBlocking {
+        val file = files.newFile()
+        val recorded = operation(1, 0)
+        var originalId: UUID? = null
+        JdbcBridgeSql(file).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize(); bind(origin); setEnabled(true) }
+            originalId = ledger.state().id
+            ledger.apply(origin, recorded, clock)
+            sql.execute("DROP TABLE background_sync")
+        }
+        JdbcBridgeSql(file).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize(); initialize() }
+            val peer = SimulatedPeer()
+            val view = engine(ledger, MemoryVault(), peer) { true }.view()
+            assertEquals(originalId, view.local.id)
+            assertEquals(101, view.local.points)
+            assertEquals(1L, view.local.version)
+            assertTrue(ledger.enabled())
+            assertEquals(recorded.id, view.last?.receipt?.operation)
+            assertEquals(recorded.expires, view.last?.expires)
+            assertEquals(1, view.pending)
+            assertNull(view.background.lease)
+            assertTrue(peer.calls.isEmpty())
+        }
+    }
+
+    @Test
+    fun consentPersistsAndReceiptReplaysAfterLostAcknowledgementAndReopenBeforeAnyNewClaim() = runBlocking {
+        val file = files.newFile()
+        val peer = SimulatedPeer()
+        val vault = MemoryVault()
+        val serial = Mutex()
+        var lease: UUID? = null
+        JdbcBridgeSql(file).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize() }
+            val front = engine(ledger, vault, peer) { true }
+            front.pair(origin, demoSite, code)
+            val worker = BridgeEngine(ledger, vault, peer, { ledger.background().lease == lease }, { clock }, serial)
+            assertEquals(BridgeBackgroundResult.Stopped, worker.syncInBackground(UUID.randomUUID()))
+            assertEquals(listOf("pair"), peer.calls)
+            val consent = front.allowBackground(true)
+            assertFalse(consent.enabled)
+            lease = checkNotNull(consent.background.lease)
+            peer.operation = operation(1, 0)
+            peer.lostAck = true
+            assertEquals(BridgeBackgroundResult.Retry, worker.syncInBackground(checkNotNull(lease)))
+            assertEquals(1, ledger.pendingCount())
+            assertEquals(101, ledger.state().points)
+            assertEquals(BridgeIssue.Temporary, ledger.background().lastIssue)
+        }
+        JdbcBridgeSql(file).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize() }
+            assertEquals(lease, ledger.background().lease)
+            val worker = BridgeEngine(ledger, vault, peer, { ledger.background().lease == lease }, { clock }, serial)
+            peer.calls.clear()
+            assertEquals(BridgeBackgroundResult.Completed, worker.syncInBackground(checkNotNull(lease)))
+            assertEquals(listOf("receipt", "state", "claim"), peer.calls)
+            assertEquals(1, peer.delivered.size)
+            assertEquals(1L, ledger.state().version)
+            assertEquals(0, ledger.pendingCount())
+            assertNull(ledger.background().lastIssue)
+            assertEquals(clock, ledger.background().lastAttempt)
+        }
+    }
+
+    @Test
+    fun closeConsentWhileClaimIsOutstandingRejectsLateLocalWriteAndInvalidatesOldWorker() = runBlocking {
+        val file = files.newFile()
+        val vault = MemoryVault()
+        val peer = SimulatedPeer()
+        val serial = Mutex()
+        val claimStarted = CompletableDeferred<Unit>()
+        val claimResponse = CompletableDeferred<Unit>()
+        val delayedPeer = object : BridgePeer by peer {
+            override suspend fun claim(auth: BridgePairing): BridgeOperation? {
+                claimStarted.complete(Unit)
+                claimResponse.await()
+                return peer.claim(auth)
+            }
+        }
+        JdbcBridgeSql(file).use { frontSql ->
+            JdbcBridgeSql(file).use { workerSql ->
+                val frontLedger = BridgeLedger(frontSql).apply { initialize() }
+                val workerLedger = BridgeLedger(workerSql).apply { initialize() }
+                val front = BridgeEngine(frontLedger, vault, peer, { true }, { clock }, serial)
+                front.pair(origin, demoSite, code)
+                val lease = checkNotNull(front.allowBackground(true).background.lease)
+                // Keep the injected request gate open to exercise the additional SQLite guard.
+                val worker = BridgeEngine(workerLedger, vault, delayedPeer, { true }, { clock }, serial)
+                peer.operation = operation(1, 0)
+                val running = async { worker.syncInBackground(lease) }
+                claimStarted.await()
+                val closing = async { front.allowBackground(false) }
+                yield()
+                assertNull(frontLedger.background().lease)
+                assertFalse(closing.isCompleted)
+                claimResponse.complete(Unit)
+                assertEquals(BridgeBackgroundResult.Stopped, running.await())
+                assertEquals(100, closing.await().local.points)
+                assertEquals(0, frontLedger.pendingCount())
+                assertTrue(peer.delivered.isEmpty())
+                val newer = checkNotNull(front.allowBackground(true).background.lease)
+                assertNotEquals(lease, newer)
+                val calls = peer.calls.toList()
+                assertEquals(BridgeBackgroundResult.Stopped, worker.syncInBackground(lease))
+                assertEquals(calls, peer.calls)
+            }
+        }
+    }
+
+    @Test
+    fun foregroundAndBackgroundShareOneCriticalSectionAndOnlyCommitAnOperationOnce() = runBlocking {
+        val file = files.newFile()
+        val serial = Mutex()
+        val peer = SimulatedPeer()
+        val vault = MemoryVault()
+        val inClaim = CompletableDeferred<Unit>()
+        val reply = CompletableDeferred<Unit>()
+        val delayed = object : BridgePeer by peer {
+            override suspend fun claim(auth: BridgePairing): BridgeOperation? {
+                inClaim.complete(Unit)
+                reply.await()
+                return peer.claim(auth)
+            }
+        }
+        JdbcBridgeSql(file).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize() }
+            val front = BridgeEngine(ledger, vault, peer, { true }, { clock }, serial)
+            front.pair(origin, demoSite, code)
+            front.allowConnection(true)
+            val lease = checkNotNull(front.allowBackground(true).background.lease)
+            val worker = BridgeEngine(ledger, vault, delayed, { ledger.background().lease == lease }, { clock }, serial)
+            peer.operation = operation(1, 0)
+            val background = async { worker.syncInBackground(lease) }
+            inClaim.await()
+            val foreground = async { front.syncOnce() }
+            yield()
+            assertFalse(foreground.isCompleted)
+            assertEquals(listOf("pair", "state", "publish"), peer.calls)
+            reply.complete(Unit)
+            assertEquals(BridgeBackgroundResult.Completed, background.await())
+            assertEquals(101, foreground.await().local.points)
+            assertEquals(listOf("pair", "state", "publish", "claim", "receipt", "state", "claim"), peer.calls)
+            assertEquals(1, peer.delivered.size)
+        }
+    }
+
+    @Test
+    fun authorizationFailureAndGrantExpirationStopSchedulingWithoutCallingRotate() = runBlocking {
+        JdbcBridgeSql(files.newFile()).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize() }
+            val vault = MemoryVault()
+            val peer = SimulatedPeer()
+            var current = clock
+            val front = BridgeEngine(ledger, vault, peer, { true }, { current })
+            front.pair(origin, demoSite, code)
+            front.allowConnection(true)
+            val first = checkNotNull(front.allowBackground(true).background.lease)
+            peer.authDenied = true
+            assertEquals(BridgeBackgroundResult.Stopped, front.syncInBackground(first))
+            assertNull(ledger.background().lease)
+            assertEquals(BridgeIssue.Authorization, ledger.background().lastIssue)
+            assertFalse(ledger.enabled())
+            peer.authDenied = false
+            front.pair(origin, demoSite, code)
+            val second = checkNotNull(front.allowBackground(true).background.lease)
+            current = clock.plusSeconds(1800)
+            val before = peer.calls.toList()
+            assertEquals(BridgeBackgroundResult.Stopped, front.syncInBackground(second))
+            assertEquals(before, peer.calls)
+            assertEquals(BridgeIssue.Expired, ledger.background().lastIssue)
+            assertNull(ledger.background().lease)
+            assertEquals(clock.plusSeconds(1800), front.view().expires)
+            assertFalse(peer.calls.contains("rotate"))
+        }
+    }
+
+    @Test
+    fun aFailedRemoteRevokeStillPausesBothLocalSyncModesAndPreservesLedger() = runBlocking {
+        val firstPeer = SimulatedPeer()
+        val unavailable = object : BridgePeer by firstPeer {
+            override suspend fun revoke(auth: BridgePairing) {
+                throw BridgeException(BridgeIssue.Temporary)
+            }
+        }
+        JdbcBridgeSql(files.newFile()).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize() }
+            val front = BridgeEngine(ledger, MemoryVault(), unavailable, { true }, { clock })
+            front.pair(origin, demoSite, code)
+            front.allowConnection(true)
+            val lease = checkNotNull(front.allowBackground(true).background.lease)
+            val paused = front.revoke()
+            assertEquals(BridgeIssue.Temporary, paused.issue)
+            assertTrue(paused.paired)
+            assertFalse(paused.enabled)
+            assertNull(paused.background.lease)
+            val calls = firstPeer.calls.toList()
+            assertEquals(BridgeBackgroundResult.Stopped, front.syncInBackground(lease))
+            assertEquals(100, front.syncOnce().local.points)
+            assertEquals(calls, firstPeer.calls)
+        }
     }
 
     private fun JSONObject.keySetSafe() = keys().asSequence().toSet()

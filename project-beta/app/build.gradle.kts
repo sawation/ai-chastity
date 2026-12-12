@@ -16,7 +16,7 @@ android {
         applicationId = "com.roulete.chastity"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
+        versionCode = 11
         versionName = "0.1.3"
         manifestPlaceholders["launcherLabel"] = "@string/app_name"
         buildConfigField("boolean", "ENABLE_DEBUG_TOOLS", "false")
@@ -92,4 +92,5 @@ dependencies {
     testImplementation("org.json:json:20240303")
     testImplementation("org.xerial:sqlite-jdbc:3.41.2.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
+    debugImplementation("androidx.work:work-runtime:2.10.5")
 }

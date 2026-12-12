@@ -3636,7 +3636,7 @@ private fun SettingsScreen(
         if (BuildConfig.DEBUG) item {
             SettingsRow(
                 title = "Bridge 模拟同步",
-                subtitle = "前台测试站配对和独立虚拟点数。",
+                subtitle = "独立模拟点数，可选后台同步。",
                 trailing = { TextButton(onClick = { showBridgeSimulator = true }) { Text("打开") } },
             )
         }

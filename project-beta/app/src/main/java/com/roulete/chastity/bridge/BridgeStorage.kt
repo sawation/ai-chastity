@@ -1,5 +1,6 @@
 package com.roulete.chastity.bridge
 
+import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -12,7 +13,12 @@ import java.security.KeyStore
 import java.time.Instant
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
+import kotlinx.coroutines.sync.Mutex
 import org.json.JSONObject
+
+// The simulator's UI and WorkManager use the default application process.
+internal val bridgeSyncLock = Mutex()
+internal fun bridgeDirectory(context: Context) = File(context.noBackupFilesDir, "bridge-simulator-v1")
 
 internal class AndroidBridgeSql(directory: File?) : BridgeSql, Closeable {
     private val database: SQLiteDatabase

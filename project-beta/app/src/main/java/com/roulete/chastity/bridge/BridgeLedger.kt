@@ -3,6 +3,12 @@ package com.roulete.chastity.bridge
 import java.time.Instant
 import java.util.UUID
 
+internal data class BridgeBackgroundState(
+    val lease: UUID?,
+    val lastAttempt: Instant?,
+    val lastIssue: BridgeIssue?,
+)
+
 internal interface BridgeSql {
     fun <T> transaction(block: () -> T): T
     fun execute(sql: String, vararg args: Any?)
@@ -30,6 +36,11 @@ internal class BridgeLedger(private val db: BridgeSql) {
                 acknowledged_at TEXT NOT NULL, PRIMARY KEY(origin,operation_id),
                 FOREIGN KEY(origin,operation_id) REFERENCES operation_record(origin,operation_id))
         """.trimIndent())
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS background_sync (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                lease TEXT, last_attempt TEXT, last_issue TEXT)
+        """.trimIndent())
+        db.execute("INSERT OR IGNORE INTO background_sync(singleton) VALUES(1)")
         if (db.query("SELECT singleton FROM simulator WHERE singleton=1").isEmpty()) {
             db.execute("INSERT INTO simulator(singleton,device_id,points,version,enabled) VALUES(1,?,?,0,0)",
                 UUID.randomUUID().toString(), BridgeInitialPoints)
@@ -45,10 +56,37 @@ internal class BridgeLedger(private val db: BridgeSql) {
     fun enabled() = db.query("SELECT enabled FROM simulator WHERE singleton=1").single()[0] == "1"
     fun setEnabled(enabled: Boolean) = db.execute("UPDATE simulator SET enabled=? WHERE singleton=1", if (enabled) 1 else 0)
     fun repairRequired() = db.query("SELECT repair_required FROM simulator WHERE singleton=1").single()[0] == "1"
-    fun requireRepair() = db.execute("UPDATE simulator SET enabled=0,repair_required=1 WHERE singleton=1")
+    fun requireRepair() = db.transaction {
+        db.execute("UPDATE simulator SET enabled=0,repair_required=1 WHERE singleton=1")
+        disableBackground()
+    }
+
+    fun background(): BridgeBackgroundState {
+        val row = db.query("SELECT lease,last_attempt,last_issue FROM background_sync WHERE singleton=1").single()
+        return BridgeBackgroundState(row[0]?.let(UUID::fromString), row[1]?.let(Instant::parse),
+            row[2]?.let(BridgeIssue::valueOf))
+    }
+
+    fun enableBackground() {
+        db.execute("UPDATE background_sync SET lease=?,last_attempt=NULL,last_issue=NULL WHERE singleton=1 AND lease IS NULL",
+            UUID.randomUUID().toString())
+    }
+
+    fun disableBackground() = db.execute("UPDATE background_sync SET lease=NULL WHERE singleton=1")
+
+    fun pauseAll() = db.transaction {
+        setEnabled(false)
+        disableBackground()
+    }
+
+    fun recordBackground(lease: UUID, now: Instant, issue: BridgeIssue?, stop: Boolean) {
+        db.execute("UPDATE background_sync SET lease=?,last_attempt=?,last_issue=? WHERE singleton=1 AND lease=?",
+            if (stop) null else lease.toString(), now.toString(), issue?.name, lease.toString())
+    }
 
     fun bind(origin: BridgeOrigin) = db.transaction {
         ensureOrigin(origin)
+        disableBackground()
         db.execute("UPDATE simulator SET origin=?,enabled=0,repair_required=0 WHERE singleton=1", origin.value)
     }
 
@@ -69,13 +107,21 @@ internal class BridgeLedger(private val db: BridgeSql) {
     """.trimIndent(), origin.value).map { it.asReceipt() }
 
     fun last(): BridgeLocalRecord? = db.query("""
-        SELECT r.operation_id,r.status,r.before_points,r.after_points,r.resulting_version,r.reason,d.acknowledged_at
+        SELECT r.operation_id,r.status,r.before_points,r.after_points,r.resulting_version,r.reason,d.acknowledged_at,r.expires
         FROM operation_record r LEFT JOIN delivered_receipt d ON d.origin=r.origin AND d.operation_id=r.operation_id
         WHERE r.origin=(SELECT origin FROM simulator WHERE singleton=1)
         ORDER BY r.position DESC LIMIT 1
-    """.trimIndent()).singleOrNull()?.let { BridgeLocalRecord(it.asReceipt(), it[6] == null) }
+    """.trimIndent()).singleOrNull()?.let { BridgeLocalRecord(it.asReceipt(), it[6] == null, Instant.parse(it[7])) }
 
-    fun apply(origin: BridgeOrigin, operation: BridgeOperation, now: Instant): BridgeReceipt = db.transaction {
+    fun apply(
+        origin: BridgeOrigin,
+        operation: BridgeOperation,
+        now: Instant,
+        lease: UUID? = null,
+        requireForegroundConsent: Boolean = false,
+    ): BridgeReceipt = db.transaction {
+        if (lease != null && background().lease != lease) throw BridgeException(BridgeIssue.BackgroundDisabled)
+        if (requireForegroundConsent && !enabled()) throw BridgeException(BridgeIssue.Foreground)
         val current = state()
         if (current.origin != origin) throw BridgeException(BridgeIssue.OriginPinned)
         val found = db.query("""
