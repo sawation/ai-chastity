@@ -150,6 +150,10 @@ class BridgeSoftwareTasksTest {
             DailyTask(id = "daily", title = "听写", missionSource = com.roulete.chastity.MissionSource.Daily, completed = true),
             DailyTask(id = "bridge-ordinary-fixture", title = "平板支撑", bridgeSchedule = "daily")
         )
+        val untitled = DailyTask(id = "chapter", title = "第七章")
+        assertFalse(untitled.isOriginalSoftwareTask())
+        assertTrue(untitled.copy(bridgeCategory = "study").isOriginalSoftwareTask())
+        assertFalse(untitled.copy(bridgeCategory = "study", title = "私聊记录").isOriginalSoftwareTask())
         val all = ordinary + listOf(ordinary[0].copy(id = "private", title = "日语私聊"),
             ordinary[1].copy(id = "excluded", bridgeDetails = "私人手机号"),
             ordinary[2].copy(id = "character", missionSource = com.roulete.chastity.MissionSource.Ai),

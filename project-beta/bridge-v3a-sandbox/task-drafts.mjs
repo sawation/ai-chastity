@@ -512,7 +512,8 @@ function validatedTaskReport(report, request) {
             item.revision > 2147483647 || typeof item.archived !== "boolean" || typeof item.completed !== "boolean" ||
             !["Draft", "Validated", "Rejected", "Failed"].includes(item.review) ||
             !Number.isInteger(item.reward_points) || item.reward_points < 0 || item.reward_points > 20 ||
-            (includeText && !taskTitle(item.title)) || (request.task_ref !== null && item.task_ref !== request.task_ref)) return null;
+            (includeText && !taskTitle(item.title) && !(["study","exercise"].includes(item.category) &&
+                safeText(item.title, 1, 80) && !taskExcluded.test(item.title))) || (request.task_ref !== null && item.task_ref !== request.task_ref)) return null;
         if (Object.hasOwn(item, "category") && !["study", "exercise"].includes(item.category)) return null;
         if (Object.hasOwn(item, "schedule") && !["daily", "once"].includes(item.schedule)) return null;
         if (Object.hasOwn(item, "source") && !["Template", "Custom", "Daily", "Bridge"].includes(item.source)) return null;

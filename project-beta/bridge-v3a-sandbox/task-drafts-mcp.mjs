@@ -21,17 +21,17 @@ const changeRequired = ["device_id", "idempotency_key", "target_operation_id", "
 export const sandboxTaskDraftTools = [
     {
         name: "sandbox_create_task_draft",
-        description: "Queue an ordinary study or exercise draft in the independent test sandbox. Use synthetic text and an approved sandbox device ID. The phone owner must confirm before it appears on the original task page.",
+        description: "Queue an ordinary study or exercise draft in the independent test sandbox. Use synthetic text and an approved sandbox device ID. The device must authorize this scope.",
         inputSchema: schema({ ...queueFields, ...draftFields }, ["device_id", "idempotency_key", "title", "category", "schedule"]),
     },
     {
         name: "sandbox_update_task_draft",
-        description: "Queue a replacement of the ordinary text and schedule on an already saved sandbox draft. Requires its expected revision and phone confirmation.",
+        description: "Queue a replacement of the ordinary text and schedule on an already saved sandbox draft. Requires its expected revision and device authorization.",
         inputSchema: schema({ ...queueFields, ...changeFields, ...draftFields }, [...changeRequired, "title", "category", "schedule"]),
     },
     {
         name: "sandbox_archive_task_draft",
-        description: "Queue a soft archive preserving the stored draft of an already saved sandbox draft. Requires its expected revision and phone confirmation.",
+        description: "Queue a soft archive preserving the stored draft of an already saved sandbox draft. Requires its expected revision and device authorization.",
         inputSchema: schema({ ...queueFields, ...changeFields }, changeRequired),
     },
     {
@@ -52,7 +52,7 @@ export const sandboxTaskDraftTools = [
     },
     {
         name: "sandbox_adjust_points",
-        description: "Request one signed Beta points adjustment on an authorized software-only device. Its owner reviews the reason and confirms locally using the current balance version.",
+        description: "Request one signed Beta points adjustment on an authorized software-only device. Requires the current balance version and local authorization.",
         inputSchema: schema({ ...queueFields, delta: { type: "integer", minimum: -5, maximum: 5, not: { const: 0 } },
             expected_balance_version: { type: "integer", minimum: 0, maximum: 9007199254740990 },
             reason: { type: "string", minLength: 1, maxLength: 120 } },
@@ -60,7 +60,7 @@ export const sandboxTaskDraftTools = [
     },
     {
         name: "sandbox_adjust_timer",
-        description: "Request a signed adjustment to an already active, locally enabled software countdown. The phone owner reviews and confirms it. No permission for any physical action is granted.",
+        description: "Request a signed adjustment to an already active, locally enabled software countdown. Requires local authorization. No permission for any physical action is granted.",
         inputSchema: schema({ ...queueFields, delta_seconds: { type: "integer", minimum: -3600, maximum: 3600, not: { const: 0 } },
             expected_timer_version: { type: "integer", minimum: 0, maximum: 9007199254740990 },
             expected_end_millis: { type: "integer", minimum: 0, maximum: 9007199254740991 } },
@@ -75,7 +75,7 @@ export const sandboxTaskDraftTools = [
         ["archive_ordinary_task", true, true, false],
     ].map(([name, target, revision, content]) => ({
         name: "sandbox_" + name,
-        description: "Request the named ordinary-task action on the software-only phone. Each request needs local approval. Read requests can return a limited task summary.",
+        description: "Request the named ordinary-task action on the software-only phone. The local authorization policy governs each operation. A proposed difficulty never awards credit on creation. reward_points requires matching difficulty. Read requests can return a limited task summary.",
         inputSchema: schema({ ...queueFields, ...(content ? { ...draftFields, acceptance: { type: "string", minLength: 1, maxLength: 320 } } : {}),
             ...(name === "list_ordinary_tasks" ? { completed_filter: { type: "boolean" }, schedule_filter: { enum: ["once", "daily"] }, after_task_ref: { type: "string", pattern: "^[0-9a-f]{64}$" } } : {}),
             ...(content || name === "review_ordinary_task" ? { difficulty: { enum: ["Easy", "Medium", "Hard", "Hardcore"] }, reward_points: { enum: [5, 7, 10, 20] } } : {}),
@@ -86,7 +86,7 @@ export const sandboxTaskDraftTools = [
     })),
     ...["get_timer", "get_points", "list_point_transactions"].map((name) => ({
         name: "sandbox_" + name,
-        description: "Request a fresh software-state snapshot from the phone. It requires the owner's separate read authorization and local confirmation.",
+        description: "Request a fresh software-state snapshot from the phone. It requires the owner's separate read authorization under the configured phone policy.",
         inputSchema: schema({ ...queueFields,
             ...(name === "list_point_transactions" ? { before_operation_id: { type: "string", format: "uuid" } } : {}) },
         ["device_id", "idempotency_key"]),

@@ -118,6 +118,17 @@ for version, original_sql in [(10, v10_sql), (11, v11_sql), (12, v12_sql), (13, 
             if version == 12:
                 db.execute("INSERT INTO missions VALUES('bridge-draft-before','旧沙盒任务',0,0,NULL,'Draft',NULL,NULL,'Custom','study','复习','once',NULL)")
                 db.execute("INSERT INTO bridge_draft_receipts VALUES('old-remote','legacy-key','旧沙盒任务','bridge-draft-before','start','end',2,'device',NULL)")
+            # Representative pre-upgrade rows. Older schemas without a schedule retain the original daily semantics.
+            for identity, origin, title, done, schedule in [
+                ("native-template", "Template", "锻炼或拉伸", 0, None),
+                ("native-daily", "Daily", "日语听写", 0, "daily"),
+                ("native-once", "Custom", "N1 备考", 1, "once"),
+                ("native-private", "Ai", "阅读记录", 0, "daily"),
+            ]:
+                seed(db, "missions", dict(id=identity, missionSource=origin, title=title, completed=done, rewardTokens=7,
+                      difficulty="Medium", validationStatus="Validated", rewardClaimedDay="2026-01-01" if done else None,
+                      validationReason="fixture-review", bridgeCategory=None, bridgeSchedule=schedule,
+                      bridgeDetails=None, bridgeDueAt=None, bridgeAcceptance=None, bridgeRevision=3))
             preserved = {table: db.execute(f"SELECT * FROM {table}").fetchall() for table in fixtures}
 
         with sqlite3.connect(path) as db:
@@ -133,6 +144,18 @@ for version, original_sql in [(10, v10_sql), (11, v11_sql), (12, v12_sql), (13, 
                 columns = len(old_rows[0])
                 new_rows = db.execute(f"SELECT * FROM {table}").fetchall()
                 assert [row[:columns] for row in new_rows] == old_rows, table
+            assert db.execute("SELECT count(*) FROM bridge_access").fetchone() == (0,)
+            tasks_sql = re.search(r'@Query\("([^"]+)"\)\s*fun getOriginalCustomMissions', source).group(1)
+            read_rows = {row[0]: row for row in db.execute(tasks_sql)}
+            assert all(k in read_rows for k in ("native-template","native-daily","native-once"))
+            assert "native-private" not in read_rows
+            assert read_rows["native-once"][2:8] == (7, 1, "2026-01-01", "Validated", "Medium", "fixture-review")
+            if version >= 12:
+                assert read_rows["native-once"][11] == "once"
+                assert read_rows["native-daily"][11] == "daily"
+            with db:
+                db.execute("""INSERT INTO bridge_access VALUES
+                    ('grant:local:TasksRead','local','TasksRead','Auto',1,9223372036854775807,0,'test-nonce','')""")
             if version == 11:
                 assert db.execute("SELECT sandboxDevice,deliveredAt FROM bridge_draft_receipts").fetchall() == [(None, None)]
 
@@ -160,6 +183,7 @@ for version, original_sql in [(10, v10_sql), (11, v11_sql), (12, v12_sql), (13, 
 
         with sqlite3.connect(path) as db:
             assert db.execute("PRAGMA user_version").fetchone()[0] == 20
+            assert db.execute("SELECT mode,nonce FROM bridge_access").fetchone() == ("Auto", "test-nonce")
             assert db.execute("SELECT title,bridgeDetails,bridgeSchedule,bridgeRevision,bridgeArchived FROM missions WHERE id='bridge-draft-remote'").fetchone() == (
                 "日语叙述练习", "读第二章", "once", 2, 1)
             assert db.execute("SELECT taskId,sandboxDevice,deliveredAt FROM bridge_draft_receipts WHERE operationId='remote'").fetchone() == (

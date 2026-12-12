@@ -455,3 +455,23 @@ test("batch requires distinct revisions, capable client and replay-safe itemized
     assert.equal((await f.mobile("receipt",receipt)).status,409);
     f.sqlite.close();
 });
+
+test("draft capability isolation and proposed rewards cannot mint arbitrary points", async () => {
+    const f = fixture();
+    const ordinary = args => callSandboxTaskDraftTool("sandbox_create_ordinary_task",
+        {...f.make, ...args},{db:f.db,clock:()=>fixed,owner:"fixture-owner",canTargetDevice:async()=>true});
+    assert.equal((await ordinary({reward_points:7})).error,"invalid_fields");
+    assert.equal((await ordinary({difficulty:"Easy",reward_points:20})).error,"invalid_fields");
+    assert.equal((await ordinary({difficulty:"Medium",reward_points:7})).status,"pending");
+    assert.equal((await (await f.mobile("claim",{draft_actions:["create_task_draft"]})).json()).operation,null);
+    const op = (await (await f.mobile("claim",{draft_actions:[],software_task_create:1})).json()).operation;
+    assert.equal(op.difficulty,"Medium");
+    assert.equal(op.task_action,"create");
+    assert.equal(op.reward_points,undefined);
+    f.sqlite.close();
+    const old = fixture();
+    await old.tool("create", old.make);
+    assert.equal((await (await old.mobile("claim",{draft_actions:[],software_task_create:1})).json()).operation,null);
+    assert.equal((await (await old.mobile("claim",{draft_actions:["create_task_draft"]})).json()).operation.type,"create_task_draft");
+    old.sqlite.close();
+});

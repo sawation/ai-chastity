@@ -58,9 +58,12 @@ private fun ordinaryTaskTitle(title: String) = safeDraftText(title, 1, 80) &&
     ordinaryActivity.containsMatchIn(title) && !excludedActivity.containsMatchIn(title)
 
 internal fun DailyTask.isOriginalSoftwareTask(): Boolean =
+    (ordinaryActivity.containsMatchIn(title) || bridgeCategory in setOf("study", "exercise")) && canClassifyOrdinaryTask()
+
+internal fun DailyTask.canClassifyOrdinaryTask(): Boolean =
     !isBridgeDraft && missionSource in setOf(MissionSource.Custom, MissionSource.Template, MissionSource.Daily) &&
         id !in setOf("daily_health_check", "daily_lock_secure", "daily_hygiene", "daily_reflection") &&
-        ordinaryTaskTitle(title) && rewardTokens in 0..20 && bridgeRevision >= 0 &&
+        safeDraftText(title, 1, 80) && !excludedActivity.containsMatchIn(title) && rewardTokens in 0..20 && bridgeRevision >= 0 &&
         bridgeSchedule in setOf(null, "daily", "once") && bridgeCategory in setOf(null, "study", "exercise") &&
         listOfNotNull(bridgeDetails, bridgeAcceptance).all { safeDraftText(it, 0, 480) && !excludedActivity.containsMatchIn(it) }
 

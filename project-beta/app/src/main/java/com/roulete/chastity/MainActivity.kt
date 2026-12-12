@@ -4,6 +4,8 @@ import com.roulete.chastity.bridge.BridgeSimulatorDialog
 import com.roulete.chastity.bridge.AndroidBridgeBusiness
 import com.roulete.chastity.bridge.BridgeDisplay
 import com.roulete.chastity.bridge.publishBusiness
+import com.roulete.chastity.bridge.canClassifyOrdinaryTask
+import com.roulete.chastity.bridge.ordinaryActivity
 import com.roulete.chastity.bridge.BridgeDraftRequest
 import com.roulete.chastity.bridge.BridgeDraftResult
 import com.roulete.chastity.bridge.BridgeDraftStatus
@@ -1102,6 +1104,13 @@ private fun RouleteApp() {
                             validationStatus = missionValidationStatus,
                             onValidateMissions = { validateMissions() },
                             onAdd = { title -> if (!strictActive) state = state.addTask(title) },
+                            onClassify = { selectedTask, category ->
+                                if (softwareOnly && !strictActive && selectedTask.canClassifyOrdinaryTask()) {
+                                    state = state.copy(tasks = state.tasks.map {
+                                        if (it == selectedTask) it.copy(bridgeCategory = category) else it
+                                    })
+                                }
+                            },
                             onEdit = { task, title ->
                                 if (!strictActive && !task.isBridgeDraft && task.missionSource != MissionSource.Daily) {
                                     state = state.editTask(task, title)
@@ -1983,6 +1992,7 @@ private fun TasksScreen(
     validationStatus: String?,
     onValidateMissions: () -> Unit,
     onAdd: (String) -> Unit,
+    onClassify: (DailyTask, String?) -> Unit,
     onEdit: (DailyTask, String) -> Unit,
     onDelete: (DailyTask) -> Unit,
     onTaskChecked: (DailyTask, Boolean) -> Unit,
@@ -2202,11 +2212,19 @@ private fun TasksScreen(
                                 }
                                 if (task.bridgeCategory != null) {
                                     val category = if (task.bridgeCategory == "study") "学习" else "运动"
-                                    val schedule = if (task.bridgeSchedule == "daily") "每日" else "一次性"
+                                    val schedule = if (task.bridgeSchedule == "once") "一次性" else "每日"
                                     Text("$category · $schedule", color = Muted, fontSize = 11.sp)
                                     task.bridgeDetails?.takeIf { it.isNotBlank() }?.let { Text(it, color = Muted, fontSize = 12.sp) }
                                     task.bridgeAcceptance?.takeIf { it.isNotBlank() }?.let { Text("完成标准：$it", color = Muted, fontSize = 12.sp) }
                                     task.bridgeDueAt?.let { Text("截止 $it", color = Muted, fontSize = 11.sp) }
+                                }
+                                if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME && !strictActive && task.canClassifyOrdinaryTask() &&
+                                    !ordinaryActivity.containsMatchIn(task.title) && !task.bridgeArchived) {
+                                    if (task.bridgeCategory == null) {
+                                        Text("未向 Bridge 分享。仅普通任务可标记，标记后按授权共享。", fontSize = 11.sp)
+                                        TextButton(onClick = { onClassify(task, "study") }) { Text("标为学习") }
+                                        TextButton(onClick = { onClassify(task, "exercise") }) { Text("标为运动") }
+                                    } else TextButton(onClick = { onClassify(task, null) }) { Text("取消 Bridge 分类") }
                                 }
                                 task.validationReason?.let {
                                     Text(it, color = Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -4811,6 +4829,7 @@ private fun AppState.editTask(task: DailyTask, title: String): AppState =
                     validationStatus = MissionValidationStatus.Draft,
                     difficulty = null,
                     validationReason = "改过之后需要重新校验。",
+                    bridgeCategory = if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME && !ordinaryActivity.containsMatchIn(title)) null else it.bridgeCategory,
                     missionSource = MissionSource.Custom,
                 )
             } else {
