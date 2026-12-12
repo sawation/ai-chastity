@@ -2,6 +2,12 @@
 
 The source has been verified with synthetic data. No APK was built or uploaded. The public delivery branch uses a single clean fast-forward commit from the previous public baseline, preserving the same tested source tree while leaving the local development history intact.
 
+## Acceptance audit update
+
+The [acceptance matrix](BRIDGE_V3A_ACCEPTANCE_MATRIX.md) tracks the current source, superseding the counts and earlier limits below. This revision passed **227 JVM tests (61 Bridge, zero skipped)** and **19 Node tests**, including the end-to-end JVM Bridge transport and Worker receipt for a targeted task and the hold on balance-bearing receipts until wallet read permission returns. The disposable SQLite migration check covered Room v10 through v18 to v19. Software Debug and ordinary Release Kotlin compiled, and the generated manifest/class audit passed. The previous cloud emulator limitation still applies.
+
+The matching Worker adds one migration, `software-task-refinements.sql`, after the earlier state-read migration. For a v14 sandbox install, apply all seven additive follow-ups in documented order. The updated private sandbox candidate is pending hosted validation. There was no APK build, deployment, hosted mutation, native Chat run or handset test in this audit.
+
 ## Android entry points
 
 The inspection follows the original `MainActivity` home, task and Bridge screens through the existing main-thread state owner. Software countdown start and offline stop use the local timer writer. Confirmations use the sandbox Bridge engine, which checks paired origin, foreground visibility, version and operation-specific permission. Successful writes publish committed task, balance or timer state immediately. An old Compose snapshot cannot overwrite a newer Bridge write epoch. This does not substitute for observing screen refresh on an installed application.

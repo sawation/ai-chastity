@@ -112,6 +112,37 @@ class BridgeSoftwareTasksTest {
         assertEquals(0, JSONObject(empty.receipt!!.taskReportJson!!).getJSONArray("entries").length())
     }
 
+    @Test fun tasksUseScopedCursorAndRetainReviewedCriteria() {
+        val tasks = (1..15).map { DailyTask(id = "test-$it", title = "复习单词 $it", bridgeSchedule = "daily") }
+        val rows = TaskRows(initial.copy(tasks = tasks))
+        val writer = BridgeSoftwareTaskWriter(rows) { now }
+        val first = command(BridgeOrdinaryTaskAction.ListTasks)
+        val filter = first.taskManagement!!.copy(completedFilter = false, scheduleFilter = "daily")
+        fun page(request: BridgeDraftRequest, change: BridgeSoftwareTaskChange): JSONObject {
+            val visible = softwareTaskReadPreview(rows.state.tasks, change, device)
+            val result = writer.run(request.copy(taskManagement = change,
+                approvedTaskRead = softwareTaskReadStamp(visible, device)), rows.state) { true }
+            return JSONObject(result.receipt!!.taskReportJson!!)
+        }
+        val firstPage = page(first, filter)
+        assertEquals(12, firstPage.getJSONArray("entries").length())
+        val second = page(command(BridgeOrdinaryTaskAction.ListTasks),
+            filter.copy(afterTaskRef = firstPage.getString("next_cursor")))
+        assertEquals(3, second.getJSONArray("entries").length())
+        assertFalse(second.has("next_cursor"))
+
+        val update = command(BridgeOrdinaryTaskAction.Update, tasks.first())
+        val withCriteria = update.taskManagement!!.copy(content = content.copy(acceptance = "默写五个新词"))
+        val saved = writer.run(update.copy(taskManagement = withCriteria), rows.state) { true }.originalTask!!.task
+        assertEquals("默写五个新词", saved.bridgeAcceptance)
+        val review = command(BridgeOrdinaryTaskAction.Review, saved)
+        val result = writer.run(review.copy(taskManagement =
+            review.taskManagement!!.copy(difficulty = com.roulete.chastity.MissionDifficulty.Hard)), rows.state) { true }
+        assertEquals(10, result.originalTask!!.task.rewardTokens)
+        val get = command(BridgeOrdinaryTaskAction.Get, result.originalTask.task)
+        assertEquals("默写五个新词", page(get, get.taskManagement!!).getJSONArray("entries").getJSONObject(0).getString("acceptance"))
+    }
+
     private class TaskRows(var state: AppState) : BridgeSoftwareTaskRows {
         private val receipts = mutableListOf<BridgeDraftReceipt>()
         var failReceipt = false

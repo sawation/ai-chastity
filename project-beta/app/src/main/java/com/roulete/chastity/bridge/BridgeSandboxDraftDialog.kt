@@ -150,7 +150,8 @@ internal fun BridgeSandboxDraftDialog(
         if (allowTimer && allowed()) localTimer = readLocalTimer()
         val candidates = if (result?.softwareCompletion == true && allowed()) withContext(Dispatchers.IO) {
             BetalockerDatabase.get(context).dao().getMissions().map { it.toDailyTask() }
-                .filter { it.isOrdinarySoftwareRewardCandidate() }
+                .filter { it.isOrdinarySoftwareRewardCandidate() &&
+                    (result.completionTarget?.matches(it, checkNotNull(result.sandbox).device) != false) }
         } else emptyList()
         val taskChange = result?.taskManagement
         val pairedDevice = result?.sandbox?.device
@@ -162,7 +163,7 @@ internal fun BridgeSandboxDraftDialog(
         val kind = result?.stateRead
         val shareable = if (kind != null && pairedDevice != null && allowed()) withContext(Dispatchers.IO) {
             val rows = RoomBridgeSoftwareSettlementRows(BetalockerDatabase.get(context))
-            BridgeSoftwareStateReader(rows).preview(kind, pairedDevice)?.toString()
+            BridgeSoftwareStateReader(rows).preview(kind, pairedDevice, result.pointReceiptCursor)?.toString()
         } else null
         val target = result?.change?.target?.toString()
         val device = result?.sandbox?.device?.toString()
@@ -184,7 +185,7 @@ internal fun BridgeSandboxDraftDialog(
         }
     }
 
-    fun save(draft: BridgeDraftRequest, decline: Boolean = false) = runAction("正在记录操作结果…") { allowed ->
+    fun save(draft: BridgeDraftRequest, decline: Boolean = false, shareBalances: Boolean = false) = runAction("正在记录操作结果…") { allowed ->
         val localSelection = selectedTask
         val settledPermission = allowSettlement
         val pointPermission = allowPoints
@@ -199,9 +200,9 @@ internal fun BridgeSandboxDraftDialog(
         val approvedState = statePreview.takeIf { draft.stateRead != null }
         val readStamp = if (taskChange?.action?.readsText == true) softwareTaskReadStamp(taskPreview, checkNotNull(draft.sandbox).device) else null
         val gateForAction = { allowed() && (!draft.softwareCompletion || settledPermission) &&
-            (draft.pointsChange == null || pointPermission) && (draft.timerChange == null || timerPermission) && taskPermission && statePermission }
+            (draft.pointsChange == null || pointPermission) && (draft.timerChange == null || timerPermission) && taskPermission && statePermission && (!shareBalances || allowWalletRead) }
         val result = withSandboxDraftEngine(context, gateForAction) { engine ->
-            engine.confirmSandboxDraft(draft.copy(decline = decline, selectedTask = localSelection.takeIf { draft.softwareCompletion }, approvedTaskRead = readStamp, approvedStateRead = approvedState), gateForAction) { request, permitted ->
+            engine.confirmSandboxDraft(draft.copy(decline = decline, selectedTask = localSelection.takeIf { draft.softwareCompletion }, approvedTaskRead = readStamp, approvedStateRead = approvedState, shareCompletionBalances = shareBalances), gateForAction) { request, permitted ->
                 // Commit and publish via the existing main-thread AppStore entry.
                 withContext(Dispatchers.Main.immediate) { currentCreate(request, permitted) }
             }
@@ -209,7 +210,7 @@ internal fun BridgeSandboxDraftDialog(
         if (allowed()) {
             val resultLabel = when (result.status) {
                 BridgeDraftStatus.Saved -> when {
-                    draft.softwareCompletion -> "普通任务已结算 +5 Beta 点"
+                    draft.softwareCompletion -> "普通任务已结算"
                     draft.pointsChange != null -> "Beta 点已调整"
                     draft.timerChange != null -> "纯软件倒计时已调整"
                     draft.taskManagement?.action?.readsText == true -> "普通任务读取已确认"
@@ -270,7 +271,7 @@ internal fun BridgeSandboxDraftDialog(
                 Text(software.label)
                 if (software == BridgeSoftwareStatus.Available && permit != null && claimed == null) {
                     TextButton(enabled = job == null, onClick = { allowSettlement = !allowSettlement }) {
-                        Text(if (allowSettlement) "关闭本页普通任务结算授权" else "授权本页普通任务结算 +5")
+                        Text(if (allowSettlement) "关闭本页普通任务结算授权" else "授权本页普通任务结算")
                     }
                     TextButton(enabled = job == null, onClick = {
                         if (allowPoints) {
@@ -345,7 +346,7 @@ internal fun BridgeSandboxDraftDialog(
                             BridgeOrdinaryTaskAction.ListTasks, BridgeOrdinaryTaskAction.Get -> "向已配对沙盒共享下列任务摘要，确认后才发送。"
                             BridgeOrdinaryTaskAction.Create -> "创建普通任务"
                             BridgeOrdinaryTaskAction.Update -> "更新普通任务并重新审核"
-                            BridgeOrdinaryTaskAction.Review -> "人工审核普通任务，标准奖励 5 点"
+                            BridgeOrdinaryTaskAction.Review -> "人工审核普通任务，核准后奖励 ${(management.difficulty ?: com.roulete.chastity.MissionDifficulty.Easy).tokens} 点"
                             BridgeOrdinaryTaskAction.Archive -> "归档普通任务，保留记录"
                         })
                         taskPreview.forEach {
@@ -358,17 +359,20 @@ internal fun BridgeSandboxDraftDialog(
                             val state = if (it.bridgeArchived) "已归档" else if (it.completed) "已完成" else "未完成"
                             Text("${it.title} · $review · $state · ${it.rewardTokens} 点 · 版本 ${it.bridgeRevision}")
                             if (management.action.readsText) {
-                                it.bridgeSchedule?.let { schedule -> Text(if (schedule == "daily") "每日" else "一次性") }
+                                Text(if (it.ordinaryTaskSchedule() == "daily") "每日" else "一次性")
                             }
-                            if (management.action == BridgeOrdinaryTaskAction.Get) {
+                            if (management.action == BridgeOrdinaryTaskAction.Get || management.action == BridgeOrdinaryTaskAction.Review) {
                                 it.bridgeDetails?.takeIf { detail -> safeDraftText(detail, 0, 480) && !excludedActivity.containsMatchIn(detail) }
                                     ?.let { detail -> Text(detail) }
+                                it.bridgeAcceptance?.takeIf { value -> safeDraftText(value, 1, 320) && !excludedActivity.containsMatchIn(value) }
+                                    ?.let { value -> Text("完成标准：$value") }
                                 it.bridgeDueAt?.let { due -> Text("截止 $due") }
                             }
                         }
                         management.content?.let { content ->
                             Text(content.title)
                             if (content.details.isNotEmpty()) Text(content.details)
+                            content.acceptance?.let { Text("完成标准：$it") }
                             val category = if (content.category == "study") "学习" else "运动"
                             val schedule = if (content.schedule == "daily") "每日" else "一次性"
                             Text("$category · $schedule")
@@ -385,13 +389,19 @@ internal fun BridgeSandboxDraftDialog(
                         Text("Beta 点 $signed · 预期余额版本 ${adjustment.expectedVersion}")
                         Text(adjustment.reason)
                     } else if (draft.softwareCompletion) {
-                        Text("请从本机选择一项已经审核的普通任务。只在你确认实际完成后发放 5 点。")
-                        if (localCandidates.isEmpty()) Text("没有可结算的普通任务，可以拒绝这次请求。")
-                        localCandidates.forEach { task ->
-                            TextButton(enabled = job == null, onClick = { selectedTask = task.id }) {
-                                Text(if (selectedTask == task.id) "已选 · ${task.title}" else task.title)
+                        Text("请从本机选择一项已经审核的普通任务。确认已按完成标准完成后，将发放任务核准的点数。")
+                        if (localCandidates.isEmpty()) Text("没有可结算的普通任务，或指定任务版本已变化。")
+                        if (draft.completionTarget != null && allowWalletRead && selectedTask != null) {
+                            TextButton(enabled = job == null, onClick = { save(draft, shareBalances = true) }) {
+                                Text("确认完成并同时共享结算前后余额")
                             }
                         }
+                        localCandidates.forEach { task ->
+                            TextButton(enabled = job == null, onClick = { selectedTask = task.id }) {
+                                Text((if (selectedTask == task.id) "已选 · " else "") + "${task.title} · +${task.rewardTokens} 点")
+                            }
+                        }
+                        localCandidates.singleOrNull { it.id == selectedTask }?.bridgeAcceptance?.let { Text("完成标准：$it") }
                     } else if (change?.action != BridgeDraftAction.Archive) {
                         Text(draft.title)
                         if (fields.details.isNotEmpty()) Text(fields.details)
@@ -419,7 +429,7 @@ internal fun BridgeSandboxDraftDialog(
                 }
                 draft != null -> TextButton(enabled = job == null && (!draft.softwareCompletion || selectedTask != null), onClick = { save(draft) }) {
                     Text(when {
-                        draft.softwareCompletion -> "确认已完成并结算 5 点"
+                        draft.softwareCompletion -> "确认已完成并结算"
                         draft.pointsChange != null || draft.timerChange != null -> "确认调整并发送回执"
                         draft.taskManagement?.action?.readsText == true -> "确认共享任务摘要"
                         draft.taskManagement != null -> "确认任务操作并发送回执"

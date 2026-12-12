@@ -22,6 +22,7 @@ internal enum class BridgeOrdinaryTaskAction(val wire: String) {
 
 internal data class BridgeSoftwareTaskContent(
     val title: String, val details: String, val category: String, val schedule: String, val dueAt: Instant?,
+    val acceptance: String? = null,
 )
 
 internal data class BridgeSoftwareTaskChange(
@@ -31,9 +32,13 @@ internal data class BridgeSoftwareTaskChange(
     val content: BridgeSoftwareTaskContent?,
     val completedFilter: Boolean? = null,
     val scheduleFilter: String? = null,
+    val afterTaskRef: String? = null,
+    val difficulty: MissionDifficulty? = null,
 ) {
     fun valid(issuedAt: Instant): Boolean {
-        if (action != BridgeOrdinaryTaskAction.ListTasks && (completedFilter != null || scheduleFilter != null)) return false
+        if (action != BridgeOrdinaryTaskAction.ListTasks && (completedFilter != null || scheduleFilter != null || afterTaskRef != null)) return false
+        if (afterTaskRef?.matches(Regex("[0-9a-f]{64}")) == false) return false
+        if (difficulty != null && action != BridgeOrdinaryTaskAction.Review) return false
         if (scheduleFilter != null && scheduleFilter !in setOf("once", "daily")) return false
         if (action.targetsExisting != (reference != null) || reference?.matches(Regex("[0-9a-f]{64}")) == false) return false
         val versionRequired = !action.readsText && action.targetsExisting
@@ -41,7 +46,9 @@ internal data class BridgeSoftwareTaskChange(
         if (action.editsContent != (content != null)) return false
         val supplied = content ?: return true
         return ordinaryTaskTitle(supplied.title) && safeDraftText(supplied.details, 0, 480) &&
-            !excludedActivity.containsMatchIn(supplied.details) && supplied.category in setOf("study", "exercise") &&
+            !excludedActivity.containsMatchIn(supplied.details) &&
+            supplied.acceptance?.let { safeDraftText(it, 1, 320) && !excludedActivity.containsMatchIn(it) } != false &&
+            supplied.category in setOf("study", "exercise") &&
             supplied.schedule in setOf("once", "daily") &&
             supplied.dueAt?.let { it >= issuedAt && it <= issuedAt.plusSeconds(366L * 86_400L) } != false
     }
@@ -53,21 +60,27 @@ private fun ordinaryTaskTitle(title: String) = safeDraftText(title, 1, 80) &&
 internal fun DailyTask.isOriginalSoftwareTask(): Boolean =
     !isBridgeDraft && missionSource == MissionSource.Custom && ordinaryTaskTitle(title) && rewardTokens in 0..20 && bridgeRevision >= 0
 
+internal fun DailyTask.ordinaryTaskSchedule(): String = if (bridgeSchedule == "once") "once" else "daily"
+
 internal fun DailyTask.bridgeTaskReference(device: UUID) = digestTaskFields(device.toString(), id)
 
 internal fun softwareTaskReadStamp(tasks: List<DailyTask>, device: UUID): String =
     digestTaskFields(*tasks.flatMap {
         listOf(it.bridgeTaskReference(device), it.title, it.bridgeRevision.toString(), it.completed.toString(),
             it.bridgeArchived.toString(), it.validationStatus.name, it.rewardTokens.toString(),
-            it.bridgeCategory, it.bridgeSchedule, it.bridgeDueAt, it.bridgeDetails)
+            it.bridgeCategory, it.bridgeSchedule, it.bridgeDueAt, it.bridgeDetails, it.bridgeAcceptance, it.difficulty?.name)
     }.toTypedArray())
 
 internal fun softwareTaskReadPreview(tasks: List<DailyTask>, change: BridgeSoftwareTaskChange, device: UUID): List<DailyTask> =
+    softwareTaskReadPage(tasks, change, device).take(12)
+
+private fun softwareTaskReadPage(tasks: List<DailyTask>, change: BridgeSoftwareTaskChange, device: UUID): List<DailyTask> =
     tasks.filter { it.isOriginalSoftwareTask() &&
+        (change.afterTaskRef == null || it.bridgeTaskReference(device) > change.afterTaskRef) &&
         (change.reference == null || it.bridgeTaskReference(device) == change.reference) &&
         (change.completedFilter == null || it.completed == change.completedFilter) &&
-        (change.scheduleFilter == null || it.bridgeSchedule == change.scheduleFilter) }
-        .sortedBy { it.id }.take(12)
+        (change.scheduleFilter == null || it.ordinaryTaskSchedule() == change.scheduleFilter) }
+        .sortedBy { it.bridgeTaskReference(device) }.take(13)
 
 internal data class BridgeSoftwareTaskProjection(val task: DailyTask, val epoch: Long) {
     fun publish(state: AppState): AppState {
@@ -99,9 +112,11 @@ internal class BridgeSoftwareTaskWriter(
         val operation = request.operationId.toString()
         val key = request.idempotencyKey.toString()
         val edit = change.content
-        val fingerprint = digestTaskFields("ordinary_task", device.toString(), change.action.wire, change.reference, change.expectedRevision?.toString(),
+        val originalFields = arrayOf("ordinary_task", device.toString(), change.action.wire, change.reference, change.expectedRevision?.toString(),
             edit?.title, edit?.details, edit?.category, edit?.schedule, edit?.dueAt?.toString(),
             change.completedFilter?.toString(), change.scheduleFilter, request.issuedAt.toString(), request.expiresAt.toString())
+        val extended = arrayOf(edit?.acceptance, change.afterTaskRef, change.difficulty?.name)
+        val fingerprint = digestTaskFields(*(if (extended.all { it == null }) originalFields else originalFields + extended))
         val prior = rows.receipts(operation, key)
         if (prior.isNotEmpty()) {
             val receipt = prior.singleOrNull() ?: return@transaction BridgeDraftResult(BridgeDraftStatus.Conflict)
@@ -113,7 +128,8 @@ internal class BridgeSoftwareTaskWriter(
         if (now < request.issuedAt) return@transaction BridgeDraftResult(BridgeDraftStatus.Invalid)
         val tasks = rows.originalCustomTasks().filter { it.isOriginalSoftwareTask() }
         val target = change.reference?.let { reference -> tasks.singleOrNull { it.bridgeTaskReference(device) == reference } }
-        val preview = if (change.action.readsText) softwareTaskReadPreview(tasks, change, device) else emptyList()
+        val page = if (change.action.readsText) softwareTaskReadPage(tasks, change, device) else emptyList()
+        val preview = page.take(12)
         val before = rows.meta()
         val current = target?.let { selected -> state.tasks.singleOrNull { it.id == selected.id } }
         val reason = when {
@@ -133,10 +149,9 @@ internal class BridgeSoftwareTaskWriter(
         val report = if (reason != null) null else when (change.action) {
             BridgeOrdinaryTaskAction.ListTasks -> JSONObject().put("entries", JSONArray().apply {
                 preview.forEach { put(it.reportRow(device, includeText = true)) }
-            }).put("truncated", tasks.count {
-                (change.completedFilter == null || it.completed == change.completedFilter) &&
-                    (change.scheduleFilter == null || it.bridgeSchedule == change.scheduleFilter)
-            } > 12)
+            }).put("truncated", page.size > 12).apply {
+                if (page.size > 12) put("next_cursor", preview.last().bridgeTaskReference(device))
+            }
             BridgeOrdinaryTaskAction.Get -> JSONObject().put("entries",
                 JSONArray().put(checkNotNull(target).reportRow(device, includeText = true, details = true))).put("truncated", false)
             else -> {
@@ -175,9 +190,12 @@ internal class BridgeSoftwareTaskWriter(
         BridgeOrdinaryTaskAction.Update -> checkNotNull(previous).withContent(checkNotNull(change.content))
             .copy(bridgeRevision = previous.bridgeRevision + 1, validationStatus = MissionValidationStatus.Draft,
                 difficulty = null, validationReason = null, rewardTokens = 0)
-        BridgeOrdinaryTaskAction.Review -> checkNotNull(previous).copy(bridgeRevision = previous.bridgeRevision + 1,
-            validationStatus = MissionValidationStatus.Validated, difficulty = MissionDifficulty.Easy,
-            validationReason = "本机确认普通任务", rewardTokens = MissionDifficulty.Easy.tokens)
+        BridgeOrdinaryTaskAction.Review -> {
+            val difficulty = change.difficulty ?: MissionDifficulty.Easy
+            checkNotNull(previous).copy(bridgeRevision = previous.bridgeRevision + 1,
+                validationStatus = MissionValidationStatus.Validated, difficulty = difficulty,
+                validationReason = "本机确认普通任务", rewardTokens = difficulty.tokens)
+        }
         BridgeOrdinaryTaskAction.Archive -> checkNotNull(previous).copy(
             bridgeRevision = previous.bridgeRevision + 1, bridgeArchived = true)
         else -> error("Read actions do not mutate tasks")
@@ -185,7 +203,7 @@ internal class BridgeSoftwareTaskWriter(
 
     private fun DailyTask.withContent(content: BridgeSoftwareTaskContent) = copy(
         title = content.title, bridgeCategory = content.category, bridgeDetails = content.details,
-        bridgeSchedule = content.schedule, bridgeDueAt = content.dueAt?.toString(),
+        bridgeAcceptance = content.acceptance, bridgeSchedule = content.schedule, bridgeDueAt = content.dueAt?.toString(),
     )
 
     private fun DailyTask.reportRow(device: UUID, includeText: Boolean, details: Boolean = false) = JSONObject()
@@ -194,10 +212,12 @@ internal class BridgeSoftwareTaskWriter(
         .apply {
             if (includeText) {
                 put("title", title)
-                bridgeSchedule?.takeIf { it in setOf("daily", "once") }?.let { put("schedule", it) }
+                difficulty?.takeIf { it.tokens == rewardTokens }?.let { put("difficulty", it.name) }
+                put("schedule", ordinaryTaskSchedule())
                 bridgeCategory?.takeIf { it in setOf("study", "exercise") }?.let { put("category", it) }
             }
             if (details) {
+                bridgeAcceptance?.takeIf { safeDraftText(it, 1, 320) && !excludedActivity.containsMatchIn(it) }?.let { put("acceptance", it) }
                 bridgeDetails?.takeIf { safeDraftText(it, 0, 480) && !excludedActivity.containsMatchIn(it) }?.let { put("details", it) }
                 bridgeDueAt?.let { runCatching { Instant.parse(it).toString() }.getOrNull() }?.let { put("due_at", it) }
             }

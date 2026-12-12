@@ -4,11 +4,34 @@ import com.roulete.chastity.AppMetaEntity
 import com.roulete.chastity.AppState
 import java.security.MessageDigest
 import java.time.Instant
+import kotlin.math.absoluteValue
 
 private const val MaxTimerSeconds = 86_400
 private const val MaxChangeSeconds = 3_600
-private const val MaxBridgePositiveSeconds = 14_400
+private const val DefaultBridgeSessionSeconds = 14_400
 private const val JsonSafeInteger = 9_007_199_254_740_991L
+
+internal data class BridgeTimerLimits(
+    val perChangeSeconds: Int = MaxChangeSeconds, val perSessionSeconds: Int = DefaultBridgeSessionSeconds,
+) {
+    fun valid() = perChangeSeconds in 60..MaxChangeSeconds &&
+        perSessionSeconds in perChangeSeconds..MaxTimerSeconds
+}
+
+internal object BridgeTimerLimitStore {
+    private const val FileName = "bridge_software_timer_settings"
+    fun read(context: android.content.Context): BridgeTimerLimits {
+        val prefs = context.getSharedPreferences(FileName, android.content.Context.MODE_PRIVATE)
+        return runCatching {
+            BridgeTimerLimits(prefs.getInt("single", MaxChangeSeconds), prefs.getInt("session", DefaultBridgeSessionSeconds))
+        }.getOrNull()?.takeIf { it.valid() } ?: BridgeTimerLimits()
+    }
+
+    fun save(context: android.content.Context, limits: BridgeTimerLimits): Boolean =
+        BridgeSoftwareRuntime.status(context) == BridgeSoftwareStatus.Available && limits.valid() &&
+            context.getSharedPreferences(FileName, android.content.Context.MODE_PRIVATE).edit()
+                .putInt("single", limits.perChangeSeconds).putInt("session", limits.perSessionSeconds).commit()
+}
 
 internal data class BridgeSoftwareTimerChange(
     val deltaSeconds: Int, val expectedVersion: Long, val expectedEndMillis: Long,
@@ -18,11 +41,11 @@ internal data class BridgeSoftwareTimerChange(
 }
 
 internal data class BridgeSoftwareTimerProjection(
-    val endMillis: Long, val revision: Long, val epoch: Long, val positiveSeconds: Int, val startedAtMillis: Long?,
+    val endMillis: Long, val revision: Long, val epoch: Long, val usedSeconds: Int, val startedAtMillis: Long?,
 ) {
     fun publish(state: AppState): AppState = if (epoch <= state.bridgeSettlementEpoch) state else state.copy(
         lockedUntilMillis = endMillis, bridgeSettlementEpoch = epoch, bridgeTimerRevision = revision, bridgeTimerOwned = true,
-        bridgeTimerPositiveSeconds = positiveSeconds, bridgeTimerStartedAtMillis = startedAtMillis,
+        bridgeTimerAdjustmentSeconds = usedSeconds, bridgeTimerStartedAtMillis = startedAtMillis,
     )
 }
 
@@ -42,6 +65,7 @@ internal sealed interface LocalSoftwareTimerAction {
 
 internal class BridgeSoftwareTimerWriter(
     private val rows: BridgeSoftwareTimerRows,
+    private val limits: () -> BridgeTimerLimits = { BridgeTimerLimits() },
     private val clock: () -> Instant = Instant::now,
 ) {
     /** Only the local, attested UI can establish ownership or stop a timer without the network. */
@@ -68,7 +92,7 @@ internal class BridgeSoftwareTimerWriter(
             }
         }
         if (!permitted()) return@transaction BridgeDraftResult(BridgeDraftStatus.Denied)
-        val projection = before.updated(end, if (action == LocalSoftwareTimerAction.Stop) before.bridgeTimerPositiveSeconds else 0)
+        val projection = before.updated(end, if (action == LocalSoftwareTimerAction.Stop) before.bridgeTimerAdjustmentSeconds else 0)
             .let { if (action is LocalSoftwareTimerAction.Start) it.copy(startedAtMillis = now) else it }
         rows.changeTimer(before, projection)
         BridgeDraftResult(BridgeDraftStatus.Saved, timer = projection)
@@ -99,7 +123,9 @@ internal class BridgeSoftwareTimerWriter(
         val before = rows.meta()
         val remaining = before?.lockedUntilMillis?.takeIf { it > now }?.minus(now) ?: 0L
         val newRemaining = (remaining + change.deltaSeconds * 1_000L).coerceAtLeast(0L)
-        val newPositive = (before?.bridgeTimerPositiveSeconds ?: 0) + change.deltaSeconds.coerceAtLeast(0)
+        val activeLimits = limits()
+        val appliedSeconds = (newRemaining - remaining).absoluteValue.secondsCeil()
+        val newUsed = (before?.bridgeTimerAdjustmentSeconds ?: 0).toLong() + appliedSeconds
         val reason = when {
             time >= request.expiresAt -> "expired"
             request.decline -> "declined_on_device"
@@ -107,13 +133,14 @@ internal class BridgeSoftwareTimerWriter(
                 before.lockedUntilMillis != change.expectedEndMillis -> "stale_revision"
             remaining <= 0 -> "no_active_timer"
             before.strictMode || before.proofCheckJson != null || !before.bridgeTimerOwned -> "timer_unavailable"
-            newRemaining > MaxTimerSeconds * 1_000L || newPositive !in 0..MaxBridgePositiveSeconds -> "timer_limit"
+            !activeLimits.valid() || change.deltaSeconds.absoluteValue > activeLimits.perChangeSeconds ||
+                newRemaining > MaxTimerSeconds * 1_000L || newUsed !in 0L..activeLimits.perSessionSeconds.toLong() -> "timer_limit"
             else -> null
         }
         if (!permitted()) return@transaction BridgeDraftResult(BridgeDraftStatus.Denied)
         val projection = if (reason == null) {
             val meta = checkNotNull(before)
-            meta.updated(now + newRemaining, newPositive).also { rows.changeTimer(meta, it) }
+            meta.updated(now + newRemaining, newUsed.toInt()).also { rows.changeTimer(meta, it) }
         } else null
         val outcome = when (reason) {
             null -> "applied"
@@ -133,8 +160,8 @@ internal class BridgeSoftwareTimerWriter(
         bridgeSettlementEpoch == state.bridgeSettlementEpoch && bridgeTimerRevision == state.bridgeTimerRevision &&
         bridgeTimerOwned == state.bridgeTimerOwned
 
-    private fun AppMetaEntity.updated(end: Long, positiveSeconds: Int) =
-        BridgeSoftwareTimerProjection(end, bridgeTimerRevision + 1, bridgeSettlementEpoch + 1, positiveSeconds, bridgeTimerStartedAtMillis)
+    private fun AppMetaEntity.updated(end: Long, usedSeconds: Int) =
+        BridgeSoftwareTimerProjection(end, bridgeTimerRevision + 1, bridgeSettlementEpoch + 1, usedSeconds, bridgeTimerStartedAtMillis)
 
     private fun Long.secondsCeil() = if (this <= 0L) 0L else (this - 1) / 1_000L + 1
 

@@ -51,7 +51,7 @@ data class AppMetaEntity(
     @ColumnInfo(defaultValue = "0") val bridgeBalanceRevision: Long = 0,
     @ColumnInfo(defaultValue = "0") val bridgeTimerRevision: Long = 0,
     @ColumnInfo(defaultValue = "0") val bridgeTimerOwned: Boolean = false,
-    @ColumnInfo(defaultValue = "0") val bridgeTimerPositiveSeconds: Int = 0,
+    @ColumnInfo(name = "bridgeTimerPositiveSeconds", defaultValue = "0") val bridgeTimerAdjustmentSeconds: Int = 0,
     val bridgeTimerStartedAtMillis: Long? = null,
 )
 
@@ -72,6 +72,7 @@ data class MissionEntity(
     val bridgeDueAt: String? = null,
     @ColumnInfo(defaultValue = "0") val bridgeRevision: Int = 0,
     @ColumnInfo(defaultValue = "0") val bridgeArchived: Boolean = false,
+    val bridgeAcceptance: String? = null,
 )
 
 @Entity(tableName = "history_entries")
@@ -162,12 +163,12 @@ interface BetalockerDao {
     fun getMission(id: String): MissionEntity?
 
     @Query("""
-        UPDATE missions SET completed=1,rewardClaimedDay=:day
+        UPDATE missions SET completed=1,rewardClaimedDay=:day,bridgeRevision=bridgeRevision+1
         WHERE id=:id AND id NOT GLOB 'bridge-draft-*' AND title=:title AND missionSource IN ('Custom','Template')
-          AND completed=0 AND validationStatus='Validated' AND rewardTokens=5 AND difficulty='Easy'
+          AND completed=0 AND validationStatus='Validated' AND rewardTokens=:reward AND difficulty=:difficulty AND bridgeRevision=:taskRevision
           AND (rewardClaimedDay IS NULL OR rewardClaimedDay<>:day)
     """)
-    fun completeSoftwareMission(id: String, title: String, day: String): Int
+    fun completeSoftwareMission(id: String, title: String, day: String, reward: Int, difficulty: String, taskRevision: Int): Int
 
     @Query("""
         UPDATE app_meta SET betaTokens=:next,bridgeSettlementEpoch=bridgeSettlementEpoch+1,
@@ -178,20 +179,27 @@ interface BetalockerDao {
     fun settleSoftwareMission(previous: Int, next: Int, epoch: Long, balanceRevision: Long): Int
 
     @Query("""
-        UPDATE app_meta SET lockedUntilMillis=:newEnd,bridgeTimerOwned=1,bridgeTimerPositiveSeconds=:positiveSeconds,
+        UPDATE app_meta SET lockedUntilMillis=:newEnd,bridgeTimerOwned=1,bridgeTimerPositiveSeconds=:usedSeconds,
             bridgeTimerRevision=bridgeTimerRevision+1,bridgeSettlementEpoch=bridgeSettlementEpoch+1,bridgeTimerStartedAtMillis=:started
         WHERE id='state' AND lockedUntilMillis=:oldEnd AND bridgeTimerRevision=:revision
             AND bridgeSettlementEpoch=:epoch AND bridgeTimerOwned=:owned
     """)
-    fun writeSoftwareTimer(oldEnd: Long, newEnd: Long, revision: Long, epoch: Long, owned: Boolean, positiveSeconds: Int, started: Long?): Int
+    fun writeSoftwareTimer(oldEnd: Long, newEnd: Long, revision: Long, epoch: Long, owned: Boolean, usedSeconds: Int, started: Long?): Int
 
     @Query("""
         SELECT receipt.* FROM bridge_draft_receipts AS receipt
         JOIN token_transactions AS token ON token.id=receipt.operationId
         WHERE receipt.sandboxDevice=:device AND (receipt.earnedPoints IS NOT NULL OR receipt.pointsDelta IS NOT NULL)
-        ORDER BY receipt.recordedAt DESC,receipt.operationId LIMIT 12
+          AND (:cursor IS NULL OR EXISTS (
+                SELECT 1 FROM bridge_draft_receipts AS anchor
+                JOIN token_transactions AS anchor_token ON anchor_token.id=anchor.operationId
+                WHERE anchor.operationId=:cursor AND anchor.sandboxDevice=:device
+                  AND (anchor.earnedPoints IS NOT NULL OR anchor.pointsDelta IS NOT NULL)
+                  AND (receipt.recordedAt<anchor.recordedAt OR
+                       (receipt.recordedAt=anchor.recordedAt AND receipt.operationId>anchor.operationId))))
+        ORDER BY receipt.recordedAt DESC,receipt.operationId LIMIT 13
     """)
-    fun getSoftwarePointReceipts(device: String): List<BridgeDraftReceipt>
+    fun getSoftwarePointReceipts(device: String, cursor: String?): List<BridgeDraftReceipt>
 
     @Query("SELECT EXISTS(SELECT 1 FROM bridge_draft_receipts WHERE completionClaim=:claim)")
     fun hasSoftwareMissionClaim(claim: String): Boolean
@@ -352,6 +360,15 @@ interface BetalockerDao {
     @Query("DELETE FROM proof_logs")
     fun clearProofLogs()
 
+    @Query("""
+        DELETE FROM token_transactions
+        WHERE NOT EXISTS (
+            SELECT 1 FROM bridge_draft_receipts AS receipt
+            WHERE receipt.operationId=token_transactions.id AND receipt.sandboxDevice IS NOT NULL
+              AND (receipt.earnedPoints IS NOT NULL OR receipt.pointsDelta IS NOT NULL))
+    """)
+    fun clearUnretainedTokenTransactions()
+
     @Query("DELETE FROM token_transactions")
     fun clearTokenTransactions()
 }
@@ -380,7 +397,7 @@ internal fun requireCompatibleSoftwareDatabase(softwareBuild: Boolean, writeEpoc
         ExpressionPreferenceEntity::class,
         BridgeDraftReceipt::class,
     ],
-    version = 18,
+    version = 19,
     exportSchema = false,
 )
 abstract class BetalockerDatabase : RoomDatabase() {
@@ -503,6 +520,12 @@ abstract class BetalockerDatabase : RoomDatabase() {
             }
         }
 
+        private val addTaskAcceptance = object : Migration(18, 19) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE missions ADD COLUMN bridgeAcceptance TEXT")
+            }
+        }
+
         fun get(context: Context): BetalockerDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -514,7 +537,7 @@ abstract class BetalockerDatabase : RoomDatabase() {
                         addChatPoints, addChatMemory, addMemorySuggestions, addExpressionFeedback,
                         addExpressionLibrary, addExpressionPreferenceScene,
                         addOriginalLegacyMessageId,
-                        addChatReplyVersions, addOwnedChatContext, addBridgeDraftReceipts, addSandboxTaskDrafts, reviseSandboxTaskDrafts, addSoftwareSettlements, addSoftwarePointAdjustments, addSoftwareTimer, addSoftwareTaskReports, addSoftwareStateReports,
+                        addChatReplyVersions, addOwnedChatContext, addBridgeDraftReceipts, addSandboxTaskDrafts, reviseSandboxTaskDrafts, addSoftwareSettlements, addSoftwarePointAdjustments, addSoftwareTimer, addSoftwareTaskReports, addSoftwareStateReports, addTaskAcceptance,
                     )
                     .addCallback(object : RoomDatabase.Callback() {
                         override fun onOpen(db: SupportSQLiteDatabase) {

@@ -59,7 +59,7 @@ class BridgeSoftwareStateTest {
         override fun meta() = state.toMetaEntity()
         override fun receipts(operation: String, key: String) = saved.filter { it.operationId == operation || it.idempotencyKey == key }
         override fun insertReceipt(receipt: BridgeDraftReceipt) { saved += receipt }
-        override fun pointReceipts(device: UUID) = listOf(BridgeDraftReceipt(
+        override fun pointReceipts(device: UUID, cursor: UUID?) = listOf(BridgeDraftReceipt(
             "00000000-0000-4000-8000-000000000001", "fixture-key", "本机信息", "fixture-task", "", "", 1,
             pointsDelta = -3, balanceBefore = 13, balanceAfter = 10, sandboxDevice = device.toString()))
         override fun <T> transaction(block: () -> T): T = block()

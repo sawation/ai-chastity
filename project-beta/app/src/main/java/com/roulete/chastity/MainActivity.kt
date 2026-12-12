@@ -9,6 +9,8 @@ import com.roulete.chastity.bridge.BridgeSoftwareStatus
 import com.roulete.chastity.bridge.BridgeSoftwareSettlementWriter
 import com.roulete.chastity.bridge.BridgeSoftwarePointsWriter
 import com.roulete.chastity.bridge.BridgeSoftwareTimerWriter
+import com.roulete.chastity.bridge.BridgeTimerLimitStore
+import com.roulete.chastity.bridge.BridgeTimerLimits
 import com.roulete.chastity.bridge.BridgeSoftwareTaskWriter
 import com.roulete.chastity.bridge.BridgeSoftwareStateReader
 import com.roulete.chastity.bridge.LocalSoftwareTimerAction
@@ -179,6 +181,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -266,6 +271,7 @@ internal data class DailyTask(
     val missionSource: MissionSource = MissionSource.Custom,
     val bridgeCategory: String? = null,
     val bridgeDetails: String? = null,
+    val bridgeAcceptance: String? = null,
     val bridgeSchedule: String? = null,
     val bridgeDueAt: String? = null,
     val bridgeRevision: Int = 0,
@@ -409,7 +415,7 @@ internal data class AppState(
     val bridgeSettlementEpoch: Long = 0L,
     val bridgeTimerRevision: Long = 0L,
     val bridgeTimerOwned: Boolean = false,
-    val bridgeTimerPositiveSeconds: Int = 0,
+    val bridgeTimerAdjustmentSeconds: Int = 0,
     val bridgeTimerStartedAtMillis: Long? = null,
 )
 
@@ -828,6 +834,19 @@ private fun RouleteApp() {
 
     LaunchedEffect(state) {
         AppStore.save(context, state)
+    }
+
+    if (softwareOnly) {
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        LaunchedEffect(lifecycle) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    val day = todayKey()
+                    if (state.lastResetDay != day) state = state.withDailyReset(legacyTimerEffects = false, today = day)
+                    delay(30_000)
+                }
+            }
+        }
     }
 
     LaunchedEffect(rejectedMissionBlock) {
@@ -1861,6 +1880,11 @@ private fun SoftwareTimerControls(
     val runtime = remember { BridgeSoftwareRuntime.status(context) }
     val active = state.lockedUntilMillis > now
     var minutes by remember { mutableStateOf("25") }
+    val installedLimits = remember { BridgeTimerLimitStore.read(context) }
+    var singleLimit by remember { mutableStateOf((installedLimits.perChangeSeconds / 60).toString()) }
+    var sessionLimit by remember { mutableStateOf((installedLimits.perSessionSeconds / 60).toString()) }
+    var editingLimits by remember { mutableStateOf(false) }
+
     var message by remember { mutableStateOf<String?>(null) }
     fun apply(action: LocalSoftwareTimerAction) {
         message = when (submit(action)) {
@@ -1892,7 +1916,25 @@ private fun SoftwareTimerControls(
                             onClick = { apply(LocalSoftwareTimerAction.Start(checkNotNull(duration))) }) { Text("开始纯软件倒计时") }
                     }
                 }
-                if (state.bridgeTimerOwned) Text("本机计时版本 ${state.bridgeTimerRevision}")
+                if (state.bridgeTimerOwned) {
+                    Text("本机计时版本 ${state.bridgeTimerRevision} · 本轮累计调整 ${state.bridgeTimerAdjustmentSeconds} 秒")
+                }
+                TextButton(onClick = { editingLimits = !editingLimits }) { Text("设置 Bridge 计时上限") }
+                if (editingLimits) {
+                    val one = singleLimit.toIntOrNull()
+                    val total = sessionLimit.toIntOrNull()
+                    val proposed = if (one != null && total != null) BridgeTimerLimits(one * 60, total * 60) else null
+                    OutlinedTextField(singleLimit, { singleLimit = it.filter(Char::isDigit).take(2) },
+                        label = { Text("单次上限（分钟，1–60）") }, singleLine = true)
+                    OutlinedTextField(sessionLimit, { sessionLimit = it.filter(Char::isDigit).take(4) },
+                        label = { Text("单轮累计上限（分钟，最多 1440）") }, singleLine = true)
+                    TextButton(enabled = proposed?.valid() == true, onClick = {
+                        if (proposed != null && BridgeTimerLimitStore.save(context, proposed)) {
+                            editingLimits = false
+                            message = "已保存本机上限。"
+                        } else message = "无法保存本机上限。"
+                    }) { Text("保存上限") }
+                }
             }
             message?.let { Text(it) }
         }
@@ -2154,6 +2196,7 @@ private fun TasksScreen(
                                     val schedule = if (task.bridgeSchedule == "daily") "每日" else "一次性"
                                     Text("$category · $schedule", color = Muted, fontSize = 11.sp)
                                     task.bridgeDetails?.takeIf { it.isNotBlank() }?.let { Text(it, color = Muted, fontSize = 12.sp) }
+                                    task.bridgeAcceptance?.takeIf { it.isNotBlank() }?.let { Text("完成标准：$it", color = Muted, fontSize = 12.sp) }
                                     task.bridgeDueAt?.let { Text("截止 $it", color = Muted, fontSize = 11.sp) }
                                 }
                                 task.validationReason?.let {
@@ -4679,8 +4722,10 @@ private fun RouleteTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = colors, content = content)
 }
 
-internal fun AppState.withDailyReset(legacyTimerEffects: Boolean = !BuildConfig.BRIDGE_SOFTWARE_RUNTIME): AppState {
-    val today = todayKey()
+internal fun AppState.withDailyReset(
+    legacyTimerEffects: Boolean = !BuildConfig.BRIDGE_SOFTWARE_RUNTIME,
+    today: String = todayKey(),
+): AppState {
     if (lastResetDay == today) return this
 
     val incompleteValidated = tasks.legacyMissions().count { task ->
@@ -5598,7 +5643,7 @@ internal object AppStore {
             val snapshot = state.toMetaEntity().copy(bridgeBalanceRevision = if (changedBalance) version + 1 else version)
             val stored = if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME && previous != null) snapshot.copy(
                 lockedUntilMillis = previous.lockedUntilMillis, bridgeTimerRevision = previous.bridgeTimerRevision,
-                bridgeTimerOwned = previous.bridgeTimerOwned, bridgeTimerPositiveSeconds = previous.bridgeTimerPositiveSeconds,
+                bridgeTimerOwned = previous.bridgeTimerOwned, bridgeTimerAdjustmentSeconds = previous.bridgeTimerAdjustmentSeconds,
                 bridgeTimerStartedAtMillis = previous.bridgeTimerStartedAtMillis,
             ) else snapshot
             dao.insertMeta(stored)
@@ -5615,7 +5660,8 @@ internal object AppStore {
             dao.insertHistory(state.history.take(150).map { it.toEntity() })
             dao.clearProofLogs()
             dao.insertProofLogs(state.proofHistory.take(80).map { it.toEntity() })
-            dao.clearTokenTransactions()
+            if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME) dao.clearUnretainedTokenTransactions()
+            else dao.clearTokenTransactions()
             dao.insertTokenTransactions(tokenTransactionsFromHistory(state.history))
             MessageRepository(dao).appendLegacy(state.messages)
             true
@@ -5658,7 +5704,8 @@ internal object AppStore {
         val rows = RoomBridgeSoftwareSettlementRows(BetalockerDatabase.get(context))
         return when {
             request.pointsChange != null -> BridgeSoftwarePointsWriter(rows).adjust(request, state, authorized)
-            request.timerChange != null -> BridgeSoftwareTimerWriter(rows).adjust(request, state, authorized)
+            request.timerChange != null -> BridgeSoftwareTimerWriter(rows, limits = { BridgeTimerLimitStore.read(context) })
+                .adjust(request, state, authorized)
             request.taskManagement != null -> BridgeSoftwareTaskWriter(rows).run(request, state, authorized)
             request.stateRead != null -> BridgeSoftwareStateReader(rows).run(request, authorized)
             else -> BridgeSoftwareSettlementWriter(rows).complete(request, state, authorized)
@@ -5731,7 +5778,7 @@ internal object AppStore {
             bridgeSettlementEpoch = meta.bridgeSettlementEpoch,
             bridgeTimerRevision = meta.bridgeTimerRevision,
             bridgeTimerOwned = meta.bridgeTimerOwned,
-            bridgeTimerPositiveSeconds = meta.bridgeTimerPositiveSeconds,
+            bridgeTimerAdjustmentSeconds = meta.bridgeTimerAdjustmentSeconds,
             bridgeTimerStartedAtMillis = meta.bridgeTimerStartedAtMillis,
             vaultGrantUntil = legacy?.optLong("vaultGrantUntil", 0L) ?: 0L,
             proofChecksEnabled = meta.proofChecksEnabled,
@@ -5948,7 +5995,7 @@ internal fun AppState.toMetaEntity(): AppMetaEntity =
         bridgeSettlementEpoch,
         bridgeTimerRevision = bridgeTimerRevision,
         bridgeTimerOwned = bridgeTimerOwned,
-        bridgeTimerPositiveSeconds = bridgeTimerPositiveSeconds,
+        bridgeTimerAdjustmentSeconds = bridgeTimerAdjustmentSeconds,
         bridgeTimerStartedAtMillis = bridgeTimerStartedAtMillis,
     )
 
@@ -5965,6 +6012,7 @@ internal fun DailyTask.toEntity(): MissionEntity =
         missionSource = missionSource.name,
         bridgeCategory = bridgeCategory,
         bridgeDetails = bridgeDetails,
+        bridgeAcceptance = bridgeAcceptance,
         bridgeSchedule = bridgeSchedule,
         bridgeDueAt = bridgeDueAt,
         bridgeRevision = bridgeRevision,
@@ -5984,6 +6032,7 @@ internal fun MissionEntity.toDailyTask(): DailyTask =
         missionSource = runCatching { MissionSource.valueOf(missionSource) }.getOrDefault(MissionSource.Custom),
         bridgeCategory = bridgeCategory,
         bridgeDetails = bridgeDetails,
+        bridgeAcceptance = bridgeAcceptance,
         bridgeSchedule = bridgeSchedule,
         bridgeDueAt = bridgeDueAt,
         bridgeRevision = bridgeRevision,

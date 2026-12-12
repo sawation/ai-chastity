@@ -71,7 +71,7 @@ class BridgeSoftwareTimerTest {
 
     @Test fun authorizationRecheckExpiryCumulativeLimitAndRollback() {
         val owned = initial.copy(lockedUntilMillis = nowMillis + 5_000, bridgeTimerOwned = true,
-            bridgeTimerPositiveSeconds = 14_399)
+            bridgeTimerAdjustmentSeconds = 14_399)
         val rows = TimerRows(owned)
         val writer = BridgeSoftwareTimerWriter(rows) { now }
         val tooLarge = writer.adjust(request(owned, 2), owned) { true }
@@ -86,7 +86,23 @@ class BridgeSoftwareTimerTest {
         assertEquals(owned, rows.state)
         rows.rejectReceipt = false
         assertEquals(6L, writer.adjust(command, owned) { true }.receipt?.timerAfterRemainingSeconds)
-        assertEquals(14_400, rows.state.bridgeTimerPositiveSeconds)
+        assertEquals(14_400, rows.state.bridgeTimerAdjustmentSeconds)
+    }
+
+    @Test fun configuredCapsIncludeDecreasesAndUseOnlyActualClampedTime() {
+        val state = AppState(lockedUntilMillis = now.toEpochMilli() + 120_000L, bridgeTimerOwned = true)
+        val rows = TimerRows(state)
+        var configured = BridgeTimerLimits(60, 120)
+        val writer = BridgeSoftwareTimerWriter(rows, limits = { configured }) { now }
+        assertEquals("timer_limit", writer.adjust(request(rows.state, -61), rows.state) { true }.receipt?.reason)
+        assertEquals(60, writer.adjust(request(rows.state, -60), rows.state) { true }.timer?.usedSeconds)
+        assertEquals(61, writer.adjust(request(rows.state, 1), rows.state) { true }.timer?.usedSeconds)
+        configured = BridgeTimerLimits(90, 121)
+        assertEquals("timer_limit", writer.adjust(request(rows.state, -90), rows.state) { true }.receipt?.reason)
+        configured = BridgeTimerLimits(90, 122)
+        val clamped = writer.adjust(request(rows.state, -90), rows.state) { true }
+        assertEquals(122, clamped.timer?.usedSeconds)
+        assertEquals(0L, clamped.receipt?.timerAfterRemainingSeconds)
     }
 
     private class TimerRows(var state: AppState) : BridgeSoftwareTimerRows {

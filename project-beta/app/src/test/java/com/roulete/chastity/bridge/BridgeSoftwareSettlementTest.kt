@@ -95,8 +95,45 @@ class BridgeSoftwareSettlementTest {
         assertEquals(12, rows.state.betaTokens)
         val accepted = writer.complete(request(), original) { true }
         assertEquals(5, accepted.receipt?.earnedPoints)
-        assertEquals(2, accepted.settlement?.task?.bridgeRevision)
+        assertEquals(3, accepted.settlement?.task?.bridgeRevision)
         assertTrue(accepted.settlement?.publish(original)?.tasks?.single()?.completed == true)
+    }
+
+    @Test fun existingNativeDifficultySetsRewardAndRejectsMismatchedAmount() {
+        val medium = task.copy(difficulty = MissionDifficulty.Medium, rewardTokens = 7)
+        assertFalse(medium.copy(rewardTokens = 20).isOrdinarySoftwareRewardCandidate())
+        val state = original.copy(tasks = listOf(medium))
+        val rows = SettlementRows(state)
+        val result = BridgeSoftwareSettlementWriter(rows, { now }, { day }).complete(request(), state) { true }
+        assertEquals(7, result.receipt?.earnedPoints)
+        assertEquals(19, rows.state.betaTokens)
+        assertEquals(7, rows.state.history.single().pointsDelta)
+    }
+
+    @Test fun targetedCompletionChecksRevisionAndSharesTotalsOnlyByExplicitApproval() {
+        val rows = SettlementRows(original)
+        val writer = BridgeSoftwareSettlementWriter(rows, { now }, { day })
+        val command = request()
+        val ref = task.bridgeTaskReference(command.sandbox!!.device)
+        val wrong = command.copy(completionTarget = BridgeTaskCompletionTarget(ref, 1))
+        assertEquals(BridgeDraftStatus.Stale, writer.complete(wrong, original) { true }.status)
+        val targeted = wrong.copy(operationId = UUID.randomUUID(), idempotencyKey = UUID.randomUUID(),
+            completionTarget = BridgeTaskCompletionTarget(ref, 0), shareCompletionBalances = true)
+        val result = writer.complete(targeted, original) { true }.receipt!!
+        val report = org.json.JSONObject(result.taskReportJson!!)
+        assertEquals(12, report.getInt("before_balance"))
+        assertEquals(17, report.getInt("after_balance"))
+        assertEquals(targeted.operationId.toString(), report.getString("ledger_id"))
+        assertEquals(ref, report.getString("task_ref"))
+        assertEquals(1, report.getInt("revision"))
+        assertEquals(BridgeSoftwareStateKind.Points.wire, result.stateReportType)
+        assertEquals(result, writer.complete(targeted.copy(shareCompletionBalances = false), rows.state) { true }.receipt)
+
+        val separateRows = SettlementRows(original)
+        val sparse = BridgeSoftwareSettlementWriter(separateRows, { now }, { day })
+            .complete(targeted.copy(shareCompletionBalances = false), original) { true }.receipt!!
+        assertFalse(org.json.JSONObject(sparse.taskReportJson!!).has("before_balance"))
+        assertNull(sparse.stateReportType)
     }
 
     @Test fun provenanceRejectsNonSoftwareOpenButPermitsUnmodifiedDatabase() {
@@ -174,7 +211,7 @@ class BridgeSoftwareSettlementTest {
         override fun settle(selected: DailyTask, day: String, before: com.roulete.chastity.AppMetaEntity, projection: BridgeSoftwareSettlement) {
             assertEquals(selected.id, projection.task?.id)
             assertEquals(day, projection.task?.rewardClaimedDay)
-            assertEquals(before.betaTokens + 5, projection.balance)
+            assertEquals(before.betaTokens + selected.rewardTokens, projection.balance)
             adjustBalance(before, projection)
         }
         override fun adjustBalance(before: com.roulete.chastity.AppMetaEntity, projection: BridgeSoftwareSettlement) {

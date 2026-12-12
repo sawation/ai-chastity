@@ -208,7 +208,7 @@ test("all ordered D1 migrations preserve v14 receipts and let an old client fini
     f.sqlite.close();
 });
 
-test("software completion has capability-gated delivery, a fixed reward and sparse receipt", async () => {
+test("software completion has capability-gated delivery, a native reward and sparse receipt", async () => {
     const f = fixture();
     const toolName = "sandbox_complete_ordinary_task";
     const args = { namespace, device_id: device, idempotency_key: key };
@@ -351,5 +351,84 @@ test("the two software-state read scopes reject cross-capability claims and out-
     assert.equal((await f.mobile("receipt", pointsReceipt)).status, 200);
     const observed = await f.tool("get", { namespace, operation_id: points.operation_id });
     assert.equal(observed.state_report.balance, 56);
+    f.sqlite.close();
+});
+
+test("native difficulty, task criteria and paginated reads travel through the authorized queue", async () => {
+    const f = fixture();
+    const options = { db: f.db, clock: () => fixed, owner: "fixture-owner", canTargetDevice: async () => true };
+    const queue = (name, args = {}) => callSandboxTaskDraftTool("sandbox_" + name, {
+        namespace, device_id: device, idempotency_key: key, ...args,
+    }, options);
+    const reference = (n) => n.toString(16).padStart(64, "0");
+    const recorded_at = new Date(fixed).toISOString();
+    const content = { title: "复习单词", category: "study", schedule: "daily", acceptance: "默写三个词" };
+    assert.equal((await queue("create_ordinary_task", { ...content, acceptance: "拍照" })).error, "invalid_fields");
+    const created = await queue("create_ordinary_task", content);
+    assert.equal((await (await f.mobile("claim", { software_task_create: 1 })).json()).operation.acceptance, content.acceptance);
+    const row = { task_ref: reference(1), revision: 0, archived: false, completed: false, review: "Draft", reward_points: 0 };
+    const accept = (operation_id, idempotency_key, task_report) =>
+        f.mobile("receipt", { operation_id, idempotency_key, status: "applied", recorded_at, task_report });
+    assert.equal((await accept(created.operation_id, key, { entries: [row], truncated: false })).status, 200);
+
+    const reviewKey = crypto.randomUUID();
+    const reviewed = await queue("review_ordinary_task", {
+        task_ref: row.task_ref, expected_task_revision: 0, difficulty: "Hard", idempotency_key: reviewKey,
+    });
+    assert.equal((await (await f.mobile("claim", { software_task_review: 1 })).json()).operation.difficulty, "Hard");
+    const reviewedRow = { ...row, revision: 1, review: "Validated", reward_points: 10 };
+    assert.equal((await accept(reviewed.operation_id, reviewKey, { entries: [{ ...reviewedRow, reward_points: 5 }], truncated: false })).status, 400);
+    assert.equal((await accept(reviewed.operation_id, reviewKey, { entries: [reviewedRow], truncated: false })).status, 200);
+
+    const pageKey = crypto.randomUUID();
+    const page = await queue("list_ordinary_tasks", { after_task_ref: row.task_ref, idempotency_key: pageKey });
+    assert.equal((await (await f.mobile("claim", { software_task_read: 1 })).json()).operation.after_task_ref, row.task_ref);
+    const entries = Array.from({ length: 12 }, (_, index) => ({
+        ...reviewedRow, task_ref: reference(index + 2), title: "复习单词", schedule: "daily", difficulty: "Hard",
+    }));
+    assert.equal((await accept(page.operation_id, pageKey, { entries, truncated: true, next_cursor: reference(1) })).status, 400);
+    assert.equal((await accept(page.operation_id, pageKey, { entries, truncated: true, next_cursor: reference(13) })).status, 200);
+    assert.equal((await f.tool("get", { namespace, operation_id: page.operation_id })).task_report.next_cursor, reference(13));
+    f.sqlite.close();
+});
+
+test("targeted completion bonds the disclosed task and version to the receipt", async () => {
+    const f = fixture();
+    const options = { db: f.db, clock: () => fixed, owner: "fixture-owner", canTargetDevice: async () => true };
+    const args = { namespace, device_id: device, idempotency_key: key, task_ref: "3".repeat(64), expected_task_revision: 4 };
+    const noRevision = { ...args };
+    delete noRevision.expected_task_revision;
+    assert.equal((await callSandboxTaskDraftTool("sandbox_complete_ordinary_task", noRevision, options)).error, "invalid_fields");
+    const queued = await callSandboxTaskDraftTool("sandbox_complete_ordinary_task", args, options);
+    const claim = (await (await f.mobile("claim", { software_completion: 1 })).json()).operation;
+    assert.equal(claim.task_ref, args.task_ref);
+    assert.equal(claim.expected_task_revision, 4);
+    const basic = { operation_id: queued.operation_id, idempotency_key: key, status: "applied",
+        recorded_at: new Date(fixed).toISOString(), earned_points: 7 };
+    assert.equal((await f.mobile("receipt", basic)).status, 409);
+    const report = { task_ref: args.task_ref, completed: true, revision: 5, ledger_id: queued.operation_id };
+    assert.equal((await f.mobile("receipt", { ...basic, completion_report: { ...report, before_balance: 10, after_balance: 15 } })).status, 400);
+    assert.equal((await f.mobile("receipt", { ...basic, completion_report: report })).status, 200);
+    assert.equal((await f.mobile("receipt", { ...basic, completion_report: report })).status, 200);
+    assert.deepEqual((await f.tool("get", { namespace, operation_id: queued.operation_id })).completion_report, report);
+    f.sqlite.close();
+});
+
+test("ledger pagination retains the last disclosed operation ID", async () => {
+    const f = fixture();
+    const options = { db: f.db, clock: () => fixed, owner: "fixture-owner", canTargetDevice: async () => true };
+    const cursor = crypto.randomUUID();
+    const args = { namespace, device_id: device, idempotency_key: key, before_operation_id: cursor };
+    const queued = await callSandboxTaskDraftTool("sandbox_list_point_transactions", args, options);
+    const operation = (await (await f.mobile("claim", { software_wallet_read: 1 })).json()).operation;
+    assert.equal(operation.before_operation_id, cursor);
+    const tx = Array.from({ length: 12 }, () => ({ operation_id: crypto.randomUUID(), points_delta: 7,
+        source: "ordinary_task", reason: null, before_balance: 2, after_balance: 9, recorded_at_millis: fixed - 1 }));
+    const receipt = { operation_id: queued.operation_id, idempotency_key: key, status: "applied", recorded_at: new Date(fixed).toISOString() };
+    const send = (next_cursor) => f.mobile("receipt", { ...receipt, state_report: { transactions: tx, next_cursor } });
+    assert.equal((await send(cursor)).status, 400);
+    const last = tx.at(-1).operation_id;
+    assert.equal((await send(last)).status, 200);
+    assert.equal((await f.tool("get", { namespace, operation_id: queued.operation_id })).state_report.next_cursor, last);
     f.sqlite.close();
 });

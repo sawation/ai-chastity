@@ -36,6 +36,8 @@ const taskActions = new Map([
 const taskRefValid = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const taskActivity = /学习|复习|单词|词汇|课文|课程|阅读|读书|写作|作业|语法|听力|日语|英语|数学|运动|锻炼|慢跑|跑步|散步|拉伸|步行|瑜伽|cycling|reading|study|exercise|walking/iu;
 const taskExcluded = /实体|身体|硬件|穿戴|佩戴|取下|物理|蓝牙|证明|拍照|验收|限制|监督|胁迫|电击|钥匙|安全退出/u;
+const nativeRewards = new Map([["Easy", 5], ["Medium", 7], ["Hard", 10], ["Hardcore", 20]]);
+const nativeReward = (value) => [...nativeRewards.values()].includes(value);
 const taskTitle = (value) => safeText(value, 1, 80) && taskActivity.test(value) && !taskExcluded.test(value);
 const iso = (value) => new Date(value).toISOString();
 const json = (body, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
@@ -57,7 +59,8 @@ function summarize(row, at) {
 }
 
 function resultFields(row) {
-    if (row.software_completion === 1) return { earned_points: row.earned_points };
+    if (row.software_completion === 1) return { earned_points: row.earned_points,
+        ...(row.completion_report_json === null ? {} : { completion_report: JSON.parse(row.completion_report_json) }) };
     if (row.task_management !== null) return { task_report: JSON.parse(row.task_report_json) };
     if (row.state_read_kind !== null) return { state_report: JSON.parse(row.state_report_json) };
     if (row.timer_delta_seconds !== null) {
@@ -76,13 +79,17 @@ function wire(row) {
         namespace, operation_id: row.operation_id, idempotency_key: row.idempotency_key,
         type: row.state_read_kind !== null ? "read_software_state" : row.task_management !== null ? "manage_ordinary_task" : row.timer_delta_seconds !== null ? "adjust_timer" : row.requested_points_delta !== null ? "adjust_points" : row.software_completion === 1 ? "complete_ordinary_task" : row.command_type, status: "processing", created_at: iso(row.created_at), expires_at: iso(row.expires_at),
     };
-    if (row.state_read_kind !== null) return { ...operation, state_kind: row.state_read_kind };
+    if (row.state_read_kind !== null) return { ...operation, state_kind: row.state_read_kind,
+        ...(row.before_operation_id === null ? {} : { before_operation_id: row.before_operation_id }) };
     if (row.task_management !== null) {
         operation.task_action = row.task_management;
         if (row.task_ref !== null) operation.task_ref = row.task_ref;
         if (row.expected_task_revision !== null) operation.expected_task_revision = row.expected_task_revision;
         if (row.completed_filter !== null) operation.completed_filter = row.completed_filter === 1;
         if (row.schedule_filter !== null) operation.schedule_filter = row.schedule_filter;
+        if (row.after_task_ref !== null) operation.after_task_ref = row.after_task_ref;
+        if (row.task_difficulty !== null) operation.difficulty = row.task_difficulty;
+        if (row.task_acceptance !== null) operation.acceptance = row.task_acceptance;
         if (["create", "update"].includes(row.task_management)) Object.assign(operation, {
             title: row.title, details: row.details, category: row.category, schedule: row.schedule,
             due_at: row.due_at === null ? null : iso(row.due_at),
@@ -95,6 +102,9 @@ function wire(row) {
     }
     if (row.requested_points_delta !== null) {
         return { ...operation, delta: row.requested_points_delta, expected_balance_version: row.expected_balance_version, reason: row.details };
+    }
+    if (row.software_completion === 1 && row.task_ref !== null) {
+        return { ...operation, task_ref: row.task_ref, expected_task_revision: row.expected_task_revision };
     }
     if (row.software_completion !== 1 && row.command_type !== "archive_task_draft") {
         Object.assign(operation, {
@@ -145,7 +155,8 @@ export async function callSandboxTaskDraftTool(name, args, { db, owner, canTarge
 
 async function enqueue(db, owner, args, command, canTargetDevice, at, completing, adjustingPoints, adjustingTimer, management, stateKind) {
     const revise = command !== "create_task_draft";
-    const taskTarget = management !== null && !["list", "create"].includes(management);
+    const taskTarget = (management !== null && !["list", "create"].includes(management)) ||
+        (completing && (Object.hasOwn(args, "task_ref") || Object.hasOwn(args, "expected_task_revision")));
     const taskRevision = taskTarget && management !== "get";
     const taskContent = ["create", "update"].includes(management);
     const noContent = completing || adjustingPoints || adjustingTimer || stateKind !== null ||
@@ -156,15 +167,22 @@ async function enqueue(db, owner, args, command, canTargetDevice, at, completing
     if (adjustingTimer) required.push("delta_seconds", "expected_timer_version", "expected_end_millis");
     if (revise) required.push("target_operation_id", "expected_revision");
     if (taskTarget) required.push("task_ref");
-    if (management === "list") optional.push("completed_filter", "schedule_filter");
+    if (management === "list") optional.push("completed_filter", "schedule_filter", "after_task_ref");
+    if (management === "review") optional.push("difficulty");
+    if (stateKind === "point_transactions") optional.push("before_operation_id");
+    if (taskContent) optional.push("acceptance");
     if (taskRevision) required.push("expected_task_revision");
     if (!noContent) {
         required.push("title", "category", "schedule");
-        optional.push("details", "due_at");
+        optional.push("details", "due_at", "acceptance");
     }
     if (!shape(args, required, optional) || args.namespace !== namespace ||
         !isUuid(args.device_id) || !isUuid(args.idempotency_key)) return invalid();
     if (taskTarget && !taskRefValid(args.task_ref)) return invalid();
+    if (Object.hasOwn(args, "before_operation_id") && !isUuid(args.before_operation_id)) return invalid();
+    if (Object.hasOwn(args, "after_task_ref") && !taskRefValid(args.after_task_ref)) return invalid();
+    if (Object.hasOwn(args, "difficulty") && !nativeRewards.has(args.difficulty)) return invalid();
+    if (Object.hasOwn(args, "acceptance") && (!safeText(args.acceptance, 1, 320) || taskExcluded.test(args.acceptance))) return invalid();
     if (Object.hasOwn(args, "completed_filter") && typeof args.completed_filter !== "boolean") return invalid();
     if (Object.hasOwn(args, "schedule_filter") && !["daily", "once"].includes(args.schedule_filter)) return invalid();
     if (taskRevision && (!Number.isInteger(args.expected_task_revision) || args.expected_task_revision < 0 ||
@@ -202,6 +220,10 @@ async function enqueue(db, owner, args, command, canTargetDevice, at, completing
     const taskRev = args.expected_task_revision ?? null;
     const completedFilter = Object.hasOwn(args, "completed_filter") ? Number(args.completed_filter) : null;
     const scheduleFilter = args.schedule_filter ?? null;
+    const afterTaskRef = args.after_task_ref ?? null;
+    const taskDifficulty = args.difficulty ?? null;
+    const taskAcceptance = args.acceptance ?? null;
+    const beforeOperationId = args.before_operation_id ?? null;
     // Archive carries no text on the wire; category/schedule are inert SQL compatibility values.
     const category = args.category ?? "study";
     const schedule = args.schedule ?? "once";
@@ -218,12 +240,12 @@ async function enqueue(db, owner, args, command, canTargetDevice, at, completing
             db.prepare(`INSERT INTO ${table}
                 (owner_key,operation_id,idempotency_key,device_id,title,details,category,schedule,due_at,created_at,expires_at,ttl_seconds,status,
                  command_type,target_operation_id,expected_revision,software_completion,requested_points_delta,expected_balance_version,
-                 timer_delta_seconds,expected_timer_version,expected_end_millis,task_management,task_ref,expected_task_revision,completed_filter,schedule_filter,state_read_kind)
-                SELECT ?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                 timer_delta_seconds,expected_timer_version,expected_end_millis,task_management,task_ref,expected_task_revision,completed_filter,schedule_filter,state_read_kind,after_task_ref,task_difficulty,task_acceptance,before_operation_id)
+                SELECT ?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
                 WHERE (SELECT count(*) FROM ${table}
                     WHERE owner_key=? AND status IN ('pending','processing') AND expires_at>?) < 64
                 ON CONFLICT(owner_key,idempotency_key) DO NOTHING`).bind(owner, operation, args.idempotency_key, args.device_id,
-                title, details, category, schedule, due, at, at + ttl * 1000, ttl, command, target, revision, completing ? 1 : 0, delta, balanceVersion, timeDelta, timerVersion, timerEnd, management, taskRef, taskRev, completedFilter, scheduleFilter, stateKind, owner, at),
+                title, details, category, schedule, due, at, at + ttl * 1000, ttl, command, target, revision, completing ? 1 : 0, delta, balanceVersion, timeDelta, timerVersion, timerEnd, management, taskRef, taskRev, completedFilter, scheduleFilter, stateKind, afterTaskRef, taskDifficulty, taskAcceptance, beforeOperationId, owner, at),
             keyQuery.bind(owner, args.idempotency_key),
         ]);
         row = results[1].results[0];
@@ -235,7 +257,8 @@ async function enqueue(db, owner, args, command, canTargetDevice, at, completing
         row.requested_points_delta !== delta || row.expected_balance_version !== balanceVersion ||
         row.timer_delta_seconds !== timeDelta || row.expected_timer_version !== timerVersion || row.expected_end_millis !== timerEnd ||
         row.task_management !== management || row.task_ref !== taskRef || row.expected_task_revision !== taskRev ||
-        row.completed_filter !== completedFilter || row.schedule_filter !== scheduleFilter || row.state_read_kind !== stateKind) {
+        row.completed_filter !== completedFilter || row.schedule_filter !== scheduleFilter || row.state_read_kind !== stateKind ||
+        row.after_task_ref !== afterTaskRef || row.task_difficulty !== taskDifficulty || row.task_acceptance !== taskAcceptance || row.before_operation_id !== beforeOperationId) {
         return { error: "idempotency_conflict" };
     }
     return summarize(row, at);
@@ -333,7 +356,7 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
 }
 
 async function acceptReceipt(db, owner, device, body, at) {
-    if (!shape(body, ["operation_id", "idempotency_key", "status", "recorded_at"], ["reason", "task_revision", "earned_points", "points_delta", "balance_version", "task_report", "state_report", ...timerReceiptFields]) ||
+    if (!shape(body, ["operation_id", "idempotency_key", "status", "recorded_at"], ["reason", "task_revision", "earned_points", "points_delta", "balance_version", "task_report", "state_report", "completion_report", ...timerReceiptFields]) ||
         !isUuid(body.operation_id) || !isUuid(body.idempotency_key)) return json(invalid(), 400);
     const recorded = moment(body.recorded_at);
     if (!Number.isFinite(recorded) || recorded > at + 60_000) return json(invalid(), 400);
@@ -355,22 +378,24 @@ async function acceptReceipt(db, owner, device, body, at) {
         beforeSeconds === Math.ceil((beforeEnd - recorded) / 1000) && afterSeconds === Math.ceil((afterEnd - recorded) / 1000) &&
         afterSeconds <= 86400 && !hasPoints && !Object.hasOwn(body, "earned_points") && !Object.hasOwn(body, "task_revision");
     const hasReport = Object.hasOwn(body, "task_report");
+    const hasCompletion = Object.hasOwn(body, "completion_report");
     const hasStateReport = Object.hasOwn(body, "state_report");
     const valid = status === "applied" ? !Object.hasOwn(body, "reason") &&
-        (!Object.hasOwn(body, "earned_points") || (earned === 5 && !Object.hasOwn(body, "task_revision"))) &&
+        (!hasCompletion || (nativeReward(earned) && !hasReport && !hasStateReport && !hasTimer && !hasPoints)) &&
+        (!Object.hasOwn(body, "earned_points") || (nativeReward(earned) && !Object.hasOwn(body, "task_revision"))) &&
         (!Object.hasOwn(body, "task_revision") || (Number.isInteger(revision) && revision > 0 && revision <= 2147483647)) &&
         (!hasStateReport || (!hasReport && !hasTimer && !hasPoints &&
             !Object.hasOwn(body, "earned_points") && !Object.hasOwn(body, "task_revision"))) &&
         (!hasReport || (!hasTimer && !hasPoints && !Object.hasOwn(body, "earned_points") && !Object.hasOwn(body, "task_revision"))) &&
         (!hasTimer || validTimer) && (!hasPoints || (pointDeltaValid(delta) && Number.isSafeInteger(balanceVersion) && balanceVersion > 0 &&
             !Object.hasOwn(body, "task_revision") && !Object.hasOwn(body, "earned_points")))
-        : !hasStateReport && !hasReport && !hasTimer && !hasPoints && !Object.hasOwn(body, "task_revision") && !Object.hasOwn(body, "earned_points") &&
+        : !hasCompletion && !hasStateReport && !hasReport && !hasTimer && !hasPoints && !Object.hasOwn(body, "task_revision") && !Object.hasOwn(body, "earned_points") &&
           ((status === "rejected" && reason === "declined_on_device") ||
            (status === "failed" && ["stale_revision", "task_unavailable", "expired", "points_out_of_range", ...timerReasons].includes(reason)));
     if (!valid) return json(invalid(), 400);
     let taskReportJson = null;
     if (hasReport) {
-        const requested = await db.prepare(`SELECT task_management,task_ref,expected_task_revision,completed_filter,schedule_filter FROM ${table}
+        const requested = await db.prepare(`SELECT task_management,task_ref,expected_task_revision,completed_filter,schedule_filter,after_task_ref,task_difficulty FROM ${table}
             WHERE owner_key=? AND device_id=? AND operation_id=? AND idempotency_key=?`)
             .bind(owner, device, body.operation_id, body.idempotency_key).first();
         taskReportJson = validatedTaskReport(body.task_report, requested);
@@ -378,15 +403,23 @@ async function acceptReceipt(db, owner, device, body, at) {
     }
     let stateReportJson = null;
     if (hasStateReport) {
-        const request = await db.prepare(`SELECT state_read_kind FROM ${table}
+        const request = await db.prepare(`SELECT state_read_kind,before_operation_id FROM ${table}
             WHERE owner_key=? AND device_id=? AND operation_id=? AND idempotency_key=?`)
             .bind(owner, device, body.operation_id, body.idempotency_key).first();
-        stateReportJson = validatedStateReport(body.state_report, request?.state_read_kind, recorded);
+        stateReportJson = validatedStateReport(body.state_report, request?.state_read_kind, recorded, request?.before_operation_id);
         if (stateReportJson === null) return json(invalid(), 400);
+    }
+    let completionReportJson = null;
+    if (hasCompletion) {
+        const request = await db.prepare(`SELECT software_completion,task_ref,expected_task_revision FROM ${table}
+            WHERE owner_key=? AND device_id=? AND operation_id=? AND idempotency_key=?`)
+            .bind(owner, device, body.operation_id, body.idempotency_key).first();
+        completionReportJson = validatedCompletionReport(body.completion_report, request, body.operation_id, earned);
+        if (completionReportJson === null) return json(invalid(), 400);
     }
     const result = await db.batch([
         db.prepare(`UPDATE ${table} SET status='applied', recorded_at=?, received_at=?, decision_status=?, decision_reason=?, task_revision=?, earned_points=?, balance_version=?,
-            timer_version=?,timer_after_end_millis=?,timer_before_remaining_seconds=?,timer_after_remaining_seconds=?,task_report_json=?,state_report_json=?
+            timer_version=?,timer_after_end_millis=?,timer_before_remaining_seconds=?,timer_after_remaining_seconds=?,task_report_json=?,state_report_json=?,completion_report_json=?
             WHERE owner_key=? AND device_id=? AND operation_id=? AND idempotency_key=? AND status='processing'
             AND created_at<=? AND ((?='expired' AND expires_at<=?) OR (COALESCE(?,'')<>'expired' AND expires_at>?))
             AND (COALESCE(?,'')<>'points_out_of_range' OR requested_points_delta IS NOT NULL)
@@ -397,12 +430,12 @@ async function acceptReceipt(db, owner, device, body, at) {
                          AND max(?, expected_end_millis + timer_delta_seconds*1000)=?)
                 OR (timer_delta_seconds IS NULL AND ? IS NULL AND ((requested_points_delta=? AND expected_balance_version+1=?)
                 OR (requested_points_delta IS NULL AND ? IS NULL AND
-                    ((software_completion=1 AND ?=5) OR (software_completion=0 AND ? IS NULL
+                    ((software_completion=1 AND ? IS NOT NULL AND ((task_ref IS NULL AND ? IS NULL) OR (task_ref IS NOT NULL AND ? IS NOT NULL))) OR (software_completion=0 AND ? IS NULL
                         AND ((command_type='create_task_draft' AND ? IS NULL) OR expected_revision+1=?)))))))))))`)
-            .bind(recorded, at, status, reason, revision, earned, balanceVersion, timerVersion, afterEnd, beforeSeconds, afterSeconds, taskReportJson, stateReportJson,
+            .bind(recorded, at, status, reason, revision, earned, balanceVersion, timerVersion, afterEnd, beforeSeconds, afterSeconds, taskReportJson, stateReportJson, completionReportJson,
                 owner, device, body.operation_id, body.idempotency_key, recorded, reason, recorded, reason, recorded,
                 reason, timerReasons.has(reason) ? 1 : 0, status, stateReportJson, stateReportJson, taskReportJson, taskReportJson, timerVersion, beforeEnd, recorded, afterEnd, timerVersion,
-                delta, balanceVersion, delta, earned, earned, revision, revision),
+                delta, balanceVersion, delta, earned, completionReportJson, completionReportJson, earned, revision, revision),
         db.prepare(`SELECT * FROM ${table} WHERE owner_key=? AND device_id=? AND operation_id=? AND idempotency_key=?`)
             .bind(owner, device, body.operation_id, body.idempotency_key),
     ]);
@@ -410,24 +443,36 @@ async function acceptReceipt(db, owner, device, body, at) {
     if (row?.status !== "applied" || row.recorded_at !== recorded || (row.decision_status ?? "applied") !== status ||
         row.decision_reason !== reason || row.task_revision !== revision || row.earned_points !== earned || row.balance_version !== balanceVersion ||
         (status === "applied" && (row.requested_points_delta ?? null) !== delta) ||
-        row.task_report_json !== taskReportJson || row.state_report_json !== stateReportJson || row.timer_version !== timerVersion || row.timer_after_end_millis !== afterEnd ||
+        row.completion_report_json !== completionReportJson || row.task_report_json !== taskReportJson || row.state_report_json !== stateReportJson || row.timer_version !== timerVersion || row.timer_after_end_millis !== afterEnd ||
         row.timer_before_remaining_seconds !== beforeSeconds || row.timer_after_remaining_seconds !== afterSeconds ||
         (hasTimer && (row.expected_end_millis !== beforeEnd || row.timer_delta_seconds === null))) return json({ error: "receipt_conflict" }, 409);
     return json({ operation_id: row.operation_id, status });
 }
 
 
+function validatedCompletionReport(report, request, operationId, earned) {
+    const fields = ["task_ref", "completed", "revision", "ledger_id"];
+    if (request?.software_completion !== 1 || !taskRefValid(request.task_ref) ||
+        !shape(report, fields, ["before_balance", "after_balance"]) || report.task_ref !== request.task_ref ||
+        report.completed !== true || report.revision !== request.expected_task_revision + 1 || report.ledger_id !== operationId) return null;
+    const sharesBalances = Object.hasOwn(report, "before_balance") || Object.hasOwn(report, "after_balance");
+    if (sharesBalances && (![report.before_balance, report.after_balance].every((value) =>
+        Number.isInteger(value) && value >= 0 && value <= 2147483647) || report.after_balance - report.before_balance !== earned)) return null;
+    return JSON.stringify(Object.fromEntries((sharesBalances ? [...fields, "before_balance", "after_balance"] : fields)
+        .map((field) => [field, report[field]])));
+}
+
 function validatedTaskReport(report, request) {
     const action = request?.task_management;
-    if (!action || !shape(report, ["entries", "truncated"]) || typeof report.truncated !== "boolean" ||
+    if (!action || !shape(report, ["entries", "truncated"], action === "list" ? ["next_cursor"] : []) || typeof report.truncated !== "boolean" ||
         !Array.isArray(report.entries) || report.entries.length > 12) return null;
     if (action !== "list" && (report.entries.length !== 1 || report.truncated)) return null;
     if (report.truncated && report.entries.length !== 12) return null;
     const includeText = action === "get" || action === "list";
     const fields = ["task_ref", "revision", "archived", "completed", "review", "reward_points"];
     if (includeText) fields.push("title");
-    const optional = includeText ? ["schedule", "category"] : [];
-    if (action === "get") optional.push("details", "due_at");
+    const optional = includeText ? ["schedule", "category", "difficulty"] : [];
+    if (action === "get") optional.push("details", "due_at", "acceptance");
     const entries = [];
     for (const item of report.entries) {
         if (!shape(item, fields, optional) || !taskRefValid(item.task_ref) || !Number.isInteger(item.revision) || item.revision < 0 ||
@@ -437,6 +482,8 @@ function validatedTaskReport(report, request) {
             (includeText && !taskTitle(item.title)) || (request.task_ref !== null && item.task_ref !== request.task_ref)) return null;
         if (Object.hasOwn(item, "category") && !["study", "exercise"].includes(item.category)) return null;
         if (Object.hasOwn(item, "schedule") && !["daily", "once"].includes(item.schedule)) return null;
+        if (Object.hasOwn(item, "difficulty") && nativeRewards.get(item.difficulty) !== item.reward_points) return null;
+        if (Object.hasOwn(item, "acceptance") && (!safeText(item.acceptance, 1, 320) || taskExcluded.test(item.acceptance))) return null;
         if (Object.hasOwn(item, "details") && (!safeText(item.details, 0, 480) || taskExcluded.test(item.details))) return null;
         if (Object.hasOwn(item, "due_at") && !Number.isFinite(moment(item.due_at))) return null;
         if (request.completed_filter !== null && item.completed !== (request.completed_filter === 1)) return null;
@@ -444,17 +491,26 @@ function validatedTaskReport(report, request) {
         if (action === "create" && (item.revision !== 0 || item.review !== "Draft" || item.archived || item.completed || item.reward_points !== 0)) return null;
         if (!includeText && action !== "create" && item.revision !== request.expected_task_revision + 1) return null;
         if (action === "update" && (item.review !== "Draft" || item.archived || item.completed || item.reward_points !== 0)) return null;
-        if (action === "review" && (item.review !== "Validated" || item.archived || item.completed || item.reward_points !== 5)) return null;
+        if (action === "review" && (item.review !== "Validated" || item.archived || item.completed || item.reward_points !== nativeRewards.get(request.task_difficulty ?? "Easy"))) return null;
         if (action === "archive" && !item.archived) return null;
         entries.push(Object.fromEntries([...fields, ...optional.filter((field) => Object.hasOwn(item, field))]
             .map((field) => [field, item[field]])));
     }
     if (new Set(entries.map((item) => item.task_ref)).size !== entries.length) return null;
-    return JSON.stringify({ entries, truncated: report.truncated });
+    if (request.after_task_ref !== null || Object.hasOwn(report, "next_cursor")) {
+        let previous = request.after_task_ref ?? "";
+        for (const item of entries) {
+            if (item.task_ref <= previous) return null;
+            previous = item.task_ref;
+        }
+        if (report.truncated ? report.next_cursor !== previous : Object.hasOwn(report, "next_cursor")) return null;
+    }
+    return JSON.stringify({ entries, truncated: report.truncated,
+        ...(Object.hasOwn(report, "next_cursor") ? { next_cursor: report.next_cursor } : {}) });
 }
 
 
-function validatedStateReport(report, kind, recorded) {
+function validatedStateReport(report, kind, recorded, cursor) {
     const signedInt = (value) => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647;
     const positiveVersion = (value) => Number.isSafeInteger(value) && value >= 0;
     if (kind === "timer") {
@@ -470,7 +526,7 @@ function validatedStateReport(report, kind, recorded) {
         if (!shape(report, ["balance", "balance_version"]) || !signedInt(report.balance) || !positiveVersion(report.balance_version)) return null;
         return JSON.stringify({ balance: report.balance, balance_version: report.balance_version });
     }
-    if (kind !== "point_transactions" || !shape(report, ["transactions"]) || !Array.isArray(report.transactions) ||
+    if (kind !== "point_transactions" || !shape(report, ["transactions"], ["next_cursor"]) || !Array.isArray(report.transactions) ||
         report.transactions.length > 12) return null;
     const fields = ["operation_id", "points_delta", "source", "reason", "before_balance", "after_balance", "recorded_at_millis"];
     const transactions = [];
@@ -478,12 +534,16 @@ function validatedStateReport(report, kind, recorded) {
         if (!shape(row, fields) || !isUuid(row.operation_id) || !timestampValid(row.recorded_at_millis) ||
             !["ordinary_task", "bridge_adjustment"].includes(row.source) ||
             !(row.reason === null || safeText(row.reason, 1, 120)) ||
-            (row.source === "ordinary_task" ? row.points_delta !== 5 : !pointDeltaValid(row.points_delta))) return null;
+            (row.source === "ordinary_task" ? !nativeReward(row.points_delta) : !pointDeltaValid(row.points_delta))) return null;
         const totalsMatch = row.before_balance === null && row.after_balance === null ||
             signedInt(row.before_balance) && signedInt(row.after_balance) && row.after_balance - row.before_balance === row.points_delta;
         if (!totalsMatch) return null;
         transactions.push(Object.fromEntries(fields.map((field) => [field, row[field]])));
     }
     if (new Set(transactions.map((row) => row.operation_id)).size !== transactions.length) return null;
-    return JSON.stringify({ transactions });
+    if (cursor && transactions.some((row) => row.operation_id === cursor)) return null;
+    if (Object.hasOwn(report, "next_cursor") &&
+        (transactions.length !== 12 || report.next_cursor !== transactions.at(-1).operation_id)) return null;
+    return JSON.stringify({ transactions,
+        ...(Object.hasOwn(report, "next_cursor") ? { next_cursor: report.next_cursor } : {}) });
 }

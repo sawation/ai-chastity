@@ -140,15 +140,25 @@ internal class BridgeApi(
         val pointFields = if (points) setOf("delta", "expected_balance_version", "reason") else emptySet()
         val timerFields = if (timer) setOf("delta_seconds", "expected_timer_version", "expected_end_millis") else emptySet()
         val taskFields = buildSet {
+            if (completion && (has("task_ref") || has("expected_task_revision"))) {
+                add("task_ref")
+                add("expected_task_revision")
+            }
             if (state != null) add("state_kind")
+            if (state == BridgeSoftwareStateKind.PointTransactions && has("before_operation_id")) add("before_operation_id")
             if (management != null) {
                 add("task_action")
                 if (management.targetsExisting) add("task_ref")
                 if (management.targetsExisting && !management.readsText) add("expected_task_revision")
-                if (management.editsContent) addAll(setOf("title", "details", "category", "schedule", "due_at"))
+                if (management.editsContent) {
+                    addAll(setOf("title", "details", "category", "schedule", "due_at"))
+                    if (has("acceptance")) add("acceptance")
+                }
+                if (management == BridgeOrdinaryTaskAction.Review && has("difficulty")) add("difficulty")
                 if (management == BridgeOrdinaryTaskAction.ListTasks) {
                     if (has("completed_filter")) add("completed_filter")
                     if (has("schedule_filter")) add("schedule_filter")
+                    if (has("after_task_ref")) add("after_task_ref")
                 }
             }
         }
@@ -164,13 +174,19 @@ internal class BridgeApi(
             BridgeSoftwareTaskChange(it, if (it.targetsExisting) string("task_ref") else null,
                 if (it.targetsExisting && !it.readsText) int("expected_task_revision") else null,
                 if (it.editsContent) BridgeSoftwareTaskContent(string("title"), string("details"), string("category"), string("schedule"),
-                    if (isNull("due_at")) null else time("due_at")) else null,
+                    if (isNull("due_at")) null else time("due_at"),
+                    if (has("acceptance")) string("acceptance") else null) else null,
                 if (has("completed_filter")) get("completed_filter") as Boolean else null,
-                if (has("schedule_filter")) string("schedule_filter") else null)
+                if (has("schedule_filter")) string("schedule_filter") else null,
+                if (has("after_task_ref")) string("after_task_ref") else null,
+                if (has("difficulty")) com.roulete.chastity.MissionDifficulty.valueOf(string("difficulty")) else null)
         }
         return BridgeDraftRequest(string("namespace"), uuid("operation_id"), uuid("idempotency_key"),
             title, time("created_at"), time("expires_at"), draft, change, softwareCompletion = completion,
-            pointsChange = pointsChange, timerChange = timerChange, taskManagement = taskManagement, stateRead = state).also { check(it.validPayload()) }
+            pointsChange = pointsChange, timerChange = timerChange, taskManagement = taskManagement, stateRead = state,
+            completionTarget = if (completion && has("task_ref"))
+                BridgeTaskCompletionTarget(string("task_ref"), int("expected_task_revision")) else null,
+            pointReceiptCursor = if (has("before_operation_id")) uuid("before_operation_id") else null).also { check(it.validPayload()) }
     }
 
     override suspend fun acknowledgeSandboxDraft(auth: BridgePairing, receipt: BridgeDraftReceipt) {
@@ -188,7 +204,9 @@ internal class BridgeApi(
         receipt.timerAfterEndMillis?.let { input.put("after_end_millis", it) }
         receipt.timerBeforeRemainingSeconds?.let { input.put("before_remaining_seconds", it) }
         receipt.timerAfterRemainingSeconds?.let { input.put("after_remaining_seconds", it) }
-        receipt.taskReportJson?.let { input.put("task_report", JSONObject(it)) }
+        receipt.taskReportJson?.let {
+            input.put(if (receipt.earnedPoints == null) "task_report" else "completion_report", JSONObject(it))
+        }
         receipt.stateReportJson?.let { input.put("state_report", JSONObject(it)) }
         val response = sandboxDraft(auth, "receipt", input)
         parse(response) { check(string("operation_id") == receipt.operationId && string("status") == status) }

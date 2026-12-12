@@ -36,8 +36,10 @@ export const sandboxTaskDraftTools = [
     },
     {
         name: "sandbox_complete_ordinary_task",
-        description: "Queue a request for the phone owner to select and confirm one already reviewed ordinary software task. Only a supported software build can claim it. No task ID, evidence or amount may be supplied by MCP.",
-        inputSchema: schema(queueFields, ["device_id", "idempotency_key"]),
+        description: "Queue a request for the phone owner to select and confirm one already reviewed ordinary software task. Only a supported software build can claim it. Optionally name a previously shared task reference and its revision. Do not transmit evidence or a reward amount.",
+        inputSchema: { ...schema({ ...queueFields, task_ref: { type: "string", pattern: "^[0-9a-f]{64}$" },
+            expected_task_revision: { type: "integer", minimum: 0, maximum: 2147483646 } }, ["device_id", "idempotency_key"]),
+            dependentRequired: { task_ref: ["expected_task_revision"], expected_task_revision: ["task_ref"] } },
     },
     {
         name: "sandbox_adjust_points",
@@ -65,8 +67,9 @@ export const sandboxTaskDraftTools = [
     ].map(([name, target, revision, content]) => ({
         name: "sandbox_" + name,
         description: "Request the named ordinary-task action on the software-only phone. Each request needs local approval. Read requests can return a limited task summary.",
-        inputSchema: schema({ ...queueFields, ...(content ? draftFields : {}),
-            ...(name === "list_ordinary_tasks" ? { completed_filter: { type: "boolean" }, schedule_filter: { enum: ["once", "daily"] } } : {}),
+        inputSchema: schema({ ...queueFields, ...(content ? { ...draftFields, acceptance: { type: "string", minLength: 1, maxLength: 320 } } : {}),
+            ...(name === "list_ordinary_tasks" ? { completed_filter: { type: "boolean" }, schedule_filter: { enum: ["once", "daily"] }, after_task_ref: { type: "string", pattern: "^[0-9a-f]{64}$" } } : {}),
+            ...(name === "review_ordinary_task" ? { difficulty: { enum: ["Easy", "Medium", "Hard", "Hardcore"] } } : {}),
             ...(target ? { task_ref: { type: "string", pattern: "^[0-9a-f]{64}$" } } : {}),
             ...(revision ? { expected_task_revision: { type: "integer", minimum: 0, maximum: 2147483646 } } : {}) },
         ["device_id", "idempotency_key", ...(content ? ["title", "category", "schedule"] : []),
@@ -75,7 +78,9 @@ export const sandboxTaskDraftTools = [
     ...["get_timer", "get_points", "list_point_transactions"].map((name) => ({
         name: "sandbox_" + name,
         description: "Request a fresh software-state snapshot from the phone. It requires the owner's separate read authorization and local confirmation.",
-        inputSchema: schema(queueFields, ["device_id", "idempotency_key"]),
+        inputSchema: schema({ ...queueFields,
+            ...(name === "list_point_transactions" ? { before_operation_id: { type: "string", format: "uuid" } } : {}) },
+        ["device_id", "idempotency_key"]),
     })),
     {
         name: "sandbox_get_task_draft",

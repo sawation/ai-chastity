@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 
 const migrations = [
     "task-drafts.sql", "task-draft-revisions.sql", "software-rewards.sql", "software-points.sql",
-    "software-timer.sql", "software-tasks.sql", "software-state-reads.sql",
+    "software-timer.sql", "software-tasks.sql", "software-state-reads.sql", "software-task-refinements.sql",
 ];
 
 export function createFixtureDatabase({ beforeUpgrade } = {}) {

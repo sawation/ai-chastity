@@ -17,14 +17,22 @@ import java.time.Instant
 import java.time.ZoneId
 import java.util.concurrent.Callable
 import java.util.UUID
+import org.json.JSONObject
 
 internal val ordinaryActivity = Regex("学习|复习|单词|词汇|课文|课程|阅读|读书|写作|作业|语法|听力|日语|英语|数学|运动|锻炼|慢跑|跑步|散步|拉伸|步行|瑜伽|cycling|reading|study|exercise|walking", RegexOption.IGNORE_CASE)
 internal val excludedActivity = Regex("实体|身体|硬件|穿戴|佩戴|取下|物理|蓝牙|证明|拍照|验收|限制|监督|胁迫|电击|钥匙|安全退出")
 
 internal fun DailyTask.isOrdinarySoftwareRewardCandidate(): Boolean =
     !isBridgeDraft && !completed && !bridgeArchived && missionSource in setOf(MissionSource.Custom, MissionSource.Template) &&
-        validationStatus == MissionValidationStatus.Validated && difficulty == MissionDifficulty.Easy && rewardTokens == 5 &&
-        safeDraftText(title, 1, 80) && ordinaryActivity.containsMatchIn(title) && !excludedActivity.containsMatchIn(title)
+        validationStatus == MissionValidationStatus.Validated && difficulty?.tokens == rewardTokens &&
+        bridgeRevision in 0 until Int.MAX_VALUE && safeDraftText(title, 1, 80) && ordinaryActivity.containsMatchIn(title) && !excludedActivity.containsMatchIn(title)
+
+internal data class BridgeTaskCompletionTarget(val reference: String, val expectedRevision: Int) {
+    fun valid() = reference.matches(Regex("[a-f0-9]{64}")) && expectedRevision in 0 until Int.MAX_VALUE
+
+    fun matches(task: DailyTask, device: UUID) = task.bridgeTaskReference(device) == reference &&
+        task.bridgeRevision == expectedRevision
+}
 
 internal data class BridgeSoftwareSettlement(val task: DailyTask?, val balance: Int, val entry: HistoryEntry, val epoch: Long) {
     fun publish(state: AppState): AppState = if (epoch <= state.bridgeSettlementEpoch) state else state.copy(
@@ -53,7 +61,7 @@ internal class RoomBridgeSoftwareSettlementRows(private val database: Betalocker
     override fun receipts(operation: String, key: String) = dao.bridgeDraftReceipts(operation, key)
     override fun alreadyEarned(claim: String) = dao.hasSoftwareMissionClaim(claim)
     override fun insertReceipt(receipt: BridgeDraftReceipt) = dao.insertBridgeDraftReceipt(receipt)
-    override fun pointReceipts(device: UUID) = dao.getSoftwarePointReceipts(device.toString())
+    override fun pointReceipts(device: UUID, cursor: UUID?) = dao.getSoftwarePointReceipts(device.toString(), cursor?.toString())
     override fun originalCustomTasks() = dao.getOriginalCustomMissions().map { it.toDailyTask() }
     override fun changeOriginalTask(before: AppMetaEntity, projection: BridgeSoftwareTaskProjection, new: Boolean) {
         check(dao.advanceSoftwareTaskEpoch(before.bridgeSettlementEpoch) == 1)
@@ -62,10 +70,10 @@ internal class RoomBridgeSoftwareSettlementRows(private val database: Betalocker
     }
     override fun changeTimer(before: AppMetaEntity, change: BridgeSoftwareTimerProjection) {
         check(dao.writeSoftwareTimer(before.lockedUntilMillis, change.endMillis, before.bridgeTimerRevision,
-            before.bridgeSettlementEpoch, before.bridgeTimerOwned, change.positiveSeconds, change.startedAtMillis) == 1)
+            before.bridgeSettlementEpoch, before.bridgeTimerOwned, change.usedSeconds, change.startedAtMillis) == 1)
     }
     override fun settle(selected: DailyTask, day: String, before: AppMetaEntity, projection: BridgeSoftwareSettlement) {
-        check(dao.completeSoftwareMission(selected.id, selected.title, day) == 1)
+        check(dao.completeSoftwareMission(selected.id, selected.title, day, selected.rewardTokens, checkNotNull(selected.difficulty).name, selected.bridgeRevision) == 1)
         adjustBalance(before, projection)
     }
     override fun adjustBalance(before: AppMetaEntity, projection: BridgeSoftwareSettlement) {
@@ -75,7 +83,7 @@ internal class RoomBridgeSoftwareSettlementRows(private val database: Betalocker
     }
 }
 
-/** A remote request can ask for local completion. It cannot choose a record or supply an amount. */
+/** A request can name an already disclosed task revision. Settlement always requires local confirmation. */
 internal class BridgeSoftwareSettlementWriter(
     private val rows: BridgeSoftwareSettlementRows,
     private val clock: () -> Instant = Instant::now,
@@ -84,10 +92,13 @@ internal class BridgeSoftwareSettlementWriter(
     fun complete(request: BridgeDraftRequest, state: AppState, permitted: () -> Boolean): BridgeDraftResult = rows.transaction {
         if (!permitted()) return@transaction BridgeDraftResult(BridgeDraftStatus.Denied)
         if (!request.softwareCompletion || !request.validPayload()) return@transaction BridgeDraftResult(BridgeDraftStatus.Invalid)
-        val device = checkNotNull(request.sandbox).device.toString()
+        val pairedDevice = checkNotNull(request.sandbox).device
+        val device = pairedDevice.toString()
         val operation = request.operationId.toString()
         val key = request.idempotencyKey.toString()
-        val fingerprint = hash("complete_ordinary_task:$device:${request.issuedAt}:${request.expiresAt}")
+        val target = request.completionTarget
+        val fingerprint = hash("complete_ordinary_task:$device:${request.issuedAt}:${request.expiresAt}" +
+            (target?.let { ":${it.reference}:${it.expectedRevision}" } ?: ""))
         val earlier = rows.receipts(operation, key)
         if (earlier.isNotEmpty()) {
             val original = earlier.singleOrNull() ?: return@transaction BridgeDraftResult(BridgeDraftStatus.Conflict)
@@ -103,14 +114,16 @@ internal class BridgeSoftwareSettlementWriter(
         // AppStore can advance the durable revision while persisting a native task-page edit.
         val matchesDisplayedTask = displayed != null && selected?.copy(bridgeRevision = displayed.bridgeRevision) == displayed
         val before = rows.meta()
+        val reward = selected?.rewardTokens ?: 0
         val claim = selected?.let { hash("ordinary-reward:$day:${it.id}") }
         val reason = when {
             now >= request.expiresAt -> "expired"
             request.decline -> "declined_on_device"
+            target != null && selected != null && !target.matches(selected, pairedDevice) -> "stale_revision"
             selected == null || !matchesDisplayedTask || !selected.isOrdinarySoftwareRewardCandidate() ||
                 selected.rewardClaimedDay == day || (claim != null && rows.alreadyEarned(claim)) -> "task_unavailable"
             before == null || before.strictMode || before.proofCheckJson != null || before.betaTokens != state.betaTokens ||
-                before.bridgeSettlementEpoch != state.bridgeSettlementEpoch || before.betaTokens !in 0..Int.MAX_VALUE - 5 -> "stale_revision"
+                before.bridgeSettlementEpoch != state.bridgeSettlementEpoch || before.betaTokens !in 0..Int.MAX_VALUE - reward -> "stale_revision"
             else -> null
         }
         var projection: BridgeSoftwareSettlement? = null
@@ -120,9 +133,9 @@ internal class BridgeSoftwareSettlementWriter(
             val meta = checkNotNull(before)
             val current = AppState(tasks = listOf(task), betaTokens = meta.betaTokens)
             val changed = current.toggleTask(task, true, day) { now.toEpochMilli() }
-            check(changed.betaTokens - current.betaTokens == 5)
-            projection = BridgeSoftwareSettlement(changed.tasks.single(), changed.betaTokens,
-                changed.history.single().copy(id = operation, pointsDelta = 5), meta.bridgeSettlementEpoch + 1)
+            check(changed.betaTokens - current.betaTokens == reward)
+            projection = BridgeSoftwareSettlement(changed.tasks.single().copy(bridgeRevision = task.bridgeRevision + 1), changed.betaTokens,
+                changed.history.single().copy(id = operation, pointsDelta = reward), meta.bridgeSettlementEpoch + 1)
             rows.settle(task, day, meta, projection)
         }
         val outcome = when (reason) {
@@ -130,11 +143,24 @@ internal class BridgeSoftwareSettlementWriter(
             "declined_on_device" -> "rejected"
             else -> "failed"
         }
+        val report = projection?.takeIf { target != null }?.let {
+            JSONObject().put("task_ref", checkNotNull(target).reference).put("completed", true)
+                .put("revision", checkNotNull(it.task).bridgeRevision).put("ledger_id", operation)
+                .apply {
+                    if (request.shareCompletionBalances) {
+                        put("before_balance", checkNotNull(before).betaTokens)
+                        put("after_balance", it.balance)
+                    }
+                }.toString()
+        }
         val receipt = BridgeDraftReceipt(operation, key, "", selected?.id.orEmpty(), request.issuedAt.toString(),
             request.expiresAt.toString(), now.toEpochMilli(), sandboxDevice = device, requestDigest = fingerprint,
             outcome = outcome, reason = reason, completionClaim = claim.takeIf { projection != null },
-            earnedPoints = 5.takeIf { projection != null },
-            balanceBefore = before?.betaTokens?.takeIf { projection != null }, balanceAfter = projection?.balance, softwareEntryReason = "普通任务完成".takeIf { projection != null })
+            earnedPoints = reward.takeIf { projection != null },
+            balanceBefore = before?.betaTokens?.takeIf { projection != null }, balanceAfter = projection?.balance, softwareEntryReason = "普通任务完成".takeIf { projection != null },
+            taskReportJson = report, stateReportType = BridgeSoftwareStateKind.Points.wire.takeIf {
+                report != null && request.shareCompletionBalances
+            })
         rows.insertReceipt(receipt)
         BridgeDraftResult(statusForReason(reason), receipt, settlement = projection)
     }

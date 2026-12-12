@@ -55,10 +55,10 @@ class BridgeV3aReleaseWireTest {
 
                 suspend fun claim(
                     time: Boolean = false, points: Boolean = false, readTask: Boolean = false,
-                    writeTasks: Set<BridgeOrdinaryTaskAction> = emptySet(), complete: Boolean = false, fetch: Boolean = true,
+                    writeTasks: Set<BridgeOrdinaryTaskAction> = emptySet(), complete: Boolean = false, fetch: Boolean = true, walletRead: Boolean = false,
                 ) = engine.claimSandboxDraft(gate, roomModel::pending, roomModel::markDelivered, claim = fetch,
                     timerAdjustment = time, pointsAdjustment = points, taskRead = readTask,
-                    taskWrites = writeTasks, softwareCompletion = complete)
+                    taskWrites = writeTasks, softwareCompletion = complete, walletRead = walletRead)
 
                 suspend fun confirm(command: BridgeDraftRequest, permit: () -> Boolean = gate) =
                     engine.confirmSandboxDraft(command, permit) { request, authorized ->
@@ -140,11 +140,17 @@ class BridgeV3aReleaseWireTest {
                 assertEquals("task_unavailable", worker.status(duplicate).getString("reason"))
                 now = now.plusSeconds(3)
                 worker.clock(now)
-                val tomorrow = worker.queue("sandbox_complete_ordinary_task")
-                confirm(checkNotNull(claim(complete = true)).copy(selectedTask = reviewedTaskId))
-                claim(fetch = false)
+                val tomorrow = worker.queue("sandbox_complete_ordinary_task", JSONObject().put("task_ref", ref)
+                    .put("expected_task_revision", roomModel.state.tasks.single().bridgeRevision))
+                confirm(checkNotNull(claim(complete = true)).copy(selectedTask = reviewedTaskId, shareCompletionBalances = true))
+                val consent = runCatching { claim(fetch = false) }.exceptionOrNull() as BridgeException
+                assertEquals(BridgeIssue.StateConsent, consent.issue)
+                claim(fetch = false, walletRead = true)
                 assertEquals(24, roomModel.state.betaTokens)
-                assertEquals(5, worker.status(tomorrow).getInt("earned_points"))
+                val awarded = worker.status(tomorrow)
+                assertEquals(5, awarded.getInt("earned_points"))
+                assertEquals(19, awarded.getJSONObject("completion_report").getInt("before_balance"))
+                assertEquals(tomorrow, awarded.getJSONObject("completion_report").getString("ledger_id"))
 
                 val cancelled = worker.queue("sandbox_adjust_points", JSONObject().put("delta", 1)
                     .put("expected_balance_version", 3).put("reason", "可撤销的合成调整"))

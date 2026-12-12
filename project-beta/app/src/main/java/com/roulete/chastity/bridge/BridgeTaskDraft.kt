@@ -40,6 +40,9 @@ internal data class BridgeDraftRequest(
     val approvedTaskRead: String? = null,
     val stateRead: BridgeSoftwareStateKind? = null,
     val approvedStateRead: String? = null,
+    val pointReceiptCursor: UUID? = null,
+    val completionTarget: BridgeTaskCompletionTarget? = null,
+    val shareCompletionBalances: Boolean = false,
 )
 
 internal enum class BridgeDraftAction(val wire: String) {
@@ -66,6 +69,9 @@ private val disallowedDraftText = Regex(
 )
 
 internal fun BridgeDraftRequest.validPayload(): Boolean {
+    if (completionTarget != null && (sandbox == null || !softwareCompletion || !completionTarget.valid())) return false
+    if (shareCompletionBalances && (decline || completionTarget == null)) return false
+    if (pointReceiptCursor != null && (sandbox == null || stateRead != BridgeSoftwareStateKind.PointTransactions)) return false
     if (expiresAt <= issuedAt || expiresAt > issuedAt.plusSeconds(86_400)) return false
     val remote = sandbox ?: return namespace == BridgeDraftNamespace && change == null && !decline && !softwareCompletion && selectedTask == null && pointsChange == null && timerChange == null && taskManagement == null && stateRead == null && approvedStateRead == null && title in BridgeOrdinaryTitles
     if (namespace != BridgeSandboxDraftNamespace) return false
