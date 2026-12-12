@@ -1,5 +1,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application
         android:dataExtractionRules="@xml/bridge_debug_data_extraction"
-        android:fullBackupContent="@xml/bridge_debug_backup_rules" />
+        android:fullBackupContent="@xml/bridge_debug_backup_rules">
+        <service android:name=".bridge.BridgeForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+    </application>
 </manifest>

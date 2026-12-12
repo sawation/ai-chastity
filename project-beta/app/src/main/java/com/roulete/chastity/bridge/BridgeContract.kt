@@ -14,6 +14,7 @@ internal enum class BridgeIssue(val label: String) {
     Authorization("站点授权或设备授权不可用。请使用新的测试配对码修复。"),
     Conflict("本机和站点版本或回执冲突。本机模拟点数保留。"),
     Temporary("连接暂时不可用，未送达回执仍在本机。"),
+    RateLimited("站点限流。已暂停发送，等待站点允许重试。"),
     Protocol("站点返回了不符合阶段一协议的结果。"),
     Origin("请输入经过确认的 HTTPS 测试站源地址。"),
     OriginPinned("已有配对或待补发记录，需要先在原测试站处理。"),
@@ -21,13 +22,14 @@ internal enum class BridgeIssue(val label: String) {
     CredentialStore("本机安全储存不可用。模拟点数和回执仍保留。"),
     Foreground("测试页离开前台，同步已暂停。"),
     BackgroundDisabled("后台授权已关闭，本次同步停止。"),
+    Interrupted("本次同步已取消，已写入的回执保留。"),
     Schedule("系统无法安排后台模拟同步。请重试或使用手动同步。"),
     Expired("设备授权已到期。请使用新的测试配对码。"),
     Provisioning("无法解读设备专用密封文件，或本机不支持指定的加密参数。请检查新请求或改用本人手动输入。"),
     InvalidPairing("请检查站点令牌和一次性配对码。"),
 }
 
-internal class BridgeException(val issue: BridgeIssue) : IllegalStateException(issue.label)
+internal class BridgeException(val issue: BridgeIssue, val retryAt: Instant? = null) : IllegalStateException(issue.label)
 
 @ConsistentCopyVisibility
 internal data class BridgeOrigin private constructor(val value: String, private val url: HttpUrl) {

@@ -41,6 +41,20 @@ internal class BridgeLedger(private val db: BridgeSql) {
                 lease TEXT, last_attempt TEXT, last_issue TEXT)
         """.trimIndent())
         db.execute("INSERT OR IGNORE INTO background_sync(singleton) VALUES(1)")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS sync_settings (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                mode TEXT NOT NULL, seconds INTEGER NOT NULL, adaptive INTEGER NOT NULL, idle_seconds INTEGER NOT NULL,
+                low_battery INTEGER NOT NULL, slow_seconds INTEGER NOT NULL, retry_at TEXT)
+        """.trimIndent())
+        db.execute("""
+            INSERT OR IGNORE INTO sync_settings(singleton,mode,seconds,adaptive,idle_seconds,low_battery,slow_seconds)
+            SELECT 1, CASE WHEN lease IS NULL THEN 'Manual' ELSE 'Saving' END,
+                CASE WHEN lease IS NULL THEN 0 ELSE 900 END, 1,180,25,600 FROM background_sync WHERE singleton=1
+        """.trimIndent())
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS sync_stats (result TEXT PRIMARY KEY, attempts INTEGER NOT NULL,
+                elapsed_ms INTEGER NOT NULL, http_calls INTEGER NOT NULL, body_bytes INTEGER NOT NULL)
+        """.trimIndent())
         if (db.query("SELECT singleton FROM simulator WHERE singleton=1").isEmpty()) {
             db.execute("INSERT INTO simulator(singleton,device_id,points,version,enabled) VALUES(1,?,?,0,0)",
                 UUID.randomUUID().toString(), BridgeInitialPoints)
@@ -67,12 +81,66 @@ internal class BridgeLedger(private val db: BridgeSql) {
             row[2]?.let(BridgeIssue::valueOf))
     }
 
-    fun enableBackground() {
-        db.execute("UPDATE background_sync SET lease=?,last_attempt=NULL,last_issue=NULL WHERE singleton=1 AND lease IS NULL",
-            UUID.randomUUID().toString())
+    fun enableBackground(replaceExisting: Boolean = false) {
+        db.execute("""
+            UPDATE background_sync SET lease=?,last_attempt=NULL,last_issue=NULL
+            WHERE singleton=1 AND (lease IS NULL OR ?=1)
+        """.trimIndent(), UUID.randomUUID().toString(), if (replaceExisting) 1 else 0)
     }
 
-    fun disableBackground() = db.execute("UPDATE background_sync SET lease=NULL WHERE singleton=1")
+    fun disableBackground(lease: UUID? = null) {
+        if (lease == null) db.execute("UPDATE background_sync SET lease=NULL WHERE singleton=1")
+        else db.execute("UPDATE background_sync SET lease=NULL WHERE singleton=1 AND lease=?", lease.toString())
+    }
+
+    fun settings(): BridgeSyncSettings {
+        val row = db.query("SELECT mode,seconds,adaptive,idle_seconds,low_battery,slow_seconds FROM sync_settings").single()
+        return BridgeSyncSettings(BridgeMode.valueOf(row[0]!!), row[1]!!.toInt(), row[2] == "1",
+            row[3]!!.toInt(), row[4]!!.toInt(), row[5]!!.toInt())
+    }
+
+    fun configure(settings: BridgeSyncSettings) = db.transaction {
+        disableBackground()
+        db.execute("""
+            UPDATE sync_settings SET mode=?,seconds=?,adaptive=?,idle_seconds=?,low_battery=?,slow_seconds=? WHERE singleton=1
+        """.trimIndent(), settings.mode.name, settings.seconds, if (settings.adaptive) 1 else 0, settings.idleSeconds,
+            settings.lowBattery, settings.slowSeconds)
+        if (settings.mode == BridgeMode.Saving) enableBackground()
+    }
+
+    fun scheduledJob(): BridgeScheduledJob? {
+        val row = db.query("""
+            SELECT lease,seconds FROM background_sync JOIN sync_settings USING(singleton)
+            WHERE mode='Saving' AND lease IS NOT NULL
+        """.trimIndent()).singleOrNull() ?: return null
+        return BridgeScheduledJob(UUID.fromString(row[0]), row[1]!!.toLong() / 60)
+    }
+
+    fun retryAt(): Instant? = db.query("SELECT retry_at FROM sync_settings").single()[0]?.let(Instant::parse)
+
+    fun deferNetworkUntil(at: Instant) {
+        if (retryAt()?.isAfter(at) != true) db.execute("UPDATE sync_settings SET retry_at=? WHERE singleton=1", at.toString())
+    }
+
+    fun recordSync(issue: BridgeIssue?, elapsedMillis: Long, traffic: BridgeTraffic) {
+        val result = issue?.name ?: "success"
+        db.transaction {
+            db.execute("INSERT OR IGNORE INTO sync_stats(result,attempts,elapsed_ms,http_calls,body_bytes) VALUES(?,0,0,0,0)", result)
+            db.execute("""
+                UPDATE sync_stats SET attempts=attempts+1,elapsed_ms=elapsed_ms+?,
+                    http_calls=http_calls+?,body_bytes=body_bytes+? WHERE result=?
+            """.trimIndent(), elapsedMillis, traffic.requests, traffic.bodyBytes, result)
+        }
+    }
+
+    fun stats(): BridgeSyncStats {
+        val rows = db.query("SELECT result,attempts,elapsed_ms,http_calls,body_bytes FROM sync_stats")
+        val attempts = rows.sumOf { it[1]!!.toLong() }
+        val successes = rows.firstOrNull { it[0] == "success" }?.get(1)?.toLong() ?: 0L
+        val mean = if (attempts == 0L) 0L else rows.sumOf { it[2]!!.toLong() } / attempts
+        return BridgeSyncStats(attempts, successes, mean, rows.sumOf { it[3]!!.toLong() }, rows.sumOf { it[4]!!.toLong() },
+            rows.filter { it[0] != "success" }.associate { BridgeIssue.valueOf(it[0]!!) to it[1]!!.toLong() })
+    }
 
     fun pauseAll() = db.transaction {
         setEnabled(false)
@@ -119,7 +187,9 @@ internal class BridgeLedger(private val db: BridgeSql) {
         now: Instant,
         lease: UUID? = null,
         requireForegroundConsent: Boolean = false,
+        permitted: () -> Boolean = { true },
     ): BridgeReceipt = db.transaction {
+        if (!permitted()) throw BridgeException(BridgeIssue.Foreground)
         if (lease != null && background().lease != lease) throw BridgeException(BridgeIssue.BackgroundDisabled)
         if (requireForegroundConsent && !enabled()) throw BridgeException(BridgeIssue.Foreground)
         val current = state()

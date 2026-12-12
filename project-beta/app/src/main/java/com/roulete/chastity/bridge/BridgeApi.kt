@@ -30,7 +30,12 @@ internal interface BridgePeer {
 
 private class BridgeAuthorityException : IOException()
 
-internal class BridgeApi(client: OkHttpClient = OkHttpClient(), private val foreground: () -> Boolean) : BridgePeer {
+internal class BridgeApi(
+    client: OkHttpClient = OkHttpClient(),
+    private val meter: BridgeTrafficMeter? = null,
+    private val now: () -> Instant = Instant::now,
+    private val foreground: () -> Boolean,
+) : BridgePeer {
     private val http = client.newBuilder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .cookieJar(CookieJar.NO_COOKIES).cache(null).callTimeout(12, TimeUnit.SECONDS)
         .addNetworkInterceptor { chain ->
@@ -112,6 +117,7 @@ internal class BridgeApi(client: OkHttpClient = OkHttpClient(), private val fore
                 token?.let { header("X-ProjectBeta-Device", it) }
             }.method(method, body?.toString()?.toRequestBody("application/json".toMediaType())).build()
         val call = http.newCall(request)
+        meter?.countCall(request.body?.contentLength()?.coerceAtLeast(0L) ?: 0)
         next.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
@@ -134,12 +140,15 @@ internal class BridgeApi(client: OkHttpClient = OkHttpClient(), private val fore
                             code in success -> {
                                 val source = result.body?.source() ?: throw BridgeException(BridgeIssue.Protocol)
                                 if (source.request(65_537)) throw BridgeException(BridgeIssue.Protocol)
-                                parse { JSONObject(source.readUtf8()) }
+                                val payload = source.readByteArray()
+                                meter?.countResponse(payload.size.toLong())
+                                parse { JSONObject(payload.toString(Charsets.UTF_8)) }
                             }
                             code == 404 && absent -> null
                             code == 401 || code == 403 -> throw BridgeException(BridgeIssue.Authorization)
                             code == 409 -> throw BridgeException(BridgeIssue.Conflict)
-                            code == 408 || code == 429 || code in 500..599 -> throw BridgeException(BridgeIssue.Temporary)
+                            code == 429 -> throw BridgeException(BridgeIssue.RateLimited, bridgeRetryAfter(result.header("Retry-After"), now()))
+                            code == 408 || code in 500..599 -> throw BridgeException(BridgeIssue.Temporary)
                             segments.singleOrNull() == "pair" && code in setOf(400, 404, 410, 422) -> throw BridgeException(BridgeIssue.InvalidPairing)
                             else -> throw BridgeException(BridgeIssue.Protocol)
                         }

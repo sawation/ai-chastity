@@ -12,6 +12,7 @@ internal data class BridgeView(
     val pending: Int, val last: BridgeLocalRecord?, val observed: BridgeRemoteState? = null,
     val receipt: BridgeAck? = null, val remoteOperation: BridgeOperationStatus? = null,
     val issue: BridgeIssue? = null, val background: BridgeBackgroundState,
+    val settings: BridgeSyncSettings, val stats: BridgeSyncStats, val retryAt: Instant?,
 )
 
 internal enum class BridgeBackgroundResult { Completed, Retry, Stopped }
@@ -21,6 +22,7 @@ internal class BridgeEngine(
     private val ledger: BridgeLedger, private val vault: BridgeVault, private val peer: BridgePeer,
     private val foreground: () -> Boolean, private val now: () -> Instant = Instant::now,
     private val serial: Mutex = Mutex(),
+    private val meter: BridgeTrafficMeter? = null,
 ) {
     private var observed: BridgeRemoteState? = null
     private var receipt: BridgeAck? = null
@@ -28,7 +30,27 @@ internal class BridgeEngine(
 
     suspend fun view(): BridgeView = serial.withLock { viewCurrent() }
 
-    fun backgroundLease(): UUID? = ledger.background().lease
+    fun scheduledJob(): BridgeScheduledJob? = ledger.scheduledJob()
+
+    fun stopAutomation(lease: UUID? = null) = ledger.disableBackground(lease)
+
+    suspend fun configure(settings: BridgeSyncSettings): BridgeView {
+        stopAutomation()
+        return serial.withLock {
+            runAction {
+                if (settings.mode == BridgeMode.Saving) grant()
+                ledger.configure(settings)
+            }
+        }
+    }
+
+    suspend fun authorizeLive(): BridgeView = serial.withLock {
+        runAction {
+            if (!ledger.settings().mode.usesService) return@runAction
+            grant()
+            ledger.enableBackground(replaceExisting = true)
+        }
+    }
 
     suspend fun close(resource: AutoCloseable) = serial.withLock { resource.close() }
 
@@ -41,7 +63,7 @@ internal class BridgeEngine(
                 if (old != null && old.origin != origin) throw BridgeException(BridgeIssue.OriginPinned)
                 ledger.ensureOrigin(origin)
                 val id = ledger.state().id
-                val grant = peer.pair(origin, siteToken, id, code)
+                val grant = outbound { peer.pair(origin, siteToken, id, code) }
                 requireForeground()
                 checkGrant(grant, id)
                 ledger.bind(origin)
@@ -65,9 +87,17 @@ internal class BridgeEngine(
         }
     }
 
-    suspend fun syncOnce(): BridgeView = serial.withLock {
+    suspend fun syncOnce(explicit: Boolean = false): BridgeView = serial.withLock {
         runAction {
-            if (ledger.enabled()) synchronize()
+            if (explicit) {
+                requireForeground()
+                ledger.setEnabled(true)
+            }
+            try {
+                if (ledger.enabled()) trackSync()
+            } finally {
+                if (explicit) ledger.setEnabled(false)
+            }
         }
     }
 
@@ -78,7 +108,9 @@ internal class BridgeEngine(
             runAction {
                 if (agree) {
                     grant()
-                    ledger.enableBackground()
+                    val settings = ledger.settings()
+                    if (settings.mode == BridgeMode.Saving) ledger.enableBackground()
+                    else ledger.configure(BridgeSyncSettings(BridgeMode.Saving))
                 }
             }
         }
@@ -87,19 +119,42 @@ internal class BridgeEngine(
     suspend fun syncInBackground(lease: UUID): BridgeBackgroundResult = serial.withLock {
         if (ledger.background().lease != lease) return@withLock BridgeBackgroundResult.Stopped
         val issue = try {
-            synchronize(lease)
+            trackSync(lease)
             null
         } catch (blocked: BridgeException) {
+            blocked.retryAt?.let(ledger::deferNetworkUntil)
             blocked.issue
         }
         if (ledger.background().lease != lease) return@withLock BridgeBackgroundResult.Stopped
-        val stop = issue != null && issue != BridgeIssue.Temporary
+        val retry = issue == BridgeIssue.Temporary || issue == BridgeIssue.RateLimited
+        val stop = issue != null && !retry
         ledger.recordBackground(lease, now(), issue, stop)
         stopOnIssue(issue)
         when {
             stop -> BridgeBackgroundResult.Stopped
-            issue == BridgeIssue.Temporary -> BridgeBackgroundResult.Retry
+            retry -> BridgeBackgroundResult.Retry
             else -> BridgeBackgroundResult.Completed
+        }
+    }
+
+    private suspend fun trackSync(lease: UUID? = null) {
+        checkCooldown()
+        meter?.drain()
+        val start = System.nanoTime()
+        var issue: BridgeIssue? = null
+        try {
+            synchronize(lease)
+        } catch (failure: BridgeException) {
+            issue = failure.issue
+            throw failure
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            issue = BridgeIssue.Interrupted
+            throw cancelled
+        } catch (failure: Exception) {
+            issue = BridgeIssue.Storage
+            throw failure
+        } finally {
+            ledger.recordSync(issue, (System.nanoTime() - start) / 1_000_000, meter?.drain() ?: BridgeTraffic())
         }
     }
 
@@ -116,14 +171,15 @@ internal class BridgeEngine(
         currentCoroutineContext().ensureActive()
         requireForeground()
         if (auth.expires <= now()) throw BridgeException(BridgeIssue.Expired)
-        val recorded = ledger.apply(auth.origin, operation, now(), lease, requireForegroundConsent = lease == null)
+        val recorded = ledger.apply(auth.origin, operation, now(), lease, requireForegroundConsent = lease == null,
+            permitted = foreground)
         acknowledge(auth, recorded)
     }
 
     suspend fun lookup(id: UUID): BridgeView = serial.withLock {
         runAction {
             val auth = grant()
-            if (ledger.enabled()) remoteOperation = outbound { peer.operation(auth, id) }
+            remoteOperation = outbound { peer.operation(auth, id) }
         }
     }
 
@@ -198,6 +254,7 @@ internal class BridgeEngine(
 
     private inline suspend fun <T> outbound(action: () -> T): T {
         requireForeground()
+        checkCooldown()
         val result = action()
         requireForeground()
         return result
@@ -205,6 +262,11 @@ internal class BridgeEngine(
 
     private fun requireForeground() {
         if (!foreground()) throw BridgeException(BridgeIssue.Foreground)
+    }
+
+    private fun checkCooldown() {
+        val retry = ledger.retryAt()
+        if (retry != null && retry > now()) throw BridgeException(BridgeIssue.RateLimited, retry)
     }
 
     private fun forgetRemote() {
@@ -216,12 +278,12 @@ internal class BridgeEngine(
     private fun viewCurrent(issue: BridgeIssue? = null): BridgeView {
         val pairing = try { vault.read() } catch (failure: BridgeException) {
             return BridgeView(ledger.state(), false, null, false, ledger.pendingCount(), ledger.last(), issue = failure.issue,
-                background = ledger.background())
+                background = ledger.background(), settings = ledger.settings(), stats = ledger.stats(), retryAt = ledger.retryAt())
         }
         val repair = pairing != null && ledger.repairRequired()
         return BridgeView(ledger.state(), pairing != null, pairing?.expires, ledger.enabled() && !repair, ledger.pendingCount(),
             ledger.last(), observed, receipt, remoteOperation, issue ?: if (repair) BridgeIssue.Authorization else null,
-            ledger.background())
+            ledger.background(), ledger.settings(), ledger.stats(), ledger.retryAt())
     }
 
     private suspend inline fun runAction(action: () -> Unit): BridgeView {
@@ -230,6 +292,7 @@ internal class BridgeEngine(
             action()
         } catch (blocked: BridgeException) {
             issue = blocked.issue
+            blocked.retryAt?.let(ledger::deferNetworkUntil)
             stopOnIssue(issue)
         }
         return viewCurrent(issue)
@@ -247,5 +310,3 @@ internal class BridgeEngine(
             BridgeIssue.Protocol, BridgeIssue.Origin, BridgeIssue.CredentialStore, BridgeIssue.OriginPinned)
     }
 }
-
-internal fun bridgePollDelay(failures: Int) = (8_000L shl failures.coerceIn(0, 4)).coerceAtMost(90_000)

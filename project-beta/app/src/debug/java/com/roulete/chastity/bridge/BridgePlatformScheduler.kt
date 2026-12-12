@@ -26,17 +26,17 @@ private const val LeaseKey = "lease"
 internal object BridgePlatformScheduler {
     private val workLock = Mutex()
 
-    suspend fun reconcile(context: Context, lease: () -> UUID?) = workLock.withLock {
+    suspend fun reconcile(context: Context, job: () -> BridgeScheduledJob?) = workLock.withLock {
         val manager = WorkManager.getInstance(context)
-        val current = lease()
+        val current = job()
         if (current == null) {
             manager.cancelUniqueWork(WorkName).await()
         } else {
-            val request = PeriodicWorkRequestBuilder<BridgeSimulatorWorker>(15, TimeUnit.MINUTES)
-                .setInitialDelay(15, TimeUnit.MINUTES)
+            val request = PeriodicWorkRequestBuilder<BridgeSimulatorWorker>(current.minutes, TimeUnit.MINUTES)
+                .setInitialDelay(current.minutes, TimeUnit.MINUTES)
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
-                .setInputData(workDataOf(LeaseKey to current.toString()))
+                .setInputData(workDataOf(LeaseKey to current.lease.toString()))
                 .build()
             manager.enqueueUniquePeriodicWork(WorkName, ExistingPeriodicWorkPolicy.UPDATE, request).await()
         }
@@ -53,15 +53,16 @@ class BridgeSimulatorWorker(context: Context, parameters: WorkerParameters) : Co
             AndroidBridgeSql(directory).use { sql ->
                 val ledger = BridgeLedger(sql)
                 bridgeSyncLock.withLock { ledger.initialize() }
-                val permitted = { !isStopped && runCatching { ledger.background().lease == lease }.getOrDefault(false) }
+                val permitted = { !isStopped && runCatching { ledger.scheduledJob()?.lease == lease }.getOrDefault(false) }
+                val meter = BridgeTrafficMeter()
                 val engine = BridgeEngine(ledger, LocalBridgeVault(File(directory, "pairing.encrypted")),
-                    BridgeApi(foreground = permitted), permitted, serial = bridgeSyncLock)
+                    BridgeApi(meter = meter, foreground = permitted), permitted, serial = bridgeSyncLock, meter = meter)
                 when (engine.syncInBackground(lease)) {
                     BridgeBackgroundResult.Completed -> Result.success()
                     BridgeBackgroundResult.Retry -> Result.retry()
                     BridgeBackgroundResult.Stopped -> {
                         // Read consent again under the scheduling lock. A newer grant may already exist.
-                        BridgePlatformScheduler.reconcile(applicationContext, engine::backgroundLease)
+                        BridgePlatformScheduler.reconcile(applicationContext, engine::scheduledJob)
                         Result.success()
                     }
                 }

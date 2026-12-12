@@ -1,7 +1,13 @@
 package com.roulete.chastity.bridge
 
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
+
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -49,7 +56,8 @@ private enum class BridgeConfirm(val title: String, val help: String) {
     Rotate("更换设备令牌", "确认后重放未送达回执，再向原站请求更换。此操作不保证延长授权。响应丢失时可用同一设备 ID 重新配对。"),
     Revoke("撤销测试设备授权", "立即停止自动同步，再向原站补发待送达回执并请求撤销。"),
     Forget("移除本机授权", "移除这台设备的本机凭据，保留模拟点数、版本和待送达回执。"),
-    Background("允许后台模拟同步", "允许此安装在测试页关闭或手机重启后向已配对的测试站同步模拟点数。系统联网时最短周期为 15 分钟，实际可能更晚。可随时关闭。"),
+    Saving("确认省电同步", "允许 Android 在联网时按所选周期调度模拟同步，实际可能晚于设定时间。重启后可继续。"),
+    Live("启动前台服务", "确认后使用持续通知运行模拟同步。较短周期可能触发站点限流。退出页面可以继续，停止或系统结束后必须手动启动。"),
 }
 
 @Composable
@@ -64,9 +72,7 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
     var command by remember { mutableStateOf<Job?>(null) }
     var issue by remember { mutableStateOf<BridgeIssue?>(null) }
     var note by remember { mutableStateOf<String?>(null) }
-    var failures by remember { mutableStateOf(0) }
-    var nextDue by remember { mutableLongStateOf(0L) }
-    var tick by remember { mutableLongStateOf(android.os.SystemClock.elapsedRealtime()) }
+    var draft by remember { mutableStateOf<BridgeSyncSettings?>(null) }
     var wallTime by remember { mutableStateOf(Instant.now()) }
     var origin by remember { mutableStateOf(BridgeSandboxOrigin) }
     var siteToken by remember { mutableStateOf("") }
@@ -95,6 +101,10 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
             command?.cancel()
             lifecycle.removeObserver(observer)
         }
+    }
+
+    val notifyPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        note = if (granted) "已允许通知。请点击启动并确认。" else "通知权限关闭，前台服务未启动。"
     }
 
     val exportOffer = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -137,16 +147,18 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                 val sql = AndroidBridgeSql(directory).also { storage = it }
                 val ledger = BridgeLedger(sql)
                 bridgeSyncLock.withLock { ledger.initialize() }
-                BridgeEngine(ledger, LocalBridgeVault(File(directory, "pairing.encrypted")), BridgeApi(foreground = foreground::get),
-                    foreground::get, serial = bridgeSyncLock).also { opened = it }
+                val meter = BridgeTrafficMeter()
+                BridgeEngine(ledger, LocalBridgeVault(File(directory, "pairing.encrypted")),
+                    BridgeApi(meter = meter, foreground = foreground::get),
+                    foreground::get, serial = bridgeSyncLock, meter = meter).also { opened = it }
             }
             engine = ready
             val state = withContext(Dispatchers.IO) { ready.view() }
             view = state
             origin = state.local.origin?.value ?: BridgeSandboxOrigin
-            if (state.background.lease != null) withContext(Dispatchers.IO) {
+            if (state.settings.mode == BridgeMode.Saving && state.background.lease != null) withContext(Dispatchers.IO) {
                 try {
-                    BridgePlatformScheduler.reconcile(context, ready::backgroundLease)
+                    BridgePlatformScheduler.reconcile(context, ready::scheduledJob)
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { issue = BridgeIssue.Schedule }
             }
@@ -166,8 +178,8 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
 
     fun launchBridge(
         force: Boolean = false,
-        poll: Boolean = false,
         reconcile: Boolean = false,
+        startLive: Boolean = false,
         action: suspend (BridgeEngine) -> BridgeView,
     ) {
         val ready = engine ?: return
@@ -185,7 +197,7 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                     if (reconcile || (after.background.lease == null && hadBackground)) {
                         withContext(NonCancellable) {
                             try {
-                                BridgePlatformScheduler.reconcile(context, ready::backgroundLease)
+                                BridgePlatformScheduler.reconcile(context, ready::scheduledJob)
                                 after
                             } catch (_: Exception) {
                                 after.copy(issue = after.issue ?: BridgeIssue.Schedule)
@@ -195,10 +207,17 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                 }
                 view = result
                 issue = result.issue
-                if (poll) {
-                    failures = if (result.issue == BridgeIssue.Temporary) (failures + 1).coerceAtMost(4) else 0
-                    tick = android.os.SystemClock.elapsedRealtime()
-                    nextDue = tick + bridgePollDelay(failures)
+                if (startLive && result.issue == null) {
+                    val lease = result.background.lease
+                    if (lease != null) {
+                        try {
+                            check(foreground.get())
+                            BridgeLiveSession.start(context, lease)
+                        } catch (_: Exception) {
+                            withContext(NonCancellable + Dispatchers.IO) { ready.stopAutomation(lease) }
+                            issue = BridgeIssue.Schedule
+                        }
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -209,21 +228,27 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
         thisJob.start()
     }
 
-    LaunchedEffect(engine, active, view?.enabled) {
-        if (!active || engine == null) return@LaunchedEffect
-        if (view?.enabled != true) launchBridge { it.view() }
-        var sinceRefresh = 0
+    LaunchedEffect(engine, active) {
+        val ready = engine ?: return@LaunchedEffect
+        if (!active) return@LaunchedEffect
+        var seconds = 0
         while (true) {
-            delay(1000)
             wallTime = Instant.now()
-            tick = android.os.SystemClock.elapsedRealtime()
-            sinceRefresh += 1
-            if (confirm == null && view?.enabled == true && tick >= nextDue) launchBridge(poll = true) { it.syncOnce() }
-            else if (sinceRefresh >= 5 && view?.background?.lease != null) {
-                sinceRefresh = 0
-                launchBridge { it.view() }
+            if (seconds % 3 == 0 && command == null) {
+                val updated = withContext(Dispatchers.IO) { ready.view() }
+                if (command == null) view = updated
             }
+            seconds += 1
+            delay(1000)
         }
+    }
+
+    fun applySettings(settings: BridgeSyncSettings) {
+        BridgeLiveSession.stop(context)
+        launchBridge(force = true, reconcile = true) { ready ->
+            ready.configure(settings)
+        }
+        draft = null
     }
 
     fun submit(action: BridgeConfirm) {
@@ -240,19 +265,27 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                 val token = staged?.token ?: siteToken.trim()
                 val code = pairingCode.trim()
                 siteToken = ""; pairingCode = ""; importedSite = null
+                BridgeLiveSession.stop(context)
                 launchBridge(force = true, reconcile = true) { it.pair(requested, token, code) }
             }
             BridgeConfirm.Rotate -> launchBridge(force = true) { it.rotate() }
-            BridgeConfirm.Revoke -> launchBridge(force = true, reconcile = true) { it.revoke() }
-            BridgeConfirm.Forget -> launchBridge(force = true, reconcile = true) { it.forgetLocal() }
-            BridgeConfirm.Background -> launchBridge(force = true, reconcile = true) { it.allowBackground(true) }
+            BridgeConfirm.Revoke -> {
+                BridgeLiveSession.stop(context)
+                launchBridge(force = true, reconcile = true) { it.revoke() }
+            }
+            BridgeConfirm.Forget -> {
+                BridgeLiveSession.stop(context)
+                launchBridge(force = true, reconcile = true) { it.forgetLocal() }
+            }
+            BridgeConfirm.Saving -> (draft ?: view?.settings)?.let(::applySettings)
+            BridgeConfirm.Live -> launchBridge(force = true, startLive = true) { it.authorizeLive() }
         }
     }
 
     val snapshot = view
     val pending = confirm
     val busy = command != null || stagingFile
-    val coolingDown = failures > 0 && tick < nextDue
+    val retryAt = snapshot?.retryAt?.takeIf { it.isAfter(wallTime) }
     val visibleIssue = issue ?: snapshot?.issue
     AlertDialog(
         onDismissRequest = { if (pending == null) onClose() else confirm = null },
@@ -265,7 +298,7 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                     Text(pending.help)
                     Text(if (pending == BridgeConfirm.Pair) origin.trim() else snapshot?.local?.origin?.value.orEmpty())
                 } else {
-                    Text("独立模拟数据。后台同步默认关闭，与前台同步分开控制。")
+                    Text("独立模拟数据。手动模式仅在主动点击时同步。")
                     if (snapshot != null) {
                         Text("本机模拟点数 ${snapshot.local.points} · 版本 ${snapshot.local.version}")
                         Text("待补发回执 ${snapshot.pending} 条 · 设备 ${snapshot.local.id.toString().take(8)}")
@@ -288,49 +321,99 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                         }
                         snapshot.receipt?.let { ack -> Text("最近确认的回执 ${ack.status.label} · ${ack.points} 点 · 版本 ${ack.version}") }
                         snapshot.remoteOperation?.let { record -> Text("站点报告操作 ${record.status} · 变动 ${record.delta} · 预期版本 ${record.expectedVersion}") }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Switch(checked = snapshot.enabled, enabled = active && (snapshot.enabled || snapshot.paired && !busy),
-                                onCheckedChange = { agreed ->
-                                    failures = 0
-                                    nextDue = 0
-                                    launchBridge(force = !agreed) { it.allowConnection(agreed) }
-                                })
-                            Text(if (snapshot.enabled) "前台同步已开启" else "前台同步已关闭")
+                        val settings = draft ?: snapshot.settings
+                        val saved = snapshot.settings
+                        val grantValid = snapshot.expires?.isAfter(wallTime) == true &&
+                            visibleIssue !in setOf(BridgeIssue.Authorization, BridgeIssue.Expired, BridgeIssue.CredentialStore)
+                        val workerOn = saved.mode == BridgeMode.Saving && snapshot.background.lease != null
+                        val serviceOn = saved.mode.usesService && BridgeLiveSession.isRunning(snapshot.background.lease)
+                        Text("当前模式 ${saved.mode.label} · ${when {
+                            workerOn -> "等待系统调度"
+                            serviceOn -> "前台服务运行中"
+                            saved.mode == BridgeMode.Manual -> "仅主动同步"
+                            else -> "已停止"
+                        }}")
+                        BridgeOptions(BridgeMode.entries, settings.mode, { it.label }, active) {
+                            draft = settings.copy(mode = it, seconds = it.defaultSeconds)
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            val background = snapshot.background
-                            val backgroundEnabled = background.lease != null
-                            val grantValid = snapshot.expires?.isAfter(wallTime) == true &&
-                                visibleIssue !in setOf(BridgeIssue.Authorization, BridgeIssue.Expired, BridgeIssue.CredentialStore)
-                            Switch(checked = backgroundEnabled, enabled = active && (backgroundEnabled || grantValid && !busy),
-                                onCheckedChange = { agree ->
-                                    if (agree) confirm = BridgeConfirm.Background
-                                    else launchBridge(force = true, reconcile = true) { it.allowBackground(false) }
-                                })
-                            Text(when {
-                                !backgroundEnabled -> "后台同步已关闭"
-                                !grantValid -> "已允许后台同步 · 等待修复授权"
-                                else -> "后台同步已开启 · 系统最短周期 15 分钟"
-                            })
+                        if (settings.mode != BridgeMode.Manual) {
+                            BridgeOptions(settings.mode.intervals, settings.seconds, ::bridgeIntervalLabel, active) {
+                                draft = settings.copy(seconds = it)
+                            }
                         }
+                        if (settings.mode.usesService) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Switch(checked = settings.adaptive, enabled = active, onCheckedChange = {
+                                    draft = settings.copy(adaptive = it)
+                                })
+                                Text("空闲或电量低时降频")
+                            }
+                            if (settings.adaptive) {
+                                Text("空闲阈值")
+                                BridgeOptions(listOf(60, 180, 300), settings.idleSeconds, ::bridgeIntervalLabel, active) {
+                                    draft = settings.copy(idleSeconds = it)
+                                }
+                                Text("低电量阈值")
+                                BridgeOptions(listOf(15, 25, 35), settings.lowBattery, { "$it%" }, active) {
+                                    draft = settings.copy(lowBattery = it)
+                                }
+                                Text("降频目标间隔")
+                                BridgeOptions(listOf(60, 180, 600, 1800), settings.slowSeconds, ::bridgeIntervalLabel, active) {
+                                    draft = settings.copy(slowSeconds = it)
+                                }
+                            }
+                        }
+                        Row {
+                            TextButton(enabled = active && (settings != saved || settings.mode == BridgeMode.Saving && !workerOn) &&
+                                (settings.mode != BridgeMode.Saving || grantValid), onClick = {
+                                if (settings.mode == BridgeMode.Saving) confirm = BridgeConfirm.Saving else applySettings(settings)
+                            }) { Text("应用模式") }
+                            if (saved.mode.usesService && settings == saved && !serviceOn) {
+                                TextButton(enabled = active && grantValid && !busy, onClick = {
+                                    if (BridgeLiveSession.canNotify(context)) confirm = BridgeConfirm.Live
+                                    else if (Build.VERSION.SDK_INT >= 33 &&
+                                        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                                        notifyPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                    }
+                                }) { Text("启动服务") }
+                            }
+                            if (workerOn || serviceOn) {
+                                TextButton(enabled = active, onClick = {
+                                    BridgeLiveSession.stop(context)
+                                    launchBridge(force = true, reconcile = true) { it.allowBackground(false) }
+                                }) { Text("停止自动同步") }
+                            }
+                        }
+                        if (saved.mode.usesService) Text("实时及均衡需要可见通知；系统结束后请在此重新启动。")
                         snapshot.background.lastAttempt?.let { time ->
-                            Text("最近后台同步 $time · ${snapshot.background.lastIssue?.label ?: "完成检查"}")
+                            Text("最近自动同步 $time · ${snapshot.background.lastIssue?.label ?: "完成检查"}")
                         }
-                        if (visibleIssue == BridgeIssue.Schedule) {
+                        if (visibleIssue == BridgeIssue.Schedule && workerOn) {
                             TextButton(enabled = active && !busy, onClick = { launchBridge(reconcile = true) { it.view() } }) {
                                 Text("重新安排后台任务")
                             }
                         }
+                        retryAt?.let { Text("站点限流 · 最早可在 $it 重试（UTC）") }
                         Row {
-                            TextButton(enabled = active && snapshot.enabled && !busy && !coolingDown, onClick = {
-                                launchBridge(poll = true) { it.syncOnce() }
+                            TextButton(enabled = active && grantValid && !busy && retryAt == null, onClick = {
+                                launchBridge { it.syncOnce(explicit = true) }
                             }) { Text("同步一次") }
                             val operation = snapshot.last?.receipt?.operation
-                            TextButton(enabled = active && snapshot.enabled && !busy && operation != null, onClick = {
+                            TextButton(enabled = active && grantValid && !busy && operation != null && retryAt == null, onClick = {
                                 operation?.let { id -> launchBridge { it.lookup(id) } }
                             }) { Text("查询最近操作") }
                         }
-                        if (snapshot.enabled && coolingDown) Text("暂缓重试 · 约 ${(nextDue - tick + 999) / 1000} 秒")
+                        val stats = snapshot.stats
+                        if (stats.attempts > 0) {
+                            val percent = stats.successes.toDouble() * 100 / stats.attempts
+                            Text("本机统计 · ${stats.attempts} 次同步 · 成功 ${"%.1f".format(percent)}% · 平均 ${stats.meanMillis} ms")
+                            Text("HTTP 调用 ${stats.httpCalls} 次 · 正文流量估算 ${stats.bodyBytes} 字节，未计请求头及 TLS")
+                            stats.errors.forEach { (error, count) -> Text("${error.label} $count 次") }
+                        }
                     } else if (issue == null) Text("正在读取本机模拟数据…")
                     OutlinedTextField(origin, { if (it.length <= 240 && origin != it) {
                         origin = it; importedSite = null; offer = null
@@ -408,6 +491,17 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
         },
     )
 }
+
+@Composable
+private fun <T> BridgeOptions(options: List<T>, selected: T, label: (T) -> String, enabled: Boolean, pick: (T) -> Unit) {
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        options.forEach { value ->
+            FilterChip(selected = selected == value, enabled = enabled, onClick = { pick(value) }, label = { Text(label(value)) })
+        }
+    }
+}
+
+private fun bridgeIntervalLabel(seconds: Int) = if (seconds < 60) "${seconds} 秒" else "${seconds / 60} 分钟"
 
 private fun bridgeTimeLeft(seconds: Long): String = when {
     seconds <= 0 -> "已到期"

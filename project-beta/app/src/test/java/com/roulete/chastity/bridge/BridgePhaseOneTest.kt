@@ -243,9 +243,11 @@ class BridgePhaseOneTest {
             }
             Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(responseCode ?: if (path.endsWith("/pair")) 201 else 200)
                 .message("Fixture").header("Location", "https://other.invalid/bridge/v1/state")
+                .header("Retry-After", "120")
                 .body(body.toResponseBody("application/json".toMediaType())).build()
         }.build()
-        val api = BridgeApi(http) { visible }
+        val meter = BridgeTrafficMeter()
+        val api = BridgeApi(http, meter, now = { clock }) { visible }
         val auth = api.pair(origin, demoSite, uuid, code).credentials(origin, demoSite)
         assertEquals(100, api.state(auth)!!.points)
         assertEquals(0L, api.publish(auth, BridgeDeviceState(uuid, 100, 0, origin)).version)
@@ -259,16 +261,22 @@ class BridgePhaseOneTest {
         responseCode = 404
         assertNull(api.state(auth))
         for ((status, issue) in listOf(302 to BridgeIssue.Origin, 401 to BridgeIssue.Authorization, 403 to BridgeIssue.Authorization,
-            409 to BridgeIssue.Conflict, 429 to BridgeIssue.Temporary, 503 to BridgeIssue.Temporary)) {
+            409 to BridgeIssue.Conflict, 429 to BridgeIssue.RateLimited, 503 to BridgeIssue.Temporary)) {
             responseCode = status
             val before = paths.size
-            assertEquals(issue, (runCatching { api.state(auth) }.exceptionOrNull() as BridgeException).issue)
+            val failure = runCatching { api.state(auth) }.exceptionOrNull() as BridgeException
+            assertEquals(issue, failure.issue)
+            if (status == 429) assertEquals(clock.plusSeconds(120), failure.retryAt)
             assertEquals(before + 1, paths.size)
         }
         visible = false
         val before = paths.size
         assertEquals(BridgeIssue.Foreground, (runCatching { api.state(auth) }.exceptionOrNull() as BridgeException).issue)
         assertEquals(before, paths.size)
+        val counted = meter.drain()
+        assertEquals(paths.size.toLong(), counted.requests)
+        assertTrue(counted.bodyBytes > 0)
+        assertEquals(BridgeTraffic(), meter.drain())
     }
 
     @Test
@@ -472,6 +480,112 @@ class BridgePhaseOneTest {
             assertEquals(BridgeBackgroundResult.Stopped, front.syncInBackground(lease))
             assertEquals(100, front.syncOnce().local.points)
             assertEquals(calls, firstPeer.calls)
+        }
+    }
+
+    @Test
+    fun legacyOptInBecomesSavingAndModesInvalidateThePreviousPermitWithoutLosingLedger() = runBlocking {
+        val file = files.newFile()
+        val vault = MemoryVault()
+        val peer = SimulatedPeer()
+        var oldLease: UUID? = null
+        JdbcBridgeSql(file).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize() }
+            engine(ledger, vault, peer) { true }.pair(origin, demoSite, code)
+            ledger.enableBackground()
+            oldLease = ledger.background().lease
+            sql.execute("DROP TABLE sync_settings")
+        }
+        JdbcBridgeSql(file).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize() }
+            val engine = engine(ledger, vault, peer) { true }
+            assertEquals(BridgeScheduledJob(checkNotNull(oldLease), 15), engine.scheduledJob())
+            val live = engine.configure(BridgeSyncSettings(BridgeMode.Live, seconds = 3))
+            assertNull(live.background.lease)
+            assertNull(engine.scheduledJob())
+            assertEquals(BridgeBackgroundResult.Stopped, engine.syncInBackground(checkNotNull(oldLease)))
+            assertEquals(listOf("pair"), peer.calls)
+            val first = checkNotNull(engine.authorizeLive().background.lease)
+            assertNull(engine.scheduledJob())
+            engine.stopAutomation(first)
+            val second = checkNotNull(engine.authorizeLive().background.lease)
+            assertNotEquals(first, second)
+            engine.stopAutomation(first)
+            assertEquals(second, engine.view().background.lease)
+            val saving = engine.configure(BridgeSyncSettings(BridgeMode.Saving, seconds = 7200))
+            assertEquals(BridgeScheduledJob(checkNotNull(saving.background.lease), 120), engine.scheduledJob())
+            val manual = engine.configure(BridgeSyncSettings())
+            assertNull(manual.background.lease)
+            assertNull(engine.scheduledJob())
+            assertEquals(100, manual.local.points)
+            assertEquals(listOf("pair"), peer.calls)
+            peer.operation = operation(1, 0)
+            val completed = engine.syncOnce(explicit = true)
+            assertFalse(completed.enabled)
+            assertEquals(101, completed.local.points)
+            assertEquals(1, completed.stats.successes)
+        }
+    }
+
+    @Test
+    fun aServerCooldownStopsBothManualAndAutomaticDispatchEvenAcrossReopen() = runBlocking {
+        val file = files.newFile()
+        val vault = MemoryVault()
+        val peer = SimulatedPeer()
+        var now = clock
+        val retry = clock.plusSeconds(120)
+        var shouldThrottle = true
+        val throttled = object : BridgePeer by peer {
+            override suspend fun state(auth: BridgePairing): BridgeRemoteState? {
+                if (shouldThrottle) {
+                    shouldThrottle = false
+                    peer.calls += "rate-limited"
+                    throw BridgeException(BridgeIssue.RateLimited, retry)
+                }
+                return peer.state(auth)
+            }
+        }
+        JdbcBridgeSql(file).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize() }
+            val engine = BridgeEngine(ledger, vault, throttled, { true }, { now })
+            engine.pair(origin, demoSite, code)
+            val lease = checkNotNull(engine.configure(BridgeSyncSettings(BridgeMode.Saving)).background.lease)
+            assertEquals(BridgeBackgroundResult.Retry, engine.syncInBackground(lease))
+            assertEquals(retry, engine.view().retryAt)
+        }
+        JdbcBridgeSql(file).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize() }
+            val engine = BridgeEngine(ledger, vault, throttled, { true }, { now })
+            val lease = checkNotNull(engine.scheduledJob()).lease
+            now = retry.minusSeconds(1)
+            assertEquals(BridgeIssue.RateLimited, engine.syncOnce(explicit = true).issue)
+            assertEquals(BridgeBackgroundResult.Retry, engine.syncInBackground(lease))
+            assertEquals(listOf("pair", "rate-limited"), peer.calls)
+            assertEquals(1L, engine.view().stats.attempts)
+            now = retry
+            val manual = engine.syncOnce(explicit = true)
+            assertNull(manual.issue)
+            assertEquals(2L, manual.stats.attempts)
+            assertEquals(1L, manual.stats.successes)
+            assertEquals(1L, manual.stats.errors[BridgeIssue.RateLimited])
+            assertEquals(listOf("pair", "rate-limited", "state", "publish", "claim"), peer.calls)
+        }
+    }
+
+    @Test
+    fun sandboxLongTtlUsesTheWireDeadlineIncludingTheExactExpiryBoundary() = runBlocking {
+        JdbcBridgeSql(files.newFile()).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize(); bind(origin) }
+            for ((index, seconds) in listOf(7_200L, 86_400L).withIndex()) {
+                val expires = clock.plusSeconds(seconds)
+                val item = operation(1, index.toLong()).copy(created = clock, expires = expires)
+                val expired = ledger.apply(origin, item.copy(id = UUID.randomUUID(), key = "expired-$index"), expires)
+                assertEquals(BridgeReceiptStatus.Expired, expired.status)
+                assertEquals(index.toLong(), expired.version)
+                val applied = ledger.apply(origin, item, expires.minusSeconds(1))
+                assertEquals(BridgeReceiptStatus.Applied, applied.status)
+                assertEquals(index + 1L, applied.version)
+            }
         }
     }
 
