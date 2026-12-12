@@ -38,7 +38,7 @@ internal data class BridgeSoftwareTaskChange(
     fun valid(issuedAt: Instant): Boolean {
         if (action != BridgeOrdinaryTaskAction.ListTasks && (completedFilter != null || scheduleFilter != null || afterTaskRef != null)) return false
         if (afterTaskRef?.matches(Regex("[0-9a-f]{64}")) == false) return false
-        if (difficulty != null && action != BridgeOrdinaryTaskAction.Review) return false
+        if (difficulty != null && action != BridgeOrdinaryTaskAction.Review && !action.editsContent) return false
         if (scheduleFilter != null && scheduleFilter !in setOf("once", "daily")) return false
         if (action.targetsExisting != (reference != null) || reference?.matches(Regex("[0-9a-f]{64}")) == false) return false
         val versionRequired = !action.readsText && action.targetsExisting
@@ -58,7 +58,11 @@ private fun ordinaryTaskTitle(title: String) = safeDraftText(title, 1, 80) &&
     ordinaryActivity.containsMatchIn(title) && !excludedActivity.containsMatchIn(title)
 
 internal fun DailyTask.isOriginalSoftwareTask(): Boolean =
-    !isBridgeDraft && missionSource == MissionSource.Custom && ordinaryTaskTitle(title) && rewardTokens in 0..20 && bridgeRevision >= 0
+    !isBridgeDraft && missionSource in setOf(MissionSource.Custom, MissionSource.Template, MissionSource.Daily) &&
+        id !in setOf("daily_health_check", "daily_lock_secure", "daily_hygiene", "daily_reflection") &&
+        ordinaryTaskTitle(title) && rewardTokens in 0..20 && bridgeRevision >= 0 &&
+        bridgeSchedule in setOf(null, "daily", "once") && bridgeCategory in setOf(null, "study", "exercise") &&
+        listOfNotNull(bridgeDetails, bridgeAcceptance).all { safeDraftText(it, 0, 480) && !excludedActivity.containsMatchIn(it) }
 
 internal fun DailyTask.ordinaryTaskSchedule(): String = if (bridgeSchedule == "once") "once" else "daily"
 
@@ -68,7 +72,7 @@ internal fun softwareTaskReadStamp(tasks: List<DailyTask>, device: UUID): String
     digestTaskFields(*tasks.flatMap {
         listOf(it.bridgeTaskReference(device), it.title, it.bridgeRevision.toString(), it.completed.toString(),
             it.bridgeArchived.toString(), it.validationStatus.name, it.rewardTokens.toString(),
-            it.bridgeCategory, it.bridgeSchedule, it.bridgeDueAt, it.bridgeDetails, it.bridgeAcceptance, it.difficulty?.name)
+            it.missionSource.name, it.bridgeCategory, it.bridgeSchedule, it.bridgeDueAt, it.bridgeDetails, it.bridgeAcceptance, it.difficulty?.name)
     }.toTypedArray())
 
 internal fun softwareTaskReadPreview(tasks: List<DailyTask>, change: BridgeSoftwareTaskChange, device: UUID): List<DailyTask> =
@@ -186,12 +190,12 @@ internal class BridgeSoftwareTaskWriter(
 
     private fun mutate(operation: String, change: BridgeSoftwareTaskChange, previous: DailyTask?): DailyTask = when (change.action) {
         BridgeOrdinaryTaskAction.Create -> DailyTask(id = "bridge-ordinary-$operation", title = checkNotNull(change.content).title)
-            .withContent(change.content)
+            .withContent(change.content).copy(difficulty = change.difficulty)
         BridgeOrdinaryTaskAction.Update -> checkNotNull(previous).withContent(checkNotNull(change.content))
             .copy(bridgeRevision = previous.bridgeRevision + 1, validationStatus = MissionValidationStatus.Draft,
-                difficulty = null, validationReason = null, rewardTokens = 0)
+                difficulty = change.difficulty, validationReason = null, rewardTokens = 0)
         BridgeOrdinaryTaskAction.Review -> {
-            val difficulty = change.difficulty ?: MissionDifficulty.Easy
+            val difficulty = change.difficulty ?: previous?.difficulty ?: MissionDifficulty.Easy
             checkNotNull(previous).copy(bridgeRevision = previous.bridgeRevision + 1,
                 validationStatus = MissionValidationStatus.Validated, difficulty = difficulty,
                 validationReason = "本机确认普通任务", rewardTokens = difficulty.tokens)
@@ -212,6 +216,8 @@ internal class BridgeSoftwareTaskWriter(
         .apply {
             if (includeText) {
                 put("title", title)
+                put("source", if (id.startsWith("bridge-ordinary-")) "Bridge" else missionSource.name)
+                if (validationStatus == MissionValidationStatus.Draft) difficulty?.let { put("proposed_difficulty", it.name) }
                 difficulty?.takeIf { it.tokens == rewardTokens }?.let { put("difficulty", it.name) }
                 put("schedule", ordinaryTaskSchedule())
                 bridgeCategory?.takeIf { it in setOf("study", "exercise") }?.let { put("category", it) }

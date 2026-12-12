@@ -95,7 +95,7 @@ test("the MCP adapter publishes only its sandbox tools and checks authorized own
     const request = new Request("https://fixture.invalid/mcp", { method: "POST" });
     const noOwner = createSandboxTaskDraftAdapter({ db: f.db });
     const names = noOwner.tools.map((tool) => tool.name);
-    assert.deepEqual(names, ["sandbox_create_task_draft", "sandbox_update_task_draft", "sandbox_archive_task_draft", "sandbox_complete_ordinary_task", "sandbox_adjust_points", "sandbox_adjust_timer", "sandbox_list_ordinary_tasks", "sandbox_get_ordinary_task", "sandbox_create_ordinary_task",
+    assert.deepEqual(names, ["sandbox_create_task_draft", "sandbox_update_task_draft", "sandbox_archive_task_draft", "sandbox_complete_ordinary_tasks", "sandbox_complete_ordinary_task", "sandbox_adjust_points", "sandbox_adjust_timer", "sandbox_list_ordinary_tasks", "sandbox_get_ordinary_task", "sandbox_create_ordinary_task",
         "sandbox_update_ordinary_task", "sandbox_review_ordinary_task", "sandbox_archive_ordinary_task", "sandbox_get_timer", "sandbox_get_points", "sandbox_list_point_transactions", "sandbox_get_task_draft", "sandbox_cancel_task_draft"]);
     assert.equal((await noOwner.mcpCall(request, names[0], f.make)).isError, true);
     const adapter = createSandboxTaskDraftAdapter({
@@ -430,5 +430,28 @@ test("ledger pagination retains the last disclosed operation ID", async () => {
     const last = tx.at(-1).operation_id;
     assert.equal((await send(last)).status, 200);
     assert.equal((await f.tool("get", { namespace, operation_id: queued.operation_id })).state_report.next_cursor, last);
+    f.sqlite.close();
+});
+
+test("batch requires distinct revisions, capable client and replay-safe itemized receipt", async () => {
+    const f = fixture();
+    const targets = ["a","b"].map(c => ({task_ref:c.repeat(64), expected_task_revision:1}));
+    const enqueue = items => callSandboxTaskDraftTool("sandbox_complete_ordinary_tasks",
+        {namespace,device_id:device,idempotency_key:key,targets:items},
+        {db:f.db,clock:()=>fixed,owner:"fixture-owner",canTargetDevice:async()=>true});
+    assert.equal((await enqueue([targets[0],targets[0]])).error,"invalid_fields");
+    const queued = await enqueue(targets);
+    assert.equal(queued.status,"pending");
+    assert.equal((await (await f.mobile("claim",{software_completion:1})).json()).operation,null);
+    const claimed = (await (await f.mobile("claim",{software_completion:1,software_batch:1})).json()).operation;
+    assert.deepEqual(claimed.targets,targets);
+    const batch = [{...targets[0],status:"applied",earned_points:5,ledger_id:wrongDevice,revision:2},
+        {...targets[1],status:"failed",reason:"stale_revision"}];
+    const receipt = {operation_id:queued.operation_id,idempotency_key:key,status:"applied",
+        recorded_at:new Date(fixed).toISOString(),batch_report:{batch}};
+    assert.equal((await f.mobile("receipt",receipt)).status,200);
+    assert.equal((await f.mobile("receipt",receipt)).status,200);
+    batch[0].earned_points=7;
+    assert.equal((await f.mobile("receipt",receipt)).status,409);
     f.sqlite.close();
 });

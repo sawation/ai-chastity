@@ -13,6 +13,7 @@ internal fun AppState.toggleTask(
     if (task.isBridgeDraft || task.bridgeArchived || task.completed == checked) return this
     val canClaimReward = checked &&
         task.rewardClaimedDay != today &&
+        (task.bridgeSchedule != "once" || task.rewardClaimedDay == null) &&
         task.validationStatus == MissionValidationStatus.Validated &&
         task.rewardTokens > 0
     val earned = if (canClaimReward) task.rewardTokens else 0

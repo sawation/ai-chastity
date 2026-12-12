@@ -19,13 +19,13 @@ import java.util.concurrent.Callable
 import java.util.UUID
 import org.json.JSONObject
 
-internal val ordinaryActivity = Regex("学习|复习|单词|词汇|课文|课程|阅读|读书|写作|作业|语法|听力|日语|英语|数学|运动|锻炼|慢跑|跑步|散步|拉伸|步行|瑜伽|cycling|reading|study|exercise|walking", RegexOption.IGNORE_CASE)
-internal val excludedActivity = Regex("实体|身体|硬件|穿戴|佩戴|取下|物理|蓝牙|证明|拍照|验收|限制|监督|胁迫|电击|钥匙|安全退出")
+internal val ordinaryActivity = Regex("备考|背词|做题|刷题|练习|自习|听写|听读|跟读|背诵|汉字|文法|N[1-5]|JLPT|健身|跑步机|俯卧撑|深蹲|平板支撑|跳绳|游泳|骑行|仰卧起坐|学习|复习|单词|词汇|课文|课程|阅读|读书|写作|作业|语法|听力|日语|英语|数学|运动|锻炼|慢跑|跑步|散步|拉伸|步行|瑜伽|cycling|reading|study|exercise|walking", RegexOption.IGNORE_CASE)
+internal val excludedActivity = Regex("实体|身体|硬件|穿戴|佩戴|取下|物理|蓝牙|证明|拍照|验收|限制|监督|胁迫|电击|钥匙|安全退出|私聊|隐私|私照|角色扮演|琉璃子|惩戒|口令|身份证|住址|手机号|邮箱|@|[0-9]{8,}")
 
 internal fun DailyTask.isOrdinarySoftwareRewardCandidate(): Boolean =
-    !isBridgeDraft && !completed && !bridgeArchived && missionSource in setOf(MissionSource.Custom, MissionSource.Template) &&
+    isOriginalSoftwareTask() && !completed && !bridgeArchived &&
         validationStatus == MissionValidationStatus.Validated && difficulty?.tokens == rewardTokens &&
-        bridgeRevision in 0 until Int.MAX_VALUE && safeDraftText(title, 1, 80) && ordinaryActivity.containsMatchIn(title) && !excludedActivity.containsMatchIn(title)
+        bridgeRevision < Int.MAX_VALUE && (bridgeSchedule != "once" || rewardClaimedDay == null)
 
 internal data class BridgeTaskCompletionTarget(val reference: String, val expectedRevision: Int) {
     fun valid() = reference.matches(Regex("[a-f0-9]{64}")) && expectedRevision in 0 until Int.MAX_VALUE
@@ -91,7 +91,7 @@ internal class BridgeSoftwareSettlementWriter(
 ) {
     fun complete(request: BridgeDraftRequest, state: AppState, permitted: () -> Boolean): BridgeDraftResult = rows.transaction {
         if (!permitted()) return@transaction BridgeDraftResult(BridgeDraftStatus.Denied)
-        if (!request.softwareCompletion || !request.validPayload()) return@transaction BridgeDraftResult(BridgeDraftStatus.Invalid)
+        if (!request.softwareCompletion || request.batch.isNotEmpty() || !request.validPayload()) return@transaction BridgeDraftResult(BridgeDraftStatus.Invalid)
         val pairedDevice = checkNotNull(request.sandbox).device
         val device = pairedDevice.toString()
         val operation = request.operationId.toString()
@@ -115,7 +115,7 @@ internal class BridgeSoftwareSettlementWriter(
         val matchesDisplayedTask = displayed != null && selected?.copy(bridgeRevision = displayed.bridgeRevision) == displayed
         val before = rows.meta()
         val reward = selected?.rewardTokens ?: 0
-        val claim = selected?.let { hash("ordinary-reward:$day:${it.id}") }
+        val claim = selected?.let { hash("ordinary-reward:${if (it.bridgeSchedule == "once") "once" else day}:${it.id}") }
         val reason = when {
             now >= request.expiresAt -> "expired"
             request.decline -> "declined_on_device"

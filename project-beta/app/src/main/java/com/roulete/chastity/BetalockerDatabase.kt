@@ -150,7 +150,7 @@ interface BetalockerDao {
     @Query("SELECT * FROM missions")
     fun getMissions(): List<MissionEntity>
 
-    @Query("SELECT * FROM missions WHERE missionSource='Custom' AND id NOT GLOB 'bridge-draft-*'")
+    @Query("SELECT * FROM missions WHERE missionSource IN ('Custom','Template','Daily') AND id NOT GLOB 'bridge-draft-*'")
     fun getOriginalCustomMissions(): List<MissionEntity>
 
     @Update
@@ -164,7 +164,7 @@ interface BetalockerDao {
 
     @Query("""
         UPDATE missions SET completed=1,rewardClaimedDay=:day,bridgeRevision=bridgeRevision+1
-        WHERE id=:id AND id NOT GLOB 'bridge-draft-*' AND title=:title AND missionSource IN ('Custom','Template')
+        WHERE id=:id AND id NOT GLOB 'bridge-draft-*' AND title=:title AND missionSource IN ('Custom','Template','Daily')
           AND completed=0 AND validationStatus='Validated' AND rewardTokens=:reward AND difficulty=:difficulty AND bridgeRevision=:taskRevision
           AND (rewardClaimedDay IS NULL OR rewardClaimedDay<>:day)
     """)

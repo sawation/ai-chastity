@@ -34,8 +34,8 @@ const taskActions = new Map([
     ["sandbox_review_ordinary_task", "review"], ["sandbox_archive_ordinary_task", "archive"],
 ]);
 const taskRefValid = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-const taskActivity = /学习|复习|单词|词汇|课文|课程|阅读|读书|写作|作业|语法|听力|日语|英语|数学|运动|锻炼|慢跑|跑步|散步|拉伸|步行|瑜伽|cycling|reading|study|exercise|walking/iu;
-const taskExcluded = /实体|身体|硬件|穿戴|佩戴|取下|物理|蓝牙|证明|拍照|验收|限制|监督|胁迫|电击|钥匙|安全退出/u;
+const taskActivity = /备考|背词|做题|刷题|练习|自习|听写|听读|跟读|背诵|汉字|文法|N[1-5]|JLPT|健身|跑步机|俯卧撑|深蹲|平板支撑|跳绳|游泳|骑行|仰卧起坐|学习|复习|单词|词汇|课文|课程|阅读|读书|写作|作业|语法|听力|日语|英语|数学|运动|锻炼|慢跑|跑步|散步|拉伸|步行|瑜伽|cycling|reading|study|exercise|walking/iu;
+const taskExcluded = /实体|身体|硬件|穿戴|佩戴|取下|物理|蓝牙|证明|拍照|验收|限制|监督|胁迫|电击|钥匙|安全退出|私聊|隐私|私照|角色扮演|琉璃子|惩戒|口令|身份证|住址|手机号|邮箱|@|[0-9]{8,}/u;
 const nativeRewards = new Map([["Easy", 5], ["Medium", 7], ["Hard", 10], ["Hardcore", 20]]);
 const nativeReward = (value) => [...nativeRewards.values()].includes(value);
 const taskTitle = (value) => safeText(value, 1, 80) && taskActivity.test(value) && !taskExcluded.test(value);
@@ -59,6 +59,7 @@ function summarize(row, at) {
 }
 
 function resultFields(row) {
+    if (row.batch_targets !== null) return { batch_report: JSON.parse(row.completion_report_json) };
     if (row.software_completion === 1) return { earned_points: row.earned_points,
         ...(row.completion_report_json === null ? {} : { completion_report: JSON.parse(row.completion_report_json) }) };
     if (row.task_management !== null) return { task_report: JSON.parse(row.task_report_json) };
@@ -79,6 +80,7 @@ function wire(row) {
         namespace, operation_id: row.operation_id, idempotency_key: row.idempotency_key,
         type: row.state_read_kind !== null ? "read_software_state" : row.task_management !== null ? "manage_ordinary_task" : row.timer_delta_seconds !== null ? "adjust_timer" : row.requested_points_delta !== null ? "adjust_points" : row.software_completion === 1 ? "complete_ordinary_task" : row.command_type, status: "processing", created_at: iso(row.created_at), expires_at: iso(row.expires_at),
     };
+    if (row.batch_targets !== null) return { ...operation, targets: JSON.parse(row.batch_targets) };
     if (row.state_read_kind !== null) return { ...operation, state_kind: row.state_read_kind,
         ...(row.before_operation_id === null ? {} : { before_operation_id: row.before_operation_id }) };
     if (row.task_management !== null) {
@@ -127,7 +129,8 @@ export function isSandboxTaskDraftPath(pathname) {
 export async function callSandboxTaskDraftTool(name, args, { db, owner, canTargetDevice, clock = Date.now }) {
     if (!ownerValid(owner)) return { error: "forbidden" };
     const at = clock();
-    const completing = name === "sandbox_complete_ordinary_task";
+    const batch = name === "sandbox_complete_ordinary_tasks";
+    const completing = batch || name === "sandbox_complete_ordinary_task";
     const adjustingPoints = name === "sandbox_adjust_points";
     const adjustingTimer = name === "sandbox_adjust_timer";
     const management = taskActions.get(name) ?? null;
@@ -135,7 +138,7 @@ export async function callSandboxTaskDraftTool(name, args, { db, owner, canTarge
     const command = name === "sandbox_create_task_draft" || completing || adjustingPoints || adjustingTimer || management || stateKind ? "create_task_draft"
         : name === "sandbox_update_task_draft" ? "update_task_draft"
         : name === "sandbox_archive_task_draft" ? "archive_task_draft" : null;
-    if (command) return enqueue(db, owner, args, command, canTargetDevice, at, completing, adjustingPoints, adjustingTimer, management, stateKind);
+    if (command) return enqueue(db, owner, args, command, canTargetDevice, at, completing, adjustingPoints, adjustingTimer, management, stateKind, batch);
     if (!["sandbox_get_task_draft", "sandbox_cancel_task_draft"].includes(name) ||
         !shape(args, ["namespace", "operation_id"]) || args.namespace !== namespace || !isUuid(args.operation_id)) return invalid();
     const read = db.prepare(`SELECT * FROM ${table} WHERE owner_key=? AND operation_id=?`).bind(owner, args.operation_id);
@@ -153,10 +156,10 @@ export async function callSandboxTaskDraftTool(name, args, { db, owner, canTarge
     return row.status === "cancelled" ? summarize(row, at) : { error: "not_cancellable", ...summarize(row, at) };
 }
 
-async function enqueue(db, owner, args, command, canTargetDevice, at, completing, adjustingPoints, adjustingTimer, management, stateKind) {
+async function enqueue(db, owner, args, command, canTargetDevice, at, completing, adjustingPoints, adjustingTimer, management, stateKind, batch) {
     const revise = command !== "create_task_draft";
     const taskTarget = (management !== null && !["list", "create"].includes(management)) ||
-        (completing && (Object.hasOwn(args, "task_ref") || Object.hasOwn(args, "expected_task_revision")));
+        (completing && !batch && (Object.hasOwn(args, "task_ref") || Object.hasOwn(args, "expected_task_revision")));
     const taskRevision = taskTarget && management !== "get";
     const taskContent = ["create", "update"].includes(management);
     const noContent = completing || adjustingPoints || adjustingTimer || stateKind !== null ||
@@ -168,7 +171,8 @@ async function enqueue(db, owner, args, command, canTargetDevice, at, completing
     if (revise) required.push("target_operation_id", "expected_revision");
     if (taskTarget) required.push("task_ref");
     if (management === "list") optional.push("completed_filter", "schedule_filter", "after_task_ref");
-    if (management === "review") optional.push("difficulty");
+    if (management === "review" || taskContent) optional.push("difficulty", "reward_points");
+    if (batch) required.push("targets");
     if (stateKind === "point_transactions") optional.push("before_operation_id");
     if (taskContent) optional.push("acceptance");
     if (taskRevision) required.push("expected_task_revision");
@@ -178,6 +182,15 @@ async function enqueue(db, owner, args, command, canTargetDevice, at, completing
     }
     if (!shape(args, required, optional) || args.namespace !== namespace ||
         !isUuid(args.device_id) || !isUuid(args.idempotency_key)) return invalid();
+    let batchTargets = null;
+    if (batch) {
+        if (!Array.isArray(args.targets) || args.targets.length < 1 || args.targets.length > 8 ||
+            args.targets.some((t) => !shape(t, ["task_ref", "expected_task_revision"]) || !taskRefValid(t.task_ref) ||
+                !Number.isInteger(t.expected_task_revision) || t.expected_task_revision < 0 || t.expected_task_revision >= 2147483647) ||
+            new Set(args.targets.map((t) => t.task_ref)).size !== args.targets.length) return invalid();
+        batchTargets = JSON.stringify(args.targets.map(({ task_ref, expected_task_revision }) => ({ task_ref, expected_task_revision })));
+    }
+    if (Object.hasOwn(args, "reward_points") && nativeRewards.get(args.difficulty) !== args.reward_points) return invalid();
     if (taskTarget && !taskRefValid(args.task_ref)) return invalid();
     if (Object.hasOwn(args, "before_operation_id") && !isUuid(args.before_operation_id)) return invalid();
     if (Object.hasOwn(args, "after_task_ref") && !taskRefValid(args.after_task_ref)) return invalid();
@@ -240,12 +253,12 @@ async function enqueue(db, owner, args, command, canTargetDevice, at, completing
             db.prepare(`INSERT INTO ${table}
                 (owner_key,operation_id,idempotency_key,device_id,title,details,category,schedule,due_at,created_at,expires_at,ttl_seconds,status,
                  command_type,target_operation_id,expected_revision,software_completion,requested_points_delta,expected_balance_version,
-                 timer_delta_seconds,expected_timer_version,expected_end_millis,task_management,task_ref,expected_task_revision,completed_filter,schedule_filter,state_read_kind,after_task_ref,task_difficulty,task_acceptance,before_operation_id)
-                SELECT ?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                 timer_delta_seconds,expected_timer_version,expected_end_millis,task_management,task_ref,expected_task_revision,completed_filter,schedule_filter,state_read_kind,after_task_ref,task_difficulty,task_acceptance,before_operation_id,batch_targets)
+                SELECT ?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
                 WHERE (SELECT count(*) FROM ${table}
                     WHERE owner_key=? AND status IN ('pending','processing') AND expires_at>?) < 64
                 ON CONFLICT(owner_key,idempotency_key) DO NOTHING`).bind(owner, operation, args.idempotency_key, args.device_id,
-                title, details, category, schedule, due, at, at + ttl * 1000, ttl, command, target, revision, completing ? 1 : 0, delta, balanceVersion, timeDelta, timerVersion, timerEnd, management, taskRef, taskRev, completedFilter, scheduleFilter, stateKind, afterTaskRef, taskDifficulty, taskAcceptance, beforeOperationId, owner, at),
+                title, details, category, schedule, due, at, at + ttl * 1000, ttl, command, target, revision, completing ? 1 : 0, delta, balanceVersion, timeDelta, timerVersion, timerEnd, management, taskRef, taskRev, completedFilter, scheduleFilter, stateKind, afterTaskRef, taskDifficulty, taskAcceptance, beforeOperationId, batchTargets, owner, at),
             keyQuery.bind(owner, args.idempotency_key),
         ]);
         row = results[1].results[0];
@@ -258,7 +271,7 @@ async function enqueue(db, owner, args, command, canTargetDevice, at, completing
         row.timer_delta_seconds !== timeDelta || row.expected_timer_version !== timerVersion || row.expected_end_millis !== timerEnd ||
         row.task_management !== management || row.task_ref !== taskRef || row.expected_task_revision !== taskRev ||
         row.completed_filter !== completedFilter || row.schedule_filter !== scheduleFilter || row.state_read_kind !== stateKind ||
-        row.after_task_ref !== afterTaskRef || row.task_difficulty !== taskDifficulty || row.task_acceptance !== taskAcceptance || row.before_operation_id !== beforeOperationId) {
+        row.after_task_ref !== afterTaskRef || row.task_difficulty !== taskDifficulty || row.task_acceptance !== taskAcceptance || row.before_operation_id !== beforeOperationId || row.batch_targets !== batchTargets) {
         return { error: "idempotency_conflict" };
     }
     return summarize(row, at);
@@ -309,7 +322,9 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
     const at = clock();
     if (url.pathname === path + "claim") {
         const taskWriteFields = ["software_task_create", "software_task_update", "software_task_review", "software_task_archive"];
-        if (!shape(body, [], ["revision_protocol", "software_completion", "software_points", "software_timer", "software_task_read", "software_timer_read", "software_wallet_read", ...taskWriteFields]) ||
+        if (!shape(body, [], ["software_only", "software_batch", "revision_protocol", "software_completion", "software_points", "software_timer", "software_task_read", "software_timer_read", "software_wallet_read", ...taskWriteFields]) ||
+            (Object.hasOwn(body, "software_only") && body.software_only !== 1) ||
+            (Object.hasOwn(body, "software_batch") && (body.software_batch !== 1 || body.software_completion !== 1)) ||
             (Object.hasOwn(body, "revision_protocol") && body.revision_protocol !== 1) ||
             (Object.hasOwn(body, "software_completion") && body.software_completion !== 1) ||
             (Object.hasOwn(body, "software_points") && body.software_points !== 1) ||
@@ -318,6 +333,8 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
             taskWriteFields.some((field) => Object.hasOwn(body, field) && body[field] !== 1) ||
             (Object.hasOwn(body, "software_timer_read") && body.software_timer_read !== 1) ||
             (Object.hasOwn(body, "software_wallet_read") && body.software_wallet_read !== 1)) return json(invalid(), 400);
+        const batchAllowed = Number(body.software_batch === 1);
+        const softwareOnly = Number(body.software_only === 1);
         const supportsRevisions = body.revision_protocol === 1 ? 1 : 0;
         const supportsCompletion = body.software_completion === 1 ? 1 : 0;
         const supportsPoints = body.software_points === 1 ? 1 : 0;
@@ -331,6 +348,9 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
                 WHERE operation_id=(SELECT operation_id FROM ${table}
                     WHERE owner_key=? AND device_id=? AND status='pending' AND expires_at>?
                     AND (command_type='create_task_draft' OR ?=1) AND (software_completion=0 OR ?=1)
+                    AND (batch_targets IS NULL OR ?=1)
+                    AND (?=0 OR task_management IS NOT NULL OR state_read_kind IS NOT NULL OR requested_points_delta IS NOT NULL
+                        OR timer_delta_seconds IS NOT NULL OR software_completion=1)
                     AND (requested_points_delta IS NULL OR ?=1) AND (timer_delta_seconds IS NULL OR ?=1)
                     AND (task_management IS NULL OR (task_management IN ('list','get') AND ?=1)
                          OR (task_management='create' AND ?=1) OR (task_management='update' AND ?=1)
@@ -338,16 +358,19 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
                     AND (state_read_kind IS NULL OR (state_read_kind='timer' AND ?=1)
                          OR (state_read_kind IN ('points','point_transactions') AND ?=1)) ORDER BY created_at, operation_id LIMIT 1)
                 AND NOT EXISTS (SELECT 1 FROM ${table} WHERE owner_key=? AND device_id=? AND status='processing' AND expires_at>?)`)
-                .bind(at, owner, device, at, supportsRevisions, supportsCompletion, supportsPoints, supportsTimer, taskRead, ...taskWrites, timerRead, walletRead, owner, device, at),
+                .bind(at, owner, device, at, supportsRevisions, supportsCompletion, batchAllowed, softwareOnly, supportsPoints, supportsTimer, taskRead, ...taskWrites, timerRead, walletRead, owner, device, at),
             db.prepare(`SELECT * FROM ${table} WHERE owner_key=? AND device_id=? AND status='processing' AND expires_at>?
                 AND (command_type='create_task_draft' OR ?=1) AND (software_completion=0 OR ?=1)
+                    AND (batch_targets IS NULL OR ?=1)
+                    AND (?=0 OR task_management IS NOT NULL OR state_read_kind IS NOT NULL OR requested_points_delta IS NOT NULL
+                        OR timer_delta_seconds IS NOT NULL OR software_completion=1)
                     AND (requested_points_delta IS NULL OR ?=1) AND (timer_delta_seconds IS NULL OR ?=1)
                     AND (task_management IS NULL OR (task_management IN ('list','get') AND ?=1)
                          OR (task_management='create' AND ?=1) OR (task_management='update' AND ?=1)
                          OR (task_management='review' AND ?=1) OR (task_management='archive' AND ?=1))
                     AND (state_read_kind IS NULL OR (state_read_kind='timer' AND ?=1)
                          OR (state_read_kind IN ('points','point_transactions') AND ?=1)) ORDER BY claimed_at, operation_id LIMIT 1`)
-                .bind(owner, device, at, supportsRevisions, supportsCompletion, supportsPoints, supportsTimer, taskRead, ...taskWrites, timerRead, walletRead),
+                .bind(owner, device, at, supportsRevisions, supportsCompletion, batchAllowed, softwareOnly, supportsPoints, supportsTimer, taskRead, ...taskWrites, timerRead, walletRead),
         ]);
         const row = result[1].results[0];
         return json({ operation: row ? wire(row) : null });
@@ -356,6 +379,11 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
 }
 
 async function acceptReceipt(db, owner, device, body, at) {
+    if (body && isUuid(body.operation_id)) {
+        const row = await db.prepare(`SELECT * FROM ${table} WHERE owner_key=? AND device_id=? AND operation_id=?`)
+            .bind(owner, device, body.operation_id).first();
+        if (row?.batch_targets) return acceptBatch(db, row, body, at);
+    }
     if (!shape(body, ["operation_id", "idempotency_key", "status", "recorded_at"], ["reason", "task_revision", "earned_points", "points_delta", "balance_version", "task_report", "state_report", "completion_report", ...timerReceiptFields]) ||
         !isUuid(body.operation_id) || !isUuid(body.idempotency_key)) return json(invalid(), 400);
     const recorded = moment(body.recorded_at);
@@ -471,7 +499,7 @@ function validatedTaskReport(report, request) {
     const includeText = action === "get" || action === "list";
     const fields = ["task_ref", "revision", "archived", "completed", "review", "reward_points"];
     if (includeText) fields.push("title");
-    const optional = includeText ? ["schedule", "category", "difficulty"] : [];
+    const optional = includeText ? ["schedule", "category", "difficulty", "source", "proposed_difficulty"] : [];
     if (action === "get") optional.push("details", "due_at", "acceptance");
     const entries = [];
     for (const item of report.entries) {
@@ -482,6 +510,8 @@ function validatedTaskReport(report, request) {
             (includeText && !taskTitle(item.title)) || (request.task_ref !== null && item.task_ref !== request.task_ref)) return null;
         if (Object.hasOwn(item, "category") && !["study", "exercise"].includes(item.category)) return null;
         if (Object.hasOwn(item, "schedule") && !["daily", "once"].includes(item.schedule)) return null;
+        if (Object.hasOwn(item, "source") && !["Template", "Custom", "Daily", "Bridge"].includes(item.source)) return null;
+        if (Object.hasOwn(item, "proposed_difficulty") && (item.review !== "Draft" || !nativeRewards.has(item.proposed_difficulty))) return null;
         if (Object.hasOwn(item, "difficulty") && nativeRewards.get(item.difficulty) !== item.reward_points) return null;
         if (Object.hasOwn(item, "acceptance") && (!safeText(item.acceptance, 1, 320) || taskExcluded.test(item.acceptance))) return null;
         if (Object.hasOwn(item, "details") && (!safeText(item.details, 0, 480) || taskExcluded.test(item.details))) return null;
@@ -491,7 +521,7 @@ function validatedTaskReport(report, request) {
         if (action === "create" && (item.revision !== 0 || item.review !== "Draft" || item.archived || item.completed || item.reward_points !== 0)) return null;
         if (!includeText && action !== "create" && item.revision !== request.expected_task_revision + 1) return null;
         if (action === "update" && (item.review !== "Draft" || item.archived || item.completed || item.reward_points !== 0)) return null;
-        if (action === "review" && (item.review !== "Validated" || item.archived || item.completed || item.reward_points !== nativeRewards.get(request.task_difficulty ?? "Easy"))) return null;
+        if (action === "review" && (item.review !== "Validated" || item.archived || item.completed || !nativeReward(item.reward_points) || (request.task_difficulty && item.reward_points !== nativeRewards.get(request.task_difficulty)))) return null;
         if (action === "archive" && !item.archived) return null;
         entries.push(Object.fromEntries([...fields, ...optional.filter((field) => Object.hasOwn(item, field))]
             .map((field) => [field, item[field]])));
@@ -546,4 +576,51 @@ function validatedStateReport(report, kind, recorded, cursor) {
         (transactions.length !== 12 || report.next_cursor !== transactions.at(-1).operation_id)) return null;
     return JSON.stringify({ transactions,
         ...(Object.hasOwn(report, "next_cursor") ? { next_cursor: report.next_cursor } : {}) });
+}
+
+async function acceptBatch(db, row, body, at) {
+    const time = moment(body.recorded_at);
+    const status = body.status;
+    const reason = body.reason ?? null;
+    const required = ["operation_id", "idempotency_key", "status", "recorded_at"];
+    if (row.idempotency_key !== body.idempotency_key || !Number.isFinite(time) || time < row.created_at ||
+        time > at + 60000 || (time >= row.expires_at) !== (reason === "expired")) return json(invalid(), 400);
+    let report = null;
+    if (status === "applied") {
+        if (!shape(body, [...required, "batch_report"]) || !shape(body.batch_report, ["batch"])) return json(invalid(), 400);
+        const items = body.batch_report.batch;
+        const targets = JSON.parse(row.batch_targets);
+        if (!Array.isArray(items) || items.length !== targets.length) return json(invalid(), 400);
+        const ledgers = new Set();
+        const canonical = [];
+        for (const [i, item] of items.entries()) {
+            const target = targets[i];
+            const fields = ["task_ref", "expected_task_revision", "status"];
+            if (item?.task_ref !== target.task_ref || item.expected_task_revision !== target.expected_task_revision) return json(invalid(), 400);
+            if (item.status === "applied") {
+                fields.push("revision", "earned_points", "ledger_id");
+                if (item.revision !== target.expected_task_revision + 1 || !nativeReward(item.earned_points) ||
+                    !isUuid(item.ledger_id) || ledgers.has(item.ledger_id)) return json(invalid(), 400);
+                ledgers.add(item.ledger_id);
+            } else {
+                fields.push("reason");
+                if (item.status !== "failed" || !["task_unavailable", "stale_revision"].includes(item.reason)) return json(invalid(), 400);
+            }
+            if (!shape(item, fields)) return json(invalid(), 400);
+            canonical.push(Object.fromEntries(fields.map((field) => [field, item[field]])));
+        }
+        report = JSON.stringify({ batch: canonical });
+    } else if (!shape(body, [...required, "reason"]) || !(status === "rejected" && reason === "declined_on_device" ||
+        status === "failed" && reason === "expired")) return json(invalid(), 400);
+    const result = await db.batch([
+        db.prepare(`UPDATE ${table} SET status='applied', recorded_at=?, received_at=?, decision_status=?, decision_reason=?,
+            completion_report_json=? WHERE owner_key=? AND device_id=? AND operation_id=? AND status='processing'`)
+            .bind(time, at, status, reason, report, row.owner_key, row.device_id, row.operation_id),
+        db.prepare(`SELECT * FROM ${table} WHERE owner_key=? AND device_id=? AND operation_id=?`)
+            .bind(row.owner_key, row.device_id, row.operation_id),
+    ]);
+    const saved = result[1].results[0];
+    if (saved?.status !== "applied" || saved.recorded_at !== time || saved.decision_status !== status ||
+        saved.decision_reason !== reason || saved.completion_report_json !== report) return json({ error: "receipt_conflict" }, 409);
+    return json({ operation_id: row.operation_id, status });
 }

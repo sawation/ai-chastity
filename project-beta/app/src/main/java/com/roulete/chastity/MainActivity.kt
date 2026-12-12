@@ -1252,6 +1252,7 @@ private fun RouleteApp() {
                                     AppStore.applyBridgeSoftwareWrite(context, request, state, permitted)
                                 } else AppStore.createBridgeDraft(context, request) { permitted() && (request.decline || !state.strictMode) }
                                 result.settlement?.let { state = it.publish(state) }
+                                result.settlements.forEach { state = it.publish(state) }
                                 result.timer?.let { state = it.publish(state) }
                                 result.originalTask?.let { state = it.publish(state) }
                                 val updated = state.tasks.publishBridgeDraft(result)
@@ -5708,6 +5709,7 @@ internal object AppStore {
                 .adjust(request, state, authorized)
             request.taskManagement != null -> BridgeSoftwareTaskWriter(rows).run(request, state, authorized)
             request.stateRead != null -> BridgeSoftwareStateReader(rows).run(request, authorized)
+            request.batch.isNotEmpty() -> com.roulete.chastity.bridge.BridgeBatch(rows).complete(request, state, authorized)
             else -> BridgeSoftwareSettlementWriter(rows).complete(request, state, authorized)
         }
     }

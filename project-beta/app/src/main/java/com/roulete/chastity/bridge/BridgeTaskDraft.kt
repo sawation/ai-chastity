@@ -41,6 +41,7 @@ internal data class BridgeDraftRequest(
     val stateRead: BridgeSoftwareStateKind? = null,
     val approvedStateRead: String? = null,
     val pointReceiptCursor: UUID? = null,
+    val batch: List<BridgeTaskCompletionTarget> = emptyList(),
     val completionTarget: BridgeTaskCompletionTarget? = null,
     val shareCompletionBalances: Boolean = false,
 )
@@ -69,6 +70,8 @@ private val disallowedDraftText = Regex(
 )
 
 internal fun BridgeDraftRequest.validPayload(): Boolean {
+    if (batch.isNotEmpty() && (!softwareCompletion || completionTarget != null || selectedTask != null ||
+            batch.size !in 1..8 || batch.any { !it.valid() } || batch.map { it.reference }.distinct().size != batch.size)) return false
     if (completionTarget != null && (sandbox == null || !softwareCompletion || !completionTarget.valid())) return false
     if (shareCompletionBalances && (decline || completionTarget == null)) return false
     if (pointReceiptCursor != null && (sandbox == null || stateRead != BridgeSoftwareStateKind.PointTransactions)) return false
@@ -139,6 +142,7 @@ internal data class BridgeDraftResult(
     val status: BridgeDraftStatus,
     val receipt: BridgeDraftReceipt? = null,
     val task: DailyTask? = null,
+    val settlements: List<BridgeSoftwareSettlement> = emptyList(),
     val settlement: BridgeSoftwareSettlement? = null,
     val timer: BridgeSoftwareTimerProjection? = null,
     val originalTask: BridgeSoftwareTaskProjection? = null,

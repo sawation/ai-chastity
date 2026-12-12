@@ -104,7 +104,10 @@ internal class BridgeApi(
     override suspend fun claimSandboxDraft(auth: BridgePairing, device: UUID, revisions: Boolean, softwareCompletion: Boolean, pointsAdjustment: Boolean, timerAdjustment: Boolean, taskRead: Boolean, taskWrites: Set<BridgeOrdinaryTaskAction>, walletRead: Boolean, timerRead: Boolean): BridgeDraftRequest? {
         val input = JSONObject().apply {
             if (revisions) put("revision_protocol", 1)
-            if (softwareCompletion) put("software_completion", 1)
+            if (softwareCompletion) {
+                put("software_completion", 1)
+                put("software_batch", 1)
+            }
             if (pointsAdjustment) put("software_points", 1)
             if (timerAdjustment) put("software_timer", 1)
             if (taskRead) put("software_task_read", 1)
@@ -140,6 +143,7 @@ internal class BridgeApi(
         val pointFields = if (points) setOf("delta", "expected_balance_version", "reason") else emptySet()
         val timerFields = if (timer) setOf("delta_seconds", "expected_timer_version", "expected_end_millis") else emptySet()
         val taskFields = buildSet {
+            if (completion && has("targets")) add("targets")
             if (completion && (has("task_ref") || has("expected_task_revision"))) {
                 add("task_ref")
                 add("expected_task_revision")
@@ -154,7 +158,7 @@ internal class BridgeApi(
                     addAll(setOf("title", "details", "category", "schedule", "due_at"))
                     if (has("acceptance")) add("acceptance")
                 }
-                if (management == BridgeOrdinaryTaskAction.Review && has("difficulty")) add("difficulty")
+                if ((management.editsContent || management == BridgeOrdinaryTaskAction.Review) && has("difficulty")) add("difficulty")
                 if (management == BridgeOrdinaryTaskAction.ListTasks) {
                     if (has("completed_filter")) add("completed_filter")
                     if (has("schedule_filter")) add("schedule_filter")
@@ -184,6 +188,14 @@ internal class BridgeApi(
         return BridgeDraftRequest(string("namespace"), uuid("operation_id"), uuid("idempotency_key"),
             title, time("created_at"), time("expires_at"), draft, change, softwareCompletion = completion,
             pointsChange = pointsChange, timerChange = timerChange, taskManagement = taskManagement, stateRead = state,
+            batch = if (has("targets")) getJSONArray("targets").let { targets ->
+                check(targets.length() in 1..8)
+                List(targets.length()) { index ->
+                    val item = targets.getJSONObject(index)
+                    check(item.keys().asSequence().toSet() == setOf("task_ref", "expected_task_revision"))
+                    BridgeTaskCompletionTarget(item.string("task_ref"), item.int("expected_task_revision"))
+                }
+            } else emptyList(),
             completionTarget = if (completion && has("task_ref"))
                 BridgeTaskCompletionTarget(string("task_ref"), int("expected_task_revision")) else null,
             pointReceiptCursor = if (has("before_operation_id")) uuid("before_operation_id") else null).also { check(it.validPayload()) }
@@ -205,7 +217,13 @@ internal class BridgeApi(
         receipt.timerBeforeRemainingSeconds?.let { input.put("before_remaining_seconds", it) }
         receipt.timerAfterRemainingSeconds?.let { input.put("after_remaining_seconds", it) }
         receipt.taskReportJson?.let {
-            input.put(if (receipt.earnedPoints == null) "task_report" else "completion_report", JSONObject(it))
+            val report = JSONObject(it)
+            val field = when {
+                report.has("batch") -> "batch_report"
+                receipt.earnedPoints != null -> "completion_report"
+                else -> "task_report"
+            }
+            input.put(field, report)
         }
         receipt.stateReportJson?.let { input.put("state_report", JSONObject(it)) }
         val response = sandboxDraft(auth, "receipt", input)

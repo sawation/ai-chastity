@@ -181,9 +181,39 @@ class BridgeSoftwareSettlementTest {
         assertEquals(3, writer.adjust(positive, withNoBalance) { true }.settlement?.balance)
     }
 
+    @Test fun batchMixedRollbackReplayAndNextDay() {
+        val other = task.copy(id = "daily-two", missionSource = com.roulete.chastity.MissionSource.Daily)
+        val source = original.copy(tasks = listOf(task.copy(bridgeSchedule = "once"), other))
+        val command = request().copy(selectedTask = null)
+        val device = command.sandbox!!.device
+        val targets = source.tasks.map { BridgeTaskCompletionTarget(it.bridgeTaskReference(device), 0) }
+        val batch = command.copy(batch = targets + BridgeTaskCompletionTarget("a".repeat(64), 0))
+        assertFalse(batch.copy(batch = targets + targets).validPayload())
+        val rows = SettlementRows(source)
+        val writer = BridgeBatch(rows, { now }, { day })
+        rows.failParent = true
+        assertThrows(IllegalStateException::class.java) { writer.complete(batch, source) { true } }
+        assertEquals(source, rows.state)
+        assertTrue(rows.receipts.isEmpty())
+        rows.failParent = false
+        val saved = writer.complete(batch, source) { true }
+        assertEquals(2, saved.settlements.size)
+        assertEquals(22, rows.state.betaTokens)
+        assertTrue(saved.receipt!!.taskReportJson!!.contains("task_unavailable"))
+        assertEquals(1, rows.receipts.count { it.deliveredAt == null })
+        assertEquals(saved.receipt, writer.complete(batch, rows.state) { true }.receipt)
+        fun retry() = batch.copy(operationId = UUID.randomUUID(), idempotencyKey = UUID.randomUUID(),
+            batch = targets.map { it.copy(expectedRevision = 1) })
+        rows.state = rows.state.copy(tasks = rows.state.tasks.map { it.copy(completed = false) })
+        assertTrue(writer.complete(retry(), rows.state) { true }.settlements.isEmpty())
+        assertEquals(1, BridgeBatch(rows, { now.plusSeconds(61) }, { day }).complete(retry(), rows.state) { true }.settlements.size)
+        assertEquals(27, rows.state.betaTokens)
+    }
+
     private class SettlementRows(var state: AppState) : BridgeSoftwareSettlementRows {
         val receipts = mutableListOf<BridgeDraftReceipt>()
         var failReceipt = false
+        var failParent = false
         var revision = 0L
         override fun <T> transaction(block: () -> T): T {
             val before = state
@@ -205,7 +235,7 @@ class BridgeSoftwareSettlementTest {
         }
         override fun alreadyEarned(claim: String) = receipts.any { it.completionClaim == claim }
         override fun insertReceipt(receipt: BridgeDraftReceipt) {
-            check(!failReceipt)
+            check(!failReceipt && (!failParent || receipt.deliveredAt != null))
             receipts += receipt
         }
         override fun settle(selected: DailyTask, day: String, before: com.roulete.chastity.AppMetaEntity, projection: BridgeSoftwareSettlement) {
