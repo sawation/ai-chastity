@@ -69,6 +69,20 @@ internal class BridgeLedger(private val db: BridgeSql) {
 
     fun enabled() = db.query("SELECT enabled FROM simulator WHERE singleton=1").single()[0] == "1"
     fun setEnabled(enabled: Boolean) = db.execute("UPDATE simulator SET enabled=? WHERE singleton=1", if (enabled) 1 else 0)
+
+    fun pageAutomationAllowed(serviceRunning: (UUID?) -> Boolean): Boolean {
+        val row = db.query("""
+            SELECT enabled,mode,lease FROM simulator JOIN sync_settings USING(singleton)
+            JOIN background_sync USING(singleton) WHERE singleton=1
+        """.trimIndent()).single()
+        if (row[0] != "1") return false
+        val lease = row[2]?.let(UUID::fromString) ?: return true
+        return when (BridgeMode.valueOf(row[1]!!)) {
+            BridgeMode.Saving -> false
+            BridgeMode.Live, BridgeMode.Balanced -> !serviceRunning(lease)
+            BridgeMode.Manual -> true
+        }
+    }
     fun repairRequired() = db.query("SELECT repair_required FROM simulator WHERE singleton=1").single()[0] == "1"
     fun requireRepair() = db.transaction {
         db.execute("UPDATE simulator SET enabled=0,repair_required=1 WHERE singleton=1")
@@ -186,12 +200,10 @@ internal class BridgeLedger(private val db: BridgeSql) {
         operation: BridgeOperation,
         now: Instant,
         lease: UUID? = null,
-        requireForegroundConsent: Boolean = false,
         permitted: () -> Boolean = { true },
     ): BridgeReceipt = db.transaction {
         if (!permitted()) throw BridgeException(BridgeIssue.Foreground)
         if (lease != null && background().lease != lease) throw BridgeException(BridgeIssue.BackgroundDisabled)
-        if (requireForegroundConsent && !enabled()) throw BridgeException(BridgeIssue.Foreground)
         val current = state()
         if (current.origin != origin) throw BridgeException(BridgeIssue.OriginPinned)
         val found = db.query("""

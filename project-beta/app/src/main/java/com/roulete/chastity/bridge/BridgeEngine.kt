@@ -87,16 +87,17 @@ internal class BridgeEngine(
         }
     }
 
-    suspend fun syncOnce(explicit: Boolean = false): BridgeView = serial.withLock {
+    suspend fun syncOnce(
+        explicit: Boolean = false,
+        pageResumed: () -> Boolean = foreground,
+        serviceRunning: (UUID?) -> Boolean = { false },
+    ): BridgeView = serial.withLock {
         runAction {
             if (explicit) {
-                requireForeground()
-                ledger.setEnabled(true)
-            }
-            try {
-                if (ledger.enabled()) trackSync()
-            } finally {
-                if (explicit) ledger.setEnabled(false)
+                trackSync()
+            } else {
+                val permitted = { ledger.pageAutomationAllowed(serviceRunning) && pageResumed() }
+                if (ledger.pageAutomationAllowed(serviceRunning)) trackSync(permitted = permitted)
             }
         }
     }
@@ -137,13 +138,13 @@ internal class BridgeEngine(
         }
     }
 
-    private suspend fun trackSync(lease: UUID? = null) {
+    private suspend fun trackSync(lease: UUID? = null, permitted: () -> Boolean = foreground) {
         checkCooldown()
         meter?.drain()
         val start = System.nanoTime()
         var issue: BridgeIssue? = null
         try {
-            synchronize(lease)
+            synchronize(lease, permitted)
         } catch (failure: BridgeException) {
             issue = failure.issue
             throw failure
@@ -158,22 +159,24 @@ internal class BridgeEngine(
         }
     }
 
-    private suspend fun synchronize(lease: UUID? = null) {
+    private suspend fun synchronize(lease: UUID?, permitted: () -> Boolean) {
         val auth = grant()
-        replay(auth)
+        replay(auth, permitted)
         val local = ledger.state()
-        val remote = outbound { peer.state(auth) }
+        val remote = outbound(permitted) { peer.state(auth) }
         observed = when {
-            remote == null -> outbound { peer.publish(auth, local) }.also { sameState(local, it) }
+            remote == null -> outbound(permitted) { peer.publish(auth, local) }.also { sameState(local, it) }
             else -> remote.also { sameState(local, it) }
         }
-        val operation = outbound { peer.claim(auth) } ?: return
-        currentCoroutineContext().ensureActive()
-        requireForeground()
+        val operation = outbound(permitted) { peer.claim(auth) } ?: return
+        val request = currentCoroutineContext()
+        request.ensureActive()
         if (auth.expires <= now()) throw BridgeException(BridgeIssue.Expired)
-        val recorded = ledger.apply(auth.origin, operation, now(), lease, requireForegroundConsent = lease == null,
-            permitted = foreground)
-        acknowledge(auth, recorded)
+        val recorded = ledger.apply(auth.origin, operation, now(), lease) {
+            request.ensureActive()
+            permitted()
+        }
+        acknowledge(auth, recorded, permitted)
     }
 
     suspend fun lookup(id: UUID): BridgeView = serial.withLock {
@@ -218,17 +221,17 @@ internal class BridgeEngine(
         }
     }
 
-    private suspend fun replay(auth: BridgePairing) {
+    private suspend fun replay(auth: BridgePairing, permitted: () -> Boolean = foreground) {
         while (true) {
             val pending = ledger.pending(auth.origin)
             if (pending.isEmpty()) break
-            pending.forEach { acknowledge(auth, it) }
+            pending.forEach { acknowledge(auth, it, permitted) }
         }
         if (ledger.pendingCount() != 0) throw BridgeException(BridgeIssue.OriginPinned)
     }
 
-    private suspend fun acknowledge(auth: BridgePairing, expected: BridgeReceipt) {
-        val ack = outbound { peer.receipt(auth, expected) }
+    private suspend fun acknowledge(auth: BridgePairing, expected: BridgeReceipt, permitted: () -> Boolean) {
+        val ack = outbound(permitted) { peer.receipt(auth, expected) }
         ledger.acknowledge(auth.origin, expected, ack, now())
         receipt = ack
     }
@@ -252,11 +255,15 @@ internal class BridgeEngine(
         return pair
     }
 
-    private inline suspend fun <T> outbound(action: () -> T): T {
+    private suspend fun <T> outbound(permitted: () -> Boolean = foreground, action: suspend () -> T): T {
+        currentCoroutineContext().ensureActive()
         requireForeground()
+        if (!permitted()) throw BridgeException(BridgeIssue.Foreground)
         checkCooldown()
         val result = action()
+        currentCoroutineContext().ensureActive()
         requireForeground()
+        if (!permitted()) throw BridgeException(BridgeIssue.Foreground)
         return result
     }
 

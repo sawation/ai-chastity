@@ -4,6 +4,7 @@ import java.time.Instant
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 
 internal enum class BridgeMode(val label: String, val intervals: List<Int>, val defaultSeconds: Int) {
     Manual("手动", listOf(0), 0),
@@ -38,6 +39,19 @@ internal data class BridgeSyncSettings(
 }
 
 internal data class BridgeScheduledJob(val lease: UUID, val minutes: Long)
+
+/** A fresh permit on resume keeps a late response from an earlier page visit invalid. */
+internal class BridgePageVisibility(resumed: Boolean) {
+    private val permit = AtomicReference(if (resumed) Any() else null)
+
+    fun current(): Any? = permit.get()
+    fun isResumed(): Boolean = current() != null
+    fun allows(session: Any): Boolean = current() === session
+    fun resume() { permit.compareAndSet(null, Any()) }
+    fun pause() { permit.set(null) }
+}
+
+internal fun bridgePagePollDelay(failures: Int): Long = (8_000L shl failures.coerceIn(0, 4)).coerceAtMost(90_000)
 
 internal class BridgeLiveTiming {
     private var wasOnline = false

@@ -415,7 +415,7 @@ class BridgePhaseOneTest {
             peer.operation = operation(1, 0)
             val background = async { worker.syncInBackground(lease) }
             inClaim.await()
-            val foreground = async { front.syncOnce() }
+            val foreground = async { front.syncOnce(explicit = true) }
             yield()
             assertFalse(foreground.isCompleted)
             assertEquals(listOf("pair", "state", "publish"), peer.calls)
@@ -586,6 +586,144 @@ class BridgePhaseOneTest {
                 assertEquals(BridgeReceiptStatus.Applied, applied.status)
                 assertEquals(index + 1L, applied.version)
             }
+        }
+    }
+
+    @Test
+    fun appPagePreferenceSurvivesLegacyMigrationAndAutomaticModesTakePriority() = runBlocking {
+        val file = files.newFile()
+        val vault = MemoryVault()
+        val peer = SimulatedPeer()
+        JdbcBridgeSql(file).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize() }
+            val engine = engine(ledger, vault, peer) { true }
+            engine.pair(origin, demoSite, code)
+            engine.allowConnection(true)
+            ledger.enableBackground()
+            sql.execute("DROP TABLE sync_settings")
+        }
+        JdbcBridgeSql(file).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize() }
+            val engine = engine(ledger, vault, peer) { true }
+            assertTrue(engine.view().enabled)
+            assertEquals(15L, engine.scheduledJob()?.minutes)
+            engine.syncOnce()
+            assertEquals(listOf("pair"), peer.calls)
+            engine.configure(BridgeSyncSettings(BridgeMode.Live))
+            val service = checkNotNull(engine.authorizeLive().background.lease)
+            engine.syncOnce(serviceRunning = { it == service })
+            assertEquals(listOf("pair"), peer.calls)
+            // A dormant service reservation does not suppress the visible page after system stop.
+            engine.syncOnce(serviceRunning = { false })
+            assertEquals(listOf("pair", "state", "publish", "claim"), peer.calls)
+            assertTrue(engine.syncOnce(explicit = true).enabled)
+            engine.configure(BridgeSyncSettings())
+            engine.allowConnection(false)
+            val before = peer.calls.toList()
+            engine.syncOnce()
+            assertEquals(before, peer.calls)
+            assertFalse(engine.syncOnce(explicit = true).enabled)
+            assertEquals(before + listOf("state", "claim"), peer.calls)
+        }
+    }
+
+    @Test
+    fun pausedAndResumedPageRejectsTheLateClaimFromItsPreviousVisit() = runBlocking {
+        val vault = MemoryVault()
+        val peer = SimulatedPeer()
+        val page = BridgePageVisibility(resumed = true)
+        val claimStarted = CompletableDeferred<Unit>()
+        val claimResponse = CompletableDeferred<Unit>()
+        val delayed = object : BridgePeer by peer {
+            override suspend fun claim(auth: BridgePairing): BridgeOperation? {
+                claimStarted.complete(Unit)
+                claimResponse.await()
+                return peer.claim(auth)
+            }
+        }
+        JdbcBridgeSql(files.newFile()).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize() }
+            val engine = BridgeEngine(ledger, vault, delayed, page::isResumed, { clock })
+            engine.pair(origin, demoSite, code)
+            engine.allowConnection(true)
+            peer.operation = operation(1, 0)
+            val visit = checkNotNull(page.current())
+            val running = async { engine.syncOnce(pageResumed = { page.allows(visit) }) }
+            claimStarted.await()
+            page.pause()
+            page.resume()
+            claimResponse.complete(Unit)
+            assertEquals(BridgeIssue.Foreground, running.await().issue)
+            assertEquals(100, ledger.state().points)
+            assertEquals(0, ledger.pendingCount())
+            assertTrue(peer.delivered.isEmpty())
+            val current = checkNotNull(page.current())
+            assertEquals(101, engine.syncOnce(pageResumed = { page.allows(current) }).local.points)
+        }
+    }
+
+    @Test
+    fun appPageChecksPermissionAgainInsideTheBalanceTransaction() = runBlocking {
+        val page = BridgePageVisibility(resumed = true)
+        val peer = SimulatedPeer()
+        val vault = MemoryVault()
+        var claimReturned = false
+        val wrapped = object : BridgePeer by peer {
+            override suspend fun claim(auth: BridgePairing): BridgeOperation? =
+                peer.claim(auth).also { claimReturned = true }
+        }
+        JdbcBridgeSql(files.newFile()).use { sql ->
+            val pauseOnTransaction = object : BridgeSql by sql {
+                override fun <T> transaction(block: () -> T): T = sql.transaction {
+                    if (claimReturned) {
+                        claimReturned = false
+                        page.pause()
+                        page.resume()
+                    }
+                    block()
+                }
+            }
+            val ledger = BridgeLedger(pauseOnTransaction).apply { initialize() }
+            val engine = BridgeEngine(ledger, vault, wrapped, page::isResumed, { clock })
+            engine.pair(origin, demoSite, code)
+            engine.allowConnection(true)
+            peer.operation = operation(1, 0)
+            val visit = checkNotNull(page.current())
+            val result = engine.syncOnce(pageResumed = { page.allows(visit) })
+            assertEquals(BridgeIssue.Foreground, result.issue)
+            assertEquals(100, result.local.points)
+            assertEquals(0, result.pending)
+            assertTrue(peer.delivered.isEmpty())
+        }
+    }
+
+    @Test
+    fun appPageUsesTheSameRetryAfterAsAnExplicitSync() = runBlocking {
+        val peer = SimulatedPeer()
+        val vault = MemoryVault()
+        var current = clock
+        val retry = clock.plusSeconds(90)
+        var observed = 0
+        val throttled = object : BridgePeer by peer {
+            override suspend fun state(auth: BridgePairing): BridgeRemoteState? {
+                observed += 1
+                if (observed == 1) throw BridgeException(BridgeIssue.RateLimited, retry)
+                return peer.state(auth)
+            }
+        }
+        JdbcBridgeSql(files.newFile()).use { sql ->
+            val ledger = BridgeLedger(sql).apply { initialize() }
+            val engine = BridgeEngine(ledger, vault, throttled, { true }, { current })
+            engine.pair(origin, demoSite, code)
+            engine.allowConnection(true)
+            assertEquals(BridgeIssue.RateLimited, engine.syncOnce(explicit = true).issue)
+            assertTrue(engine.view().enabled)
+            current = retry.minusSeconds(1)
+            assertEquals(BridgeIssue.RateLimited, engine.syncOnce().issue)
+            assertEquals(1, observed)
+            current = retry
+            assertNull(engine.syncOnce().issue)
+            assertEquals(2, observed)
         }
     }
 

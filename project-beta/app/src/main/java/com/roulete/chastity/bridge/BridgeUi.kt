@@ -3,6 +3,7 @@ package com.roulete.chastity.bridge
 import android.Manifest
 import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -39,7 +40,6 @@ import java.io.File
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -65,11 +65,13 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
-    val foreground = remember(lifecycle) { AtomicBoolean(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
-    var active by remember { mutableStateOf(foreground.get()) }
+    val page = remember(lifecycle) { BridgePageVisibility(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
+    var active by remember { mutableStateOf(page.isResumed()) }
     var engine by remember { mutableStateOf<BridgeEngine?>(null) }
     var view by remember { mutableStateOf<BridgeView?>(null) }
     var command by remember { mutableStateOf<Job?>(null) }
+    var pageFailures by remember { mutableIntStateOf(0) }
+    var pagePollDue by remember { mutableLongStateOf(0L) }
     var issue by remember { mutableStateOf<BridgeIssue?>(null) }
     var note by remember { mutableStateOf<String?>(null) }
     var draft by remember { mutableStateOf<BridgeSyncSettings?>(null) }
@@ -86,9 +88,12 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> { foreground.set(true); active = true }
+                Lifecycle.Event.ON_RESUME -> {
+                    page.resume()
+                    active = true
+                }
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
-                    foreground.set(false); active = false
+                    page.pause(); active = false
                     command?.cancel()
                     siteToken = ""; pairingCode = ""; importedSite = null; confirm = null
                 }
@@ -97,7 +102,7 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
         }
         lifecycle.addObserver(observer)
         onDispose {
-            foreground.set(false)
+            page.pause()
             command?.cancel()
             lifecycle.removeObserver(observer)
         }
@@ -149,8 +154,8 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                 bridgeSyncLock.withLock { ledger.initialize() }
                 val meter = BridgeTrafficMeter()
                 BridgeEngine(ledger, LocalBridgeVault(File(directory, "pairing.encrypted")),
-                    BridgeApi(meter = meter, foreground = foreground::get),
-                    foreground::get, serial = bridgeSyncLock, meter = meter).also { opened = it }
+                    BridgeApi(meter = meter, foreground = page::isResumed),
+                    page::isResumed, serial = bridgeSyncLock, meter = meter).also { opened = it }
             }
             engine = ready
             val state = withContext(Dispatchers.IO) { ready.view() }
@@ -180,6 +185,7 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
         force: Boolean = false,
         reconcile: Boolean = false,
         startLive: Boolean = false,
+        pagePoll: Boolean = false,
         action: suspend (BridgeEngine) -> BridgeView,
     ) {
         val ready = engine ?: return
@@ -207,11 +213,15 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                 }
                 view = result
                 issue = result.issue
+                if (pagePoll) {
+                    pageFailures = if (result.issue == BridgeIssue.Temporary) (pageFailures + 1).coerceAtMost(4) else 0
+                    pagePollDue = SystemClock.elapsedRealtime() + bridgePagePollDelay(pageFailures)
+                }
                 if (startLive && result.issue == null) {
                     val lease = result.background.lease
                     if (lease != null) {
                         try {
-                            check(foreground.get())
+                            check(page.isResumed())
                             BridgeLiveSession.start(context, lease)
                         } catch (_: Exception) {
                             withContext(NonCancellable + Dispatchers.IO) { ready.stopAutomation(lease) }
@@ -221,8 +231,10 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) { issue = BridgeIssue.Storage }
-            finally { if (command === thisJob) command = null }
+            } catch (_: Exception) {
+                issue = BridgeIssue.Storage
+                if (pagePoll) pagePollDue = SystemClock.elapsedRealtime() + 90_000
+            } finally { if (command === thisJob) command = null }
         }
         command = thisJob
         thisJob.start()
@@ -238,9 +250,24 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                 val updated = withContext(Dispatchers.IO) { ready.view() }
                 if (command == null) view = updated
             }
+            val current = view
+            val session = page.current()
+            if (current != null && session != null && current.enabled && !bridgeOtherAutomation(current) &&
+                current.expires?.isAfter(wallTime) == true && current.retryAt?.isAfter(wallTime) != true &&
+                confirm == null && !stagingFile && SystemClock.elapsedRealtime() >= pagePollDue) {
+                launchBridge(pagePoll = true) {
+                    it.syncOnce(pageResumed = { page.allows(session) }, serviceRunning = BridgeLiveSession::isRunning)
+                }
+            }
             seconds += 1
             delay(1000)
         }
+    }
+
+    fun closePage() {
+        page.pause()
+        command?.cancel()
+        onClose()
     }
 
     fun applySettings(settings: BridgeSyncSettings) {
@@ -288,7 +315,7 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
     val retryAt = snapshot?.retryAt?.takeIf { it.isAfter(wallTime) }
     val visibleIssue = issue ?: snapshot?.issue
     AlertDialog(
-        onDismissRequest = { if (pending == null) onClose() else confirm = null },
+        onDismissRequest = { if (pending == null) closePage() else confirm = null },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text(pending?.title ?: "ProjectBeta Bridge · 模拟点数") },
         text = {
@@ -298,7 +325,7 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                     Text(pending.help)
                     Text(if (pending == BridgeConfirm.Pair) origin.trim() else snapshot?.local?.origin?.value.orEmpty())
                 } else {
-                    Text("独立模拟数据。手动模式仅在主动点击时同步。")
+                    Text("独立模拟点数。手动模式按需同步，可单独启用页面自动同步。")
                     if (snapshot != null) {
                         Text("本机模拟点数 ${snapshot.local.points} · 版本 ${snapshot.local.version}")
                         Text("待补发回执 ${snapshot.pending} 条 · 设备 ${snapshot.local.id.toString().take(8)}")
@@ -330,6 +357,7 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                         Text("当前模式 ${saved.mode.label} · ${when {
                             workerOn -> "等待系统调度"
                             serviceOn -> "前台服务运行中"
+                            snapshot.enabled -> "仅 App 内自动同步"
                             saved.mode == BridgeMode.Manual -> "仅主动同步"
                             else -> "已停止"
                         }}")
@@ -389,6 +417,19 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                             }
                         }
                         if (saved.mode.usesService) Text("实时及均衡需要可见通知；系统结束后请在此重新启动。")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Switch(checked = snapshot.enabled, enabled = active && (snapshot.enabled || grantValid),
+                                onCheckedChange = { enabled ->
+                                    pagePollDue = 0L
+                                    pageFailures = 0
+                                    launchBridge(force = true) { it.allowConnection(enabled) }
+                                })
+                            Text("仅在 App 内自动同步")
+                        }
+                        if (snapshot.enabled) {
+                            Text(if (workerOn || serviceOn) "已由所选后台模式负责，页面轮询暂停。"
+                                else "仅在 Bridge 页面位于前台时同步，离开就停止。")
+                        }
                         snapshot.background.lastAttempt?.let { time ->
                             Text("最近自动同步 $time · ${snapshot.background.lastIssue?.label ?: "完成检查"}")
                         }
@@ -482,7 +523,7 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
             }
         },
         confirmButton = {
-            TextButton(enabled = pending == null || active, onClick = { if (pending == null) onClose() else submit(pending) }) {
+            TextButton(enabled = pending == null || active, onClick = { if (pending == null) closePage() else submit(pending) }) {
                 Text(if (pending == null) "关闭" else "确认")
             }
         },
@@ -490,6 +531,11 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
             if (pending != null) TextButton(onClick = { confirm = null; siteToken = ""; pairingCode = ""; importedSite = null }) { Text("取消") }
         },
     )
+}
+
+private fun bridgeOtherAutomation(view: BridgeView): Boolean {
+    val lease = view.background.lease ?: return false
+    return view.settings.mode == BridgeMode.Saving || BridgeLiveSession.isRunning(lease)
 }
 
 @Composable
