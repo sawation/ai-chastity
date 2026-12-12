@@ -35,6 +35,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.roulete.chastity.BuildConfig
 import com.roulete.chastity.readLabBytes
 import java.io.File
 import java.time.Duration
@@ -83,6 +84,7 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
     var offer by remember { mutableStateOf<BridgeProvisioning?>(null) }
     var pendingOfferText by remember { mutableStateOf<String?>(null) }
     var stagingFile by remember { mutableStateOf(false) }
+    var checkingFixture by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf<BridgeConfirm?>(null) }
 
     DisposableEffect(lifecycle) {
@@ -517,6 +519,25 @@ internal fun BridgeSimulatorDialog(onClose: () -> Unit) {
                                 "离线自检通过：初始 100，相同 +1 只记一次。" else "离线自检未通过。"
                         }
                     }) { Text("离线 SQLite 自检") }
+                    if (BuildConfig.ENABLE_DEBUG_TOOLS) {
+                        TextButton(enabled = active && !checkingFixture, onClick = {
+                            checkingFixture = true
+                            scope.launch {
+                                try {
+                                    note = withContext(Dispatchers.IO) { bridgeV3aOfflineCheck(context) }
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    note = "V3A 离线 Room 自检未通过。"
+                                } finally {
+                                    checkingFixture = false
+                                }
+                            }
+                        }) {
+                            Text(if (checkingFixture) "正在验收独立 Room…" else "V3A 离线 Room 自检")
+                        }
+                        Text("只使用临时合成任务和测试点数，不连接站点。")
+                    }
                     note?.let { Text(it) }
                     if (busy) Text("正在处理…")
                 }

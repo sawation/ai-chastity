@@ -1,0 +1,283 @@
+{
+  "deployment": "offline-fixture-definition-only",
+  "registered": false,
+  "tools": [
+    {
+      "name": "get_points",
+      "description": "Return the synthetic balance from the offline acceptance database.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "const": "bridge-v3a-fixture"
+          }
+        },
+        "required": [
+          "namespace"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "const": "bridge-v3a-fixture"
+          },
+          "fixture_only": {
+            "type": "boolean",
+            "const": true
+          },
+          "balance": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "namespace",
+          "fixture_only",
+          "balance"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_point_transactions",
+      "description": "List synthetic reward rows from the offline acceptance database.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "const": "bridge-v3a-fixture"
+          }
+        },
+        "required": [
+          "namespace"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "const": "bridge-v3a-fixture"
+          },
+          "fixture_only": {
+            "type": "boolean",
+            "const": true
+          },
+          "transactions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "transaction_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "reason": {
+                  "type": "string",
+                  "const": "synthetic_task_completion"
+                },
+                "delta": {
+                  "type": "integer",
+                  "const": 5
+                },
+                "timestamp_millis": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "transaction_id",
+                "reason",
+                "delta",
+                "timestamp_millis"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "namespace",
+          "fixture_only",
+          "transactions"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_tasks",
+      "description": "List catalog-only synthetic tasks in the offline acceptance database.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "const": "bridge-v3a-fixture"
+          },
+          "completed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "namespace"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "const": "bridge-v3a-fixture"
+          },
+          "fixture_only": {
+            "type": "boolean",
+            "const": true
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "task_id": {
+                  "type": "string",
+                  "enum": [
+                    "v3a-fixture-study",
+                    "v3a-fixture-exercise"
+                  ]
+                },
+                "title": {
+                  "type": "string"
+                },
+                "completed": {
+                  "type": "boolean"
+                },
+                "reward_points": {
+                  "type": "integer",
+                  "const": 5
+                },
+                "review_status": {
+                  "type": "string",
+                  "const": "synthetic_fixture"
+                }
+              },
+              "required": [
+                "task_id",
+                "title",
+                "completed",
+                "reward_points",
+                "review_status"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "namespace",
+          "fixture_only",
+          "tasks"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_task",
+      "description": "Return one catalog-only synthetic task.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "const": "bridge-v3a-fixture"
+          },
+          "task_id": {
+            "type": "string",
+            "enum": [
+              "v3a-fixture-study",
+              "v3a-fixture-exercise"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "task_id"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "const": "bridge-v3a-fixture"
+          },
+          "fixture_only": {
+            "type": "boolean",
+            "const": true
+          },
+          "task": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "enum": [
+                  "v3a-fixture-study",
+                  "v3a-fixture-exercise"
+                ]
+              },
+              "title": {
+                "type": "string"
+              },
+              "completed": {
+                "type": "boolean"
+              },
+              "reward_points": {
+                "type": "integer",
+                "const": 5
+              },
+              "review_status": {
+                "type": "string",
+                "const": "synthetic_fixture"
+              }
+            },
+            "required": [
+              "task_id",
+              "title",
+              "completed",
+              "reward_points",
+              "review_status"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "namespace",
+          "fixture_only",
+          "task"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

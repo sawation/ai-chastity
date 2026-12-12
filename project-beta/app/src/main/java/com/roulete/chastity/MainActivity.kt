@@ -4657,41 +4657,6 @@ private fun AppState.editTask(task: DailyTask, title: String): AppState =
 private fun AppState.remainingMillis(now: Long): Long =
     proofCheck?.frozenRemainingMillis ?: max(0L, lockedUntilMillis - now)
 
-private fun AppState.toggleTask(task: DailyTask, checked: Boolean): AppState {
-    if (task.completed == checked) return this
-    val today = todayKey()
-    val canClaimReward = checked &&
-        task.rewardClaimedDay != today &&
-        task.validationStatus == MissionValidationStatus.Validated &&
-        task.rewardTokens > 0
-    val earned = if (canClaimReward) task.rewardTokens else 0
-    val updatedTasks = tasks.map {
-        if (it.id == task.id) {
-            it.copy(
-                completed = checked,
-                rewardClaimedDay = if (canClaimReward) today else it.rewardClaimedDay,
-            )
-        } else {
-            it
-        }
-    }
-    val entry = if (canClaimReward) {
-        HistoryEntry(
-            title = "任务完成",
-            detail = "${task.title} 得到 $earned Beta 点。",
-            minutesDelta = 0,
-            kind = "task",
-        )
-    } else {
-        null
-    }
-    return copy(
-        tasks = updatedTasks,
-        betaTokens = betaTokens + earned,
-        history = entry?.let { listOf(it) + history } ?: history,
-    )
-}
-
 private fun AppState.applyMissionValidation(results: List<MissionValidationResult>): AppState {
     val byId = results.associateBy { it.id }
     val updated = tasks.map { task ->
@@ -5781,7 +5746,7 @@ private fun AppState.toLegacyJson(): String = JSONObject().apply {
     proofCheck?.let { put("proofCheck", JSONObject(it.toJsonString())) }
 }.toString()
 
-private fun AppState.toMetaEntity(): AppMetaEntity =
+internal fun AppState.toMetaEntity(): AppMetaEntity =
     AppMetaEntity(
         "state",
         lockedUntilMillis,
@@ -5808,7 +5773,7 @@ private fun AppState.toMetaEntity(): AppMetaEntity =
         chatPointsBudgetUsed,
     )
 
-private fun DailyTask.toEntity(): MissionEntity =
+internal fun DailyTask.toEntity(): MissionEntity =
     MissionEntity(
         id = id,
         title = title,
@@ -5821,7 +5786,7 @@ private fun DailyTask.toEntity(): MissionEntity =
         missionSource = missionSource.name,
     )
 
-private fun MissionEntity.toDailyTask(): DailyTask =
+internal fun MissionEntity.toDailyTask(): DailyTask =
     DailyTask(
         id = id,
         title = title,
@@ -5834,7 +5799,7 @@ private fun MissionEntity.toDailyTask(): DailyTask =
         missionSource = runCatching { MissionSource.valueOf(missionSource) }.getOrDefault(MissionSource.Custom),
     )
 
-private fun HistoryEntry.toEntity(): HistoryEntity =
+internal fun HistoryEntry.toEntity(): HistoryEntity =
     HistoryEntity(
         id = id,
         title = title,
@@ -5901,7 +5866,7 @@ private fun proofCheckFromJson(json: String): ProofCheck? =
         )
     }.getOrNull()
 
-private fun tokenTransactionsFromHistory(history: List<HistoryEntry>): List<TokenTransactionEntity> =
+internal fun tokenTransactionsFromHistory(history: List<HistoryEntry>): List<TokenTransactionEntity> =
     history.mapNotNull { entry ->
         val earned = Regex("""earned (\d+) BetaTokens|得到 (\d+) Beta 点""").find(entry.detail)?.groupValues
             ?.drop(1)
