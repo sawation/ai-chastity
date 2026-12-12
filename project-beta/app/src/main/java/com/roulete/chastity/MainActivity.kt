@@ -1,5 +1,6 @@
 package com.roulete.chastity
 
+import com.roulete.chastity.bridge.BridgeSimulatorDialog
 import androidx.annotation.DrawableRes
 import android.content.Context
 import android.graphics.Bitmap
@@ -3413,6 +3414,7 @@ private fun SettingsScreen(
     onOpenCharacter: () -> Unit,
     onOpenChatMemory: () -> Unit,
 ) {
+    var showBridgeSimulator by remember { mutableStateOf(false) }
     var showApiDialog by remember { mutableStateOf(false) }
     var showResetLockDialog by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -3631,6 +3633,13 @@ private fun SettingsScreen(
                 }
             )
         }
+        if (BuildConfig.DEBUG) item {
+            SettingsRow(
+                title = "Bridge 模拟同步",
+                subtitle = "前台测试站配对和独立虚拟点数。",
+                trailing = { TextButton(onClick = { showBridgeSimulator = true }) { Text("打开") } },
+            )
+        }
         item {
             val cageResetEnabled = !strictActive
             SettingsRow(
@@ -3683,6 +3692,8 @@ private fun SettingsScreen(
             )
         }
     }
+
+    if (showBridgeSimulator) BridgeSimulatorDialog { showBridgeSimulator = false }
 
     if (showApiDialog) {
         var draftKey by remember { mutableStateOf(state.geminiApiKey) }

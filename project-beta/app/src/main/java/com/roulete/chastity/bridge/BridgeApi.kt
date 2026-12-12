@@ -1,0 +1,185 @@
+package com.roulete.chastity.bridge
+
+import java.io.IOException
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.CookieJar
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.json.JSONObject
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+internal interface BridgePeer {
+    suspend fun pair(origin: BridgeOrigin, siteToken: String, device: UUID, code: String): BridgeDeviceGrant
+    suspend fun state(auth: BridgePairing): BridgeRemoteState?
+    suspend fun publish(auth: BridgePairing, state: BridgeDeviceState): BridgeRemoteState
+    suspend fun claim(auth: BridgePairing): BridgeOperation?
+    suspend fun receipt(auth: BridgePairing, receipt: BridgeReceipt): BridgeAck
+    suspend fun operation(auth: BridgePairing, id: UUID): BridgeOperationStatus
+    suspend fun rotate(auth: BridgePairing): BridgeDeviceGrant
+    suspend fun revoke(auth: BridgePairing)
+}
+
+private class BridgeAuthorityException : IOException()
+
+internal class BridgeApi(client: OkHttpClient = OkHttpClient(), private val foreground: () -> Boolean) : BridgePeer {
+    private val http = client.newBuilder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
+        .cookieJar(CookieJar.NO_COOKIES).cache(null).callTimeout(12, TimeUnit.SECONDS)
+        .addNetworkInterceptor { chain ->
+            if (!foreground()) throw IOException("Bridge not foreground")
+            val request = chain.request()
+            val pinned = request.tag(BridgeOrigin::class.java)
+            val defaultPort = request.url.port == 443
+            val authority = request.url.host + if (defaultPort) "" else ":${request.url.port}"
+            if (pinned?.owns(request.url) != true || request.header("Host") != authority ||
+                request.header("Authorization") != null || request.header("Cookie") != null) {
+                throw BridgeAuthorityException()
+            }
+            chain.proceed(request)
+        }.build()
+
+    override suspend fun pair(origin: BridgeOrigin, siteToken: String, device: UUID, code: String): BridgeDeviceGrant {
+        if (!bridgeTokenValid(siteToken) || !bridgeCodeValid(code)) throw BridgeException(BridgeIssue.InvalidPairing)
+        val input = JSONObject().put("device_id", device.toString()).put("code", code)
+        return required(origin, siteToken, null, listOf("pair"), "POST", input, setOf(201)).grant()
+    }
+
+    override suspend fun state(auth: BridgePairing): BridgeRemoteState? =
+        send(auth.origin, auth.siteToken, auth.deviceToken, listOf("state"), "GET", null, setOf(200), absent = true)?.state()
+
+    override suspend fun publish(auth: BridgePairing, state: BridgeDeviceState): BridgeRemoteState =
+        requireNotNull(send(auth.origin, auth.siteToken, auth.deviceToken, listOf("state"), "PUT", state.upload(), setOf(200, 201))).state()
+
+    override suspend fun claim(auth: BridgePairing): BridgeOperation? {
+        val response = device(auth, "claim")
+        return parse {
+            when (val item = response.get("operation")) {
+                JSONObject.NULL -> null
+                is JSONObject -> item.operation()
+                else -> error("invalid operation envelope")
+            }
+        }
+    }
+
+    override suspend fun receipt(auth: BridgePairing, receipt: BridgeReceipt): BridgeAck = parse(
+        device(auth, "receipt", receipt.json()),
+    ) { BridgeAck(uuid("operation_id"), BridgeReceiptStatus.from(string("status")), long("state_version"), int("points")) }
+
+    override suspend fun operation(auth: BridgePairing, id: UUID): BridgeOperationStatus {
+        val response = required(auth.origin, auth.siteToken, auth.deviceToken, listOf("operations", id.toString()), "GET", null, setOf(200))
+        return parse(response) {
+            val identifier = uuid("operation_id")
+            val status = string("status")
+            val expected = long("expected_state_version")
+            check(identifier == id && expected >= 0 && status in setOf("pending", "queued", "processing", "applied", "rejected", "expired", "failed", "cancelled"))
+            BridgeOperationStatus(identifier, status, int("delta"), expected)
+        }
+    }
+
+    override suspend fun rotate(auth: BridgePairing): BridgeDeviceGrant = device(auth, "rotate", success = setOf(200, 201)).grant()
+
+    override suspend fun revoke(auth: BridgePairing) {
+        val response = device(auth, "revoke")
+        parse { check(response.get("revoked") == true) }
+    }
+
+    private suspend fun device(auth: BridgePairing, path: String, body: JSONObject = JSONObject(), success: Set<Int> = setOf(200)) =
+        required(auth.origin, auth.siteToken, auth.deviceToken, listOf(path), "POST", body, success)
+
+    private suspend fun required(origin: BridgeOrigin, site: String, token: String?, segments: List<String>, method: String,
+        body: JSONObject?, success: Set<Int>) = requireNotNull(send(origin, site, token, segments, method, body, success))
+
+    private suspend fun send(
+        origin: BridgeOrigin, site: String, token: String?, segments: List<String>, method: String, body: JSONObject?,
+        success: Set<Int>, absent: Boolean = false,
+    ): JSONObject? = suspendCancellableCoroutine { next ->
+        if (!foreground()) {
+            next.resumeWithException(BridgeException(BridgeIssue.Foreground))
+            return@suspendCancellableCoroutine
+        }
+        val target = origin.endpoint(*segments.toTypedArray())
+        check(origin.owns(target) && bridgeTokenValid(site) && (token == null || bridgeTokenValid(token)))
+        val request = Request.Builder().url(target).tag(BridgeOrigin::class.java, origin).header("Accept", "application/json")
+            .header("OAI-Sites-Authorization", "Bearer $site").apply {
+                token?.let { header("X-ProjectBeta-Device", it) }
+            }.method(method, body?.toString()?.toRequestBody("application/json".toMediaType())).build()
+        val call = http.newCall(request)
+        next.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (next.isActive) next.resumeWithException(BridgeException(
+                    when {
+                        e is BridgeAuthorityException -> BridgeIssue.Origin
+                        !foreground() -> BridgeIssue.Foreground
+                        else -> BridgeIssue.Temporary
+                    },
+                ))
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { result ->
+                    try {
+                        val code = result.code
+                        if (!foreground()) throw BridgeException(BridgeIssue.Foreground)
+                        if (!origin.owns(result.request.url) || code in 300..399) throw BridgeException(BridgeIssue.Origin)
+                        val decoded = when {
+                            code in success -> {
+                                val source = result.body?.source() ?: throw BridgeException(BridgeIssue.Protocol)
+                                if (source.request(65_537)) throw BridgeException(BridgeIssue.Protocol)
+                                parse { JSONObject(source.readUtf8()) }
+                            }
+                            code == 404 && absent -> null
+                            code == 401 || code == 403 -> throw BridgeException(BridgeIssue.Authorization)
+                            code == 409 -> throw BridgeException(BridgeIssue.Conflict)
+                            code == 408 || code == 429 || code in 500..599 -> throw BridgeException(BridgeIssue.Temporary)
+                            segments.singleOrNull() == "pair" && code in setOf(400, 404, 410, 422) -> throw BridgeException(BridgeIssue.InvalidPairing)
+                            else -> throw BridgeException(BridgeIssue.Protocol)
+                        }
+                        if (next.isActive) next.resume(decoded)
+                    } catch (failure: BridgeException) {
+                        if (next.isActive) next.resumeWithException(failure)
+                    } catch (_: IOException) {
+                        if (next.isActive) next.resumeWithException(BridgeException(BridgeIssue.Temporary))
+                    }
+                }
+            }
+        })
+    }
+}
+
+private fun JSONObject.grant() = parse(this) {
+    val scopes = getJSONArray("scopes")
+    check(scopes.length() == 1 && scopes.get(0) == "sync")
+    BridgeDeviceGrant(uuid("device_id"), time("expires_at"), string("device_token"))
+}
+
+private fun JSONObject.state() = parse(this) {
+    check(int("protocol") == 1)
+    BridgeRemoteState(uuid("device_id"), int("points"), long("state_version"), time("updated_at"), get("online") as Boolean)
+}
+
+private fun JSONObject.operation() = parse(this) {
+    check(get("status") == "processing")
+    BridgeOperation(uuid("operation_id"), string("idempotency_key"), string("type"), int("delta"),
+        long("expected_state_version"), time("created_at"), time("expires_at"))
+}
+
+private inline fun <T> parse(block: () -> T): T = try { block() } catch (_: Exception) { throw BridgeException(BridgeIssue.Protocol) }
+private inline fun <T> parse(json: JSONObject, block: JSONObject.() -> T): T = parse { json.block() }
+private fun JSONObject.string(key: String) = get(key) as String
+private fun JSONObject.uuid(key: String) = UUID.fromString(string(key)).also { check(it.toString() == string(key)) }
+private fun JSONObject.time(key: String) = string(key).let { check(it.endsWith("Z")); Instant.parse(it) }
+private fun JSONObject.long(key: String): Long = when (val n = get(key)) {
+    is Long -> n
+    is Int -> n.toLong()
+    else -> error("non integral")
+}
+private fun JSONObject.int(key: String): Int = long(key).also { check(it in Int.MIN_VALUE..Int.MAX_VALUE) }.toInt()
