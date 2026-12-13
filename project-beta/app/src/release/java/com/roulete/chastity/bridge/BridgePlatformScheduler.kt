@@ -12,6 +12,8 @@ internal object BridgePlatformScheduler {
 
 @Suppress("UNUSED_PARAMETER")
 internal object BridgeLiveSession {
+    fun isOffline(lease: UUID?) = false
+    fun isStopping() = false
     fun isRunning(lease: UUID?) = false
     fun canNotify(context: Context) = false
     fun start(context: Context, lease: UUID) = Unit

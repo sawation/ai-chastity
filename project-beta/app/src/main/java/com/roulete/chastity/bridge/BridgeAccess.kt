@@ -129,15 +129,17 @@ internal class BridgeAccess(private val dao: BetalockerDao, val pair: String) {
     }
 
     fun expireInbox(now: Long) {
+        val entries = dao.businessInbox(pair)
+        if (entries.isEmpty()) return
         val valid = pending(now).map { it.id }.toSet()
-        dao.businessInbox(pair).filter { it.id !in valid && it.result.isNotEmpty() }.forEach { entry ->
+        entries.filter { it.id !in valid && it.result.isNotEmpty() }.forEach { entry ->
             val call = dao.businessRow("call:" + entry.id.removePrefix("inbox:"))
             if (call?.result == "Waiting") dao.saveBusinessRow(call.copy(result =
                 if (entry.expiry <= now) "Expired" else "Revoked"))
             // Hold a revoked ID without retaining its body until the server TTL has elapsed.
             if (entry.expiry > now) dao.saveBusinessRow(entry.copy(result = ""))
         }
-        dao.businessInbox(pair).filter { it.expiry <= now }.forEach { dao.removeInbox(it.id) }
+        entries.filter { it.expiry <= now }.forEach { dao.removeInbox(it.id) }
     }
 
     // A one-shot decision permits re-sending the same stored response, never the next request.

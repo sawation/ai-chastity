@@ -72,19 +72,20 @@ private fun BridgeLine(icon: ImageVector, name: String, detail: String = "", ope
 @Composable
 internal fun BridgeHome(
     snapshot: BridgeView?, now: Instant, live: Boolean, worker: String?, summary: BridgeSummary?,
-    issue: BridgeIssue?, note: String?, enabled: Boolean, open: (BridgePage) -> Unit,
+    pageSeconds: Long, issue: BridgeIssue?, note: String?, enabled: Boolean, open: (BridgePage) -> Unit,
     section: (BridgeSection) -> Unit, select: (BridgeMode) -> Unit, manual: () -> Unit, close: () -> Unit,
 ) {
     val settings = snapshot?.settings ?: BridgeSyncSettings()
     val scheduled = settings.mode == BridgeMode.Saving && snapshot?.background?.lease != null
     val workerOn = scheduled && worker in setOf("ENQUEUED","RUNNING","BLOCKED")
     val running = live || workerOn && worker == "RUNNING"
-    val background = live || workerOn
+    val background = live || scheduled
     val pageOnly = !background && snapshot?.enabled == true && !scheduled
     val status = when {
         running -> "运行中"
         workerOn -> "等待调度"
         scheduled && worker == null -> "调度待核实"
+        scheduled -> "调度中断"
         pageOnly -> "仅页内"
         else -> "已停止"
     }
@@ -92,17 +93,19 @@ internal fun BridgeHome(
     val seconds = when {
         live -> run.seconds ?: settings.seconds.toLong()
         workerOn -> settings.seconds.toLong()
-        pageOnly -> 8L
+        pageOnly -> pageSeconds
         else -> 0L
     }
     val paired = snapshot?.paired == true && snapshot.expires?.isAfter(now) == true
-    val good = paired && run.success?.let { (run.failure == null || it > run.failure) &&
+    val offline = BridgeLiveSession.isOffline(snapshot?.background?.lease)
+    val good = paired && !offline && run.success?.let { (run.failure == null || it > run.failure) &&
         now >= it && now.epochSecond - it.epochSecond <= maxOf(60L, seconds * 2) } == true &&
         issue == null
     val connection = when {
         snapshot == null -> "正在读取"
         !snapshot.paired -> "未配对"
         !paired -> "授权失效"
+        offline -> "离线 · 等待重连"
         good -> "已连接"
         run.failure != null && (run.success == null || run.failure >= run.success) -> "连接异常"
         else -> "已配对 · 待同步"
@@ -133,6 +136,9 @@ internal fun BridgeHome(
                     }, color = muted, fontSize = 13.sp)
                     Text("最近成功 ${run.success?.localLabel() ?: "暂无"} · 本机待确认 ${summary?.count ?: "未知"}",
                         fontSize = 12.sp, color = muted)
+                    snapshot?.retryAt?.takeIf { it.isAfter(now) }?.let {
+                        Text("站点限流 · 最早于 ${it.localLabel()} 重试", color = muted, fontSize = 12.sp)
+                    }
                     summary?.recent?.let { Text(it, color = violet, fontSize = 12.sp) }
                     if (summary?.paused == true) Text("自动执行业务已暂停", color = violet, fontSize = 13.sp)
                     if (details) {
@@ -165,8 +171,8 @@ internal fun BridgeHome(
                     verticalAlignment = Alignment.CenterVertically) {
                     val interval = when {
                         live -> "${seconds}秒" + if (settings.adaptive) " · 空闲自动降频" else ""
-                        workerOn -> "${settings.seconds / 60}分钟 · 系统调度"
-                        pageOnly -> "页内轮询 · 失败退避"
+                        scheduled -> "${settings.seconds / 60}分钟 · 系统调度"
+                        pageOnly -> "页内 ${seconds} 秒 · 失败退避"
                         else -> "手动 · 设置间隔"
                     }
                     Text("同步间隔：$interval", Modifier.weight(1f), color = muted, fontSize = 13.sp)

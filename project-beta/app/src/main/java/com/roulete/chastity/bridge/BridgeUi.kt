@@ -158,7 +158,7 @@ internal fun BridgeSimulatorDialog(
                     val encrypted = checkNotNull(context.contentResolver.openInputStream(uri)).use { it.readLabBytes(16_384) }
                     expected.importSiteToken(encrypted.toString(Charsets.US_ASCII), Instant.now())
                 }
-                if (offer === expected && BridgeOrigin.parse(origin) == expected.origin) {
+                if (active && route == BridgePage.Pair && offer === expected && BridgeOrigin.parse(origin) == expected.origin) {
                     importedSite = token
                     siteToken = ""
                     offer = null
@@ -225,6 +225,7 @@ internal fun BridgeSimulatorDialog(
                 old?.join()
                 issue = null
                 val hadBackground = view?.background?.lease != null
+                val snapshotGeneration = view?.generation
                 val result = withContext(Dispatchers.IO) {
                     val after = action(ready)
                     if (reconcile || (after.background.lease == null && hadBackground)) {
@@ -239,6 +240,10 @@ internal fun BridgeSimulatorDialog(
                     } else after
                 }
                 view = result
+                if (!result.paired || result.generation != snapshotGeneration) {
+                    summary = null
+                    BridgeInboxAlerts.update(context, 0)
+                }
                 issue = result.issue
                 if (pagePoll) {
                     pageFailures = if (result.issue == BridgeIssue.Temporary) (pageFailures + 1).coerceAtMost(4) else 0
@@ -248,6 +253,11 @@ internal fun BridgeSimulatorDialog(
                     val lease = result.background.lease
                     if (lease != null) {
                         try {
+                            // stopService is asynchronous. Let the previous session release
+                            // ownership on the main looper, then recheck foreground consent.
+                            kotlinx.coroutines.withTimeoutOrNull(2_000) {
+                                while (BridgeLiveSession.isStopping()) delay(50)
+                            }
                             check(page.isResumed())
                             BridgeLiveSession.start(context, lease)
                         } catch (_: Exception) {
@@ -275,7 +285,10 @@ internal fun BridgeSimulatorDialog(
             wallTime = Instant.now()
             if (seconds % 3 == 0 && command == null) {
                 val updated = withContext(Dispatchers.IO) { ready.view() }
-                if (command == null) view = updated
+                if (command == null) {
+                    if (updated.run.success != view?.run?.success && updated.run.success != null) issue = null
+                    view = updated
+                }
                 worker = if (updated.settings.mode == BridgeMode.Saving) withContext(Dispatchers.IO) {
                     BridgePlatformScheduler.status(context)
                 } else null
@@ -287,7 +300,9 @@ internal fun BridgeSimulatorDialog(
                         BridgeSummary(rights.pending().size, last?.let {
                             val label = BusinessScope.entries.firstOrNull { s -> s.name == it.scope }?.label ?: "业务"
                             "$label · ${businessResult(it.result)}"
-                        }, rights.paused(), dao.pendingBridgeDraftReceipts(updated.local.id.toString()).size)
+                        }, rights.paused(), dao.pendingBridgeDraftReceipts(updated.local.id.toString()).count {
+                            dao.businessRow("call:${it.operationId}")?.pairing == updated.generation
+                        })
                     }.getOrNull()
                 }
             }
@@ -400,7 +415,7 @@ internal fun BridgeSimulatorDialog(
     }
     if (route == BridgePage.Home && pending == null) {
         BridgeHome(snapshot,wallTime,BridgeLiveSession.isRunning(snapshot?.background?.lease),worker,summary,
-            visibleIssue,note,active && !busy && snapshot != null,
+            bridgePagePollDelay(pageFailures) / 1000,visibleIssue,note,active && !busy && snapshot != null,
             open = { target ->
                 if (target == BridgePage.Interval) {
                     val saved = snapshot?.settings ?: BridgeSyncSettings()
@@ -429,94 +444,94 @@ internal fun BridgeSimulatorDialog(
                 } else {
                     when (route) {
                         BridgePage.Pair -> {
-                    OutlinedTextField(origin, { if (it.length <= 240 && origin != it) {
-                        origin = it; importedSite = null; offer = null
-                    } }, label = { Text("HTTPS 测试站源地址") },
-                        enabled = active && !busy, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                    if (importedSite != null) Text("此源地址的密封站点令牌已载入。")
-                    OutlinedTextField(siteToken, { if (it.length <= 4096) { siteToken = it; importedSite = null } }, label = { Text("站点授权令牌") },
-                        visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        enabled = active && !busy, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                    OutlinedTextField(pairingCode, { if (it.length <= 128) pairingCode = it }, label = { Text("一次性配对码") },
-                        visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        enabled = active && !busy, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                    Row {
-                        TextButton(enabled = active && !busy && snapshot != null, onClick = {
-                            val local = snapshot ?: return@TextButton
-                            val requested = runCatching { BridgeOrigin.parse(origin) }.getOrElse { issue = BridgeIssue.Origin; return@TextButton }
-                            scope.launch {
-                                stagingFile = true
-                                try {
-                                    val (created, public) = withContext(Dispatchers.IO) {
-                                        val draft = androidBridgeProvisioning(requested, local.local.id)
-                                        draft to draft.publicOffer()
+                            OutlinedTextField(origin, { if (it.length <= 240 && origin != it) {
+                                origin = it; importedSite = null; offer = null
+                            } }, label = { Text("HTTPS 测试站源地址") },
+                                enabled = active && !busy, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                            if (importedSite != null) Text("此源地址的密封站点令牌已载入。")
+                            OutlinedTextField(siteToken, { if (it.length <= 4096) { siteToken = it; importedSite = null } }, label = { Text("站点授权令牌") },
+                                visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                enabled = active && !busy, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                            OutlinedTextField(pairingCode, { if (it.length <= 128) pairingCode = it }, label = { Text("一次性配对码") },
+                                visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                enabled = active && !busy, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                            Row {
+                                TextButton(enabled = active && !busy && snapshot != null, onClick = {
+                                    val local = snapshot ?: return@TextButton
+                                    val requested = runCatching { BridgeOrigin.parse(origin) }.getOrElse { issue = BridgeIssue.Origin; return@TextButton }
+                                    scope.launch {
+                                        stagingFile = true
+                                        try {
+                                            val (created, public) = withContext(Dispatchers.IO) {
+                                                val draft = androidBridgeProvisioning(requested, local.local.id)
+                                                draft to draft.publicOffer()
+                                            }
+                                            if (active && BridgeOrigin.parse(origin) == requested) {
+                                                offer = created
+                                                pendingOfferText = public
+                                                exportOffer.launch("projectbeta-pairing-public.json")
+                                            }
+                                        } catch (cancelled: CancellationException) { throw cancelled }
+                                        catch (_: Exception) { issue = BridgeIssue.Provisioning }
+                                        finally { stagingFile = false }
                                     }
-                                    if (active && BridgeOrigin.parse(origin) == requested) {
-                                        offer = created
-                                        pendingOfferText = public
-                                        exportOffer.launch("projectbeta-pairing-public.json")
+                                }) { Text("导出配对公钥") }
+                                TextButton(enabled = active && !busy && offer != null, onClick = {
+                                    importSealed.launch(arrayOf("application/jose", "text/plain", "application/octet-stream"))
+                                }) { Text("导入密封令牌") }
+                            }
+                            TextButton(enabled = active && !busy && engine != null && (siteToken.isNotBlank() || importedSite != null) && pairingCode.isNotBlank(),
+                                onClick = {
+                                    val checked = runCatching { BridgeOrigin.parse(origin) }.getOrNull()
+                                    issue = when {
+                                        checked == null -> BridgeIssue.Origin
+                                        !(bridgeTokenValid(siteToken.trim()) || importedSite?.origin == checked) || !bridgeCodeValid(pairingCode.trim()) -> BridgeIssue.InvalidPairing
+                                        else -> null
                                     }
-                                } catch (cancelled: CancellationException) { throw cancelled }
-                                catch (_: Exception) { issue = BridgeIssue.Provisioning }
-                                finally { stagingFile = false }
+                                    if (issue == null) { origin = checkNotNull(checked).value; confirm = BridgeConfirm.Pair }
+                                }) { Text(if (snapshot?.paired == true) "重新配对" else "配对") }
+                            if (snapshot?.paired == true) {
+                                Row {
+                                    TextButton(enabled = active && !busy, onClick = { confirm = BridgeConfirm.Rotate }) { Text("更换设备令牌") }
+                                    TextButton(enabled = active && !busy, onClick = { confirm = BridgeConfirm.Revoke }) { Text("站点撤销") }
+                                }
                             }
-                        }) { Text("导出配对公钥") }
-                        TextButton(enabled = active && !busy && offer != null, onClick = {
-                            importSealed.launch(arrayOf("application/jose", "text/plain", "application/octet-stream"))
-                        }) { Text("导入密封令牌") }
-                    }
-                    TextButton(enabled = active && !busy && engine != null && (siteToken.isNotBlank() || importedSite != null) && pairingCode.isNotBlank(),
-                        onClick = {
-                            val checked = runCatching { BridgeOrigin.parse(origin) }.getOrNull()
-                            issue = when {
-                                checked == null -> BridgeIssue.Origin
-                                !(bridgeTokenValid(siteToken.trim()) || importedSite?.origin == checked) || !bridgeCodeValid(pairingCode.trim()) -> BridgeIssue.InvalidPairing
-                                else -> null
+                            if (snapshot?.paired == true || visibleIssue == BridgeIssue.CredentialStore) {
+                                TextButton(enabled = !busy, onClick = { confirm = BridgeConfirm.Forget }) { Text("移除本机授权") }
                             }
-                            if (issue == null) { origin = checkNotNull(checked).value; confirm = BridgeConfirm.Pair }
-                        }) { Text(if (snapshot?.paired == true) "重新配对" else "配对") }
-                    if (snapshot?.paired == true) {
-                        Row {
-                            TextButton(enabled = active && !busy, onClick = { confirm = BridgeConfirm.Rotate }) { Text("更换设备令牌") }
-                            TextButton(enabled = active && !busy, onClick = { confirm = BridgeConfirm.Revoke }) { Text("站点撤销") }
-                        }
-                    }
-                    if (snapshot?.paired == true || visibleIssue == BridgeIssue.CredentialStore) {
-                        TextButton(enabled = !busy, onClick = { confirm = BridgeConfirm.Forget }) { Text("移除本机授权") }
-                    }
                         }
                         BridgePage.Interval -> {
                             val settings = draft ?: BridgeSyncSettings(BridgeMode.Live,3)
-                        BridgeOptions(BridgeMode.entries.filter { it != BridgeMode.Manual }, settings.mode, { it.label }, active) {
-                            draft = settings.copy(mode = it, seconds = it.defaultSeconds)
-                        }
-                        if (settings.mode != BridgeMode.Manual) {
-                            BridgeOptions(settings.mode.intervals, settings.seconds, ::bridgeIntervalLabel, active) {
-                                draft = settings.copy(seconds = it)
+                            BridgeOptions(BridgeMode.entries.filter { it != BridgeMode.Manual }, settings.mode, { it.label }, active) {
+                                draft = settings.copy(mode = it, seconds = it.defaultSeconds)
                             }
-                        }
-                        if (settings.mode.usesService) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Switch(checked = settings.adaptive, enabled = active, onCheckedChange = {
-                                    draft = settings.copy(adaptive = it)
-                                })
-                                Text("空闲或电量低时降频")
-                            }
-                            if (settings.adaptive) {
-                                Text("空闲阈值")
-                                BridgeOptions(listOf(60, 180, 300), settings.idleSeconds, ::bridgeIntervalLabel, active) {
-                                    draft = settings.copy(idleSeconds = it)
-                                }
-                                Text("低电量阈值")
-                                BridgeOptions(listOf(15, 25, 35), settings.lowBattery, { "$it%" }, active) {
-                                    draft = settings.copy(lowBattery = it)
-                                }
-                                Text("降频目标间隔")
-                                BridgeOptions(listOf(60, 180, 600, 1800), settings.slowSeconds, ::bridgeIntervalLabel, active) {
-                                    draft = settings.copy(slowSeconds = it)
+                            if (settings.mode != BridgeMode.Manual) {
+                                BridgeOptions(settings.mode.intervals, settings.seconds, ::bridgeIntervalLabel, active) {
+                                    draft = settings.copy(seconds = it)
                                 }
                             }
-                        }
+                            if (settings.mode.usesService) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Switch(checked = settings.adaptive, enabled = active, onCheckedChange = {
+                                        draft = settings.copy(adaptive = it)
+                                    })
+                                    Text("空闲或电量低时降频")
+                                }
+                                if (settings.adaptive) {
+                                    Text("空闲阈值")
+                                    BridgeOptions(listOf(60, 180, 300), settings.idleSeconds, ::bridgeIntervalLabel, active) {
+                                        draft = settings.copy(idleSeconds = it)
+                                    }
+                                    Text("低电量阈值")
+                                    BridgeOptions(listOf(15, 25, 35), settings.lowBattery, { "$it%" }, active) {
+                                        draft = settings.copy(lowBattery = it)
+                                    }
+                                    Text("降频目标间隔")
+                                    BridgeOptions(listOf(60, 180, 600, 1800), settings.slowSeconds, ::bridgeIntervalLabel, active) {
+                                        draft = settings.copy(slowSeconds = it)
+                                    }
+                                }
+                            }
                             Text("实时和均衡须启动前台服务。实际周期间隔还取决于请求耗时、系统和限流。")
                             TextButton(enabled = !busy && active, onClick = { selectMode(settings.mode) }) { Text("应用并开启后台同步") }
                         }
@@ -524,107 +539,107 @@ internal fun BridgeSimulatorDialog(
                             TextButton(onClick = { route = BridgePage.Pair }) { Text("设备配对与凭证") }
                             TextButton(onClick = { route = BridgePage.Interval }) { Text("全局同步间隔") }
                             Text("业务授权单独管理。下方为旧模拟账本，不代表 Beta 余额。")
-                    if (snapshot != null) {
-                        Text("本机模拟点数 ${snapshot.local.points} · 版本 ${snapshot.local.version}")
-                        Text("待补发回执 ${snapshot.pending} 条 · 设备 ${snapshot.local.id.toString().take(8)}")
-                        Text(if (snapshot.paired) "站点令牌已保存 · 站点未提供其到期时间" else "离线 · 需要测试站令牌和一次性配对码")
-                        snapshot.expires?.let { expires ->
-                            val remaining = Duration.between(wallTime, expires).seconds
-                            Text("设备授权 sync · 到期 $expires · ${bridgeTimeLeft(remaining)}")
-                            if (remaining <= 86_400) {
-                                Text(if (remaining > 0) "设备授权将在 24 小时内到期。" else "设备授权已到期。",
-                                    color = MaterialTheme.colorScheme.error)
-                            }
-                            Text("当前协议以设备令牌验证同步，未下发独立短期访问令牌。授权不会自动续期，可向测试站申请修复后重新配对。")
-                        }
-                        snapshot.observed?.let { state ->
-                            Text("最近读到的站点快照 ${state.points} · 版本 ${state.version} · ${if (state.online) "在线" else "离线"}")
-                        }
-                        snapshot.last?.let { record ->
-                            Text("本机记录 ${record.receipt.status.label} · ${if (record.pending) "等待回执" else "站点已确认"}")
-                            Text("最近指令有效期截止 ${record.expires}")
-                        }
-                        snapshot.receipt?.let { ack -> Text("最近确认的回执 ${ack.status.label} · ${ack.points} 点 · 版本 ${ack.version}") }
-                        snapshot.remoteOperation?.let { record -> Text("站点报告操作 ${record.status} · 变动 ${record.delta} · 预期版本 ${record.expectedVersion}") }
-                        val saved = snapshot.settings
-                        val workerOn = saved.mode == BridgeMode.Saving && snapshot.background.lease != null
-                        val grantValid = snapshot.expires?.isAfter(wallTime) == true
-                        Text("业务队列 · ${snapshot.run.businessStatus} · 上次检查 ${snapshot.run.checked?.localLabel() ?: "暂无"}")
-                        Text("最近失败 ${snapshot.run.failure?.localLabel() ?: "暂无"} · ${snapshot.run.lastError?.label.orEmpty()}")
-                        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                            Switch(checked = snapshot.enabled, enabled = active && !busy && (snapshot.enabled || grantValid),
-                                onCheckedChange = { value ->
-                                    pagePollDue = 0L
-                                    launchBridge { it.allowConnection(value) }
-                                })
-                            Text("仅在 App 内自动同步（独立选项）")
-                        }
-                        Text("该选项仅在 Bridge 页面可见时生效。有后台调度时不重复轮询。关闭它不会停用后台业务。")
-                        snapshot.background.lastAttempt?.let { time ->
-                            Text("最近自动同步 $time · ${snapshot.background.lastIssue?.label ?: "完成检查"}")
-                        }
-                        if (visibleIssue == BridgeIssue.Schedule && workerOn) {
-                            TextButton(enabled = active && !busy, onClick = { launchBridge(reconcile = true) { it.view() } }) {
-                                Text("重新安排后台任务")
-                            }
-                        }
-                        retryAt?.let { Text("站点限流 · 最早可在 $it 重试（UTC）") }
-                        Row {
-                            TextButton(enabled = active && grantValid && !busy && retryAt == null, onClick = {
-                                launchBridge { it.syncOnce(explicit = true) }
-                            }) { Text("同步一次") }
-                            val operation = snapshot.last?.receipt?.operation
-                            TextButton(enabled = active && grantValid && !busy && operation != null && retryAt == null, onClick = {
-                                operation?.let { id -> launchBridge { it.lookup(id) } }
-                            }) { Text("查询最近操作") }
-                        }
-                        val stats = snapshot.stats
-                        if (stats.attempts > 0) {
-                            val percent = stats.successes.toDouble() * 100 / stats.attempts
-                            Text("本机统计 · ${stats.attempts} 次同步 · 成功 ${"%.1f".format(percent)}% · 平均 ${stats.meanMillis} ms")
-                            Text("HTTP 调用 ${stats.httpCalls} 次 · 正文流量估算 ${stats.bodyBytes} 字节，未计请求头及 TLS")
-                            stats.errors.forEach { (error, count) -> Text("${error.label} $count 次") }
-                        }
-                    } else if (issue == null) Text("正在读取本机模拟数据…")
-                        TaskExclusionSummary(context)
-                    TextButton(enabled = engine != null && !busy, onClick = {
-                        scope.launch {
-                            note = if (withContext(Dispatchers.IO) { runCatching { bridgeOfflineCheck() }.isSuccess })
-                                "离线自检通过：初始 100，相同 +1 只记一次。" else "离线自检未通过。"
-                        }
-                    }) { Text("离线 SQLite 自检") }
-                    if (BuildConfig.ENABLE_DEBUG_TOOLS) {
-                        TextButton(enabled = active && !checkingFixture, onClick = {
-                            page.pause()
-                            command?.cancel()
-                            showLocalRead = true
-                        }) { Text("本机只读预览") }
-                        TextButton(enabled = active && !checkingFixture, onClick = {
-                            page.pause()
-                            command?.cancel()
-                            showDraft = true
-                        }) { Text("添加普通任务草稿") }
-                        TextButton(enabled = active && command == null, onClick = {
-                            showBusiness(BridgeSection.Tools)
-                        }) { Text("虚拟业务授权、领取与回执") }
-                        TextButton(enabled = active && !checkingFixture, onClick = {
-                            checkingFixture = true
-                            scope.launch {
-                                try {
-                                    note = withContext(Dispatchers.IO) { bridgeV3aOfflineCheck(context) }
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (_: Exception) {
-                                    note = "V3A 离线 Room 自检未通过。"
-                                } finally {
-                                    checkingFixture = false
+                            if (snapshot != null) {
+                                Text("本机模拟点数 ${snapshot.local.points} · 版本 ${snapshot.local.version}")
+                                Text("待补发回执 ${snapshot.pending} 条 · 设备 ${snapshot.local.id.toString().take(8)}")
+                                Text(if (snapshot.paired) "站点令牌已保存 · 站点未提供其到期时间" else "离线 · 需要测试站令牌和一次性配对码")
+                                snapshot.expires?.let { expires ->
+                                    val remaining = Duration.between(wallTime, expires).seconds
+                                    Text("设备授权 sync · 到期 $expires · ${bridgeTimeLeft(remaining)}")
+                                    if (remaining <= 86_400) {
+                                        Text(if (remaining > 0) "设备授权将在 24 小时内到期。" else "设备授权已到期。",
+                                            color = MaterialTheme.colorScheme.error)
+                                    }
+                                    Text("当前协议以设备令牌验证同步，未下发独立短期访问令牌。授权不会自动续期，可向测试站申请修复后重新配对。")
                                 }
+                                snapshot.observed?.let { state ->
+                                    Text("最近读到的站点快照 ${state.points} · 版本 ${state.version} · ${if (state.online) "在线" else "离线"}")
+                                }
+                                snapshot.last?.let { record ->
+                                    Text("本机记录 ${record.receipt.status.label} · ${if (record.pending) "等待回执" else "站点已确认"}")
+                                    Text("最近指令有效期截止 ${record.expires}")
+                                }
+                                snapshot.receipt?.let { ack -> Text("最近确认的回执 ${ack.status.label} · ${ack.points} 点 · 版本 ${ack.version}") }
+                                snapshot.remoteOperation?.let { record -> Text("站点报告操作 ${record.status} · 变动 ${record.delta} · 预期版本 ${record.expectedVersion}") }
+                                val saved = snapshot.settings
+                                val workerOn = saved.mode == BridgeMode.Saving && snapshot.background.lease != null
+                                val grantValid = snapshot.expires?.isAfter(wallTime) == true
+                                Text("业务队列 · ${snapshot.run.businessStatus} · 上次检查 ${snapshot.run.checked?.localLabel() ?: "暂无"}")
+                                Text("最近失败 ${snapshot.run.failure?.localLabel() ?: "暂无"} · ${snapshot.run.lastError?.label.orEmpty()}")
+                                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                                    Switch(checked = snapshot.enabled, enabled = active && !busy && (snapshot.enabled || grantValid),
+                                        onCheckedChange = { value ->
+                                            pagePollDue = 0L
+                                            launchBridge { it.allowConnection(value) }
+                                        })
+                                    Text("仅在 App 内自动同步（独立选项）")
+                                }
+                                Text("该选项仅在 Bridge 页面可见时生效。有后台调度时不重复轮询。关闭它不会停用后台业务。")
+                                snapshot.background.lastAttempt?.let { time ->
+                                    Text("最近自动同步 $time · ${snapshot.background.lastIssue?.label ?: "完成检查"}")
+                                }
+                                if (visibleIssue == BridgeIssue.Schedule && workerOn) {
+                                    TextButton(enabled = active && !busy, onClick = { launchBridge(reconcile = true) { it.view() } }) {
+                                        Text("重新安排后台任务")
+                                    }
+                                }
+                                retryAt?.let { Text("站点限流 · 最早可在 $it 重试（UTC）") }
+                                Row {
+                                    TextButton(enabled = active && grantValid && !busy && retryAt == null, onClick = {
+                                        launchBridge { it.syncOnce(explicit = true) }
+                                    }) { Text("同步一次") }
+                                    val operation = snapshot.last?.receipt?.operation
+                                    TextButton(enabled = active && grantValid && !busy && operation != null && retryAt == null, onClick = {
+                                        operation?.let { id -> launchBridge { it.lookup(id) } }
+                                    }) { Text("查询最近操作") }
+                                }
+                                val stats = snapshot.stats
+                                if (stats.attempts > 0) {
+                                    val percent = stats.successes.toDouble() * 100 / stats.attempts
+                                    Text("本机统计 · ${stats.attempts} 次同步 · 成功 ${"%.1f".format(percent)}% · 平均 ${stats.meanMillis} ms")
+                                    Text("HTTP 调用 ${stats.httpCalls} 次 · 正文流量估算 ${stats.bodyBytes} 字节，未计请求头及 TLS")
+                                    stats.errors.forEach { (error, count) -> Text("${error.label} $count 次") }
+                                }
+                            } else if (issue == null) Text("正在读取本机模拟数据…")
+                            TaskExclusionSummary(context)
+                            TextButton(enabled = engine != null && !busy, onClick = {
+                                scope.launch {
+                                    note = if (withContext(Dispatchers.IO) { runCatching { bridgeOfflineCheck() }.isSuccess })
+                                        "离线自检通过：初始 100，相同 +1 只记一次。" else "离线自检未通过。"
+                                }
+                            }) { Text("离线 SQLite 自检") }
+                            if (BuildConfig.ENABLE_DEBUG_TOOLS) {
+                                TextButton(enabled = active && !checkingFixture, onClick = {
+                                    page.pause()
+                                    command?.cancel()
+                                    showLocalRead = true
+                                }) { Text("本机只读预览") }
+                                TextButton(enabled = active && !checkingFixture, onClick = {
+                                    page.pause()
+                                    command?.cancel()
+                                    showDraft = true
+                                }) { Text("添加普通任务草稿") }
+                                TextButton(enabled = active && command == null, onClick = {
+                                    showBusiness(BridgeSection.Tools)
+                                }) { Text("手动领取、补发回执与旧草稿授权") }
+                                TextButton(enabled = active && !checkingFixture, onClick = {
+                                    checkingFixture = true
+                                    scope.launch {
+                                        try {
+                                            note = withContext(Dispatchers.IO) { bridgeV3aOfflineCheck(context) }
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (_: Exception) {
+                                            note = "V3A 离线 Room 自检未通过。"
+                                        } finally {
+                                            checkingFixture = false
+                                        }
+                                    }
+                                }) {
+                                    Text(if (checkingFixture) "正在验收独立 Room…" else "V3A 离线 Room 自检")
+                                }
+                                Text("只使用临时合成任务和测试点数，不连接站点。")
                             }
-                        }) {
-                            Text(if (checkingFixture) "正在验收独立 Room…" else "V3A 离线 Room 自检")
-                        }
-                        Text("只使用临时合成任务和测试点数，不连接站点。")
-                    }
                         }
                     }
                     note?.let { Text(it) }

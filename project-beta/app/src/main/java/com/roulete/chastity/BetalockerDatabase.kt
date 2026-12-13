@@ -161,7 +161,7 @@ interface BetalockerDao {
     @Query("SELECT * FROM bridge_access WHERE pairing=:pair AND id LIKE 'call:%' ORDER BY issued DESC LIMIT 50")
     fun recentBusinessCalls(pair: String): List<BridgeAccessRow>
 
-    @Query("DELETE FROM bridge_access WHERE pairing=:pair AND id NOT LIKE 'call:%'")
+    @Query("DELETE FROM bridge_access WHERE pairing=:pair AND id NOT LIKE 'call:%' AND id NOT LIKE 'inbox:%'")
     fun revokeBusiness(pair: String)
 
     @Query("SELECT * FROM bridge_access WHERE pairing=:pair AND scope=:scope AND id LIKE 'call:%' ORDER BY issued DESC LIMIT 1")

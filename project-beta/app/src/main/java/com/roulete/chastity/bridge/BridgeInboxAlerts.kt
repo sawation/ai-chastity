@@ -10,11 +10,15 @@ import androidx.core.app.NotificationCompat
 internal object BridgeInboxAlerts {
     private const val channel = "bridge_business_confirmation"
     private const val id = 12312
+    private var shown: Int? = null
+    @Synchronized
     fun update(context: Context, count: Int) {
+        if (shown == count) return
         runCatching {
             val manager = context.getSystemService(NotificationManager::class.java)
             if (count == 0) {
                 manager.cancel(id)
+                shown = 0
                 return
             }
             manager.createNotificationChannel(NotificationChannel(channel, "Bridge 待确认", NotificationManager.IMPORTANCE_DEFAULT))
@@ -27,6 +31,7 @@ internal object BridgeInboxAlerts {
                 .setContentText("打开设置 → ProjectBeta Bridge → 操作记录核对请求。")
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setOnlyAlertOnce(true)
                 .setContentIntent(app).setAutoCancel(true).build())
+            shown = count
         }
     }
 }

@@ -125,10 +125,22 @@ internal fun BridgeSandboxDraftDialog(
     LaunchedEffect(active, permit) {
         if (active && permit != null && software == BridgeSoftwareStatus.Available) {
             try {
-                pair = withSandboxDraftEngine(context, { true }) { it.localPair() }
+                val state = withSandboxDraftEngine(context, { true }) { it.view() }
+                if (!state.paired || state.local.origin?.value != BridgeSandboxOrigin) {
+                    message = "请先到高级设置完成沙盒配对。"
+                    return@LaunchedEffect
+                }
+                pair = state.generation
                 while (true) {
-                    kotlinx.coroutines.delay(5000)
+                    val count = withContext(Dispatchers.IO) {
+                        val db = BetalockerDatabase.get(context)
+                        val rights = BridgeAccess(db.dao(),state.generation)
+                        db.runInTransaction { rights.expireInbox(System.currentTimeMillis()) }
+                        rights.pending().size
+                    }
+                    BridgeInboxAlerts.update(context,count)
                     revision++
+                    kotlinx.coroutines.delay(5000)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -152,7 +164,7 @@ internal fun BridgeSandboxDraftDialog(
             ?.let { it.lockedUntilMillis to it.bridgeTimerRevision }
     }
 
-    fun fetch(claim: Boolean, stored: com.roulete.chastity.bridge.BridgeAccessRow? = null) = runAction(if (stored != null) "正在核对本机待确认请求…" else if (claim) "正在补发回执并领取…" else "正在核对待发送回执…") { allowed ->
+    fun fetch(claim: Boolean, stored: BridgeAccessRow? = null) = runAction(if (stored != null) "正在核对本机待确认请求…" else if (claim) "正在补发回执并领取…" else "正在核对待发送回执…") { allowed ->
         val result = if (stored == null) exchange(allowed, claim) else {
             access?.restore(stored) ?: throw BridgeException(BridgeIssue.TaskConsent)
         }
@@ -191,7 +203,7 @@ internal fun BridgeSandboxDraftDialog(
             claimed = result
             message = when {
                 !claim -> "已核对本机待发回执。可在沙盒按操作 ID 查询。"
-                client.lastResult != null -> "自动处理 · ${client.lastResult?.status}，详情见执行历史。"
+                stored == null && client.lastResult != null -> "自动处理 · ${client.lastResult?.status}，详情见执行历史。"
                 result == null -> "当前授权范围内没有等待确认的操作。"
                 else -> "已领取，等待你确认。"
             }
@@ -296,7 +308,11 @@ internal fun BridgeSandboxDraftDialog(
                             }
                         }
                     }
-                    PermissionPanel(dao, access, section, job == null) { revision++ }
+                    PermissionPanel(dao, access, section, job == null) {
+                        BetalockerDatabase.get(context).runInTransaction { access.expireInbox(System.currentTimeMillis()) }
+                        BridgeInboxAlerts.update(context,access.pending().size)
+                        revision++
+                    }
                 }
                 if (allowTimer) localTimer?.let { (end, version) -> Text("本机计时版本 $version · 截止 ${java.time.Instant.ofEpochMilli(end)}") }
                 if (allowPoints) localBalance?.let { (balance, version) -> Text("本机 Beta 点 $balance · 余额版本 $version") }

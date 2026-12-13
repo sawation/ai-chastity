@@ -304,3 +304,32 @@ for version, original_sql in [(10, v10_sql), (11, v11_sql), (12, v12_sql), (13, 
             assert ledger_page(None) == first
             assert db.execute("SELECT 1 FROM token_transactions WHERE id='fixture-balance-row'").fetchone() is None
         print(f"Room v{version}→v20 preserved old data; task, points and timer transactions roll back and reopen with unchanged proof data.")
+
+# Build 16 and 17 use Room 20. Exercise the DAO SQL on the same data before and after reopening.
+def access_sql(method):
+    return re.search(r'@Query\("([^"]+)"\)\s+fun ' + method + r'\(', source)[1]
+
+
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "upgrade.db"
+    db = sqlite3.connect(path)
+    with db:
+        for stmt in current_sql:
+            db.execute(stmt)
+        for key, pair, value in [("grant:a:TasksRead", "a", ""), ("call:one", "a", "Waiting"),
+                                 ("inbox:one", "a", "{}"), ("inbox:two", "b", "{}")]:
+            db.execute("INSERT INTO bridge_access VALUES(?,?,'TasksRead','Ask',1,9000,0,'n',?)",
+                       (key, pair, value))
+    db.close()
+    db = sqlite3.connect(path)
+    assert [row[0] for row in db.execute(access_sql("businessInbox"), {"pair": "a"})] == ["inbox:one"]
+    with db:
+        db.execute(access_sql("revokeBusiness"), {"pair": "a"})
+        assert db.execute(access_sql("businessRow"), {"id": "grant:a:TasksRead"}).fetchone() is None
+        # The app scrubs the body and parks the ID so a revoked claim cannot head-block new work.
+        db.execute("UPDATE bridge_access SET result='' WHERE id='inbox:one'")
+        assert db.execute(access_sql("removeInbox"), {"id": "call:one"}).rowcount == 0
+        assert db.execute(access_sql("removeInbox"), {"id": "inbox:one"}).rowcount == 1
+        assert db.execute(access_sql("businessRow"), {"id": "inbox:two"}).fetchone()
+    db.close()
+print("Room 20 reopen, pairing isolation, revoke and inbox deletion SQL passed.")

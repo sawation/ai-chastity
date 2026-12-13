@@ -40,10 +40,13 @@ private const val Stop = "bridge.stop"
 private const val Once = "bridge.once"
 private const val Lease = "bridge.lease"
 private val liveSession = AtomicReference<UUID?>(null)
+private val offline = AtomicReference<UUID?>(null)
 private val running = AtomicReference<UUID?>(null)
 private val serviceOwner = AtomicReference<UUID?>(null)
 
 internal object BridgeLiveSession {
+    fun isOffline(lease: UUID?) = isRunning(lease) && offline.get() == lease
+    fun isStopping() = serviceOwner.get() != null && liveSession.get() == null
     fun isRunning(lease: UUID?) = lease != null && liveSession.get() == lease && running.get() == lease
 
     fun canNotify(context: Context): Boolean {
@@ -75,7 +78,7 @@ internal object BridgeLiveSession {
     }
 }
 
-/** Explicit debug-only simulator session. The platform must never restart it. */
+/** Explicit debug-only global sync session. The platform must never restart it. */
 internal class BridgeForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val wake = Channel<Unit>(Channel.CONFLATED)
@@ -135,6 +138,7 @@ internal class BridgeForegroundService : Service() {
                 var displayed: String? = null
                 while (scope.isActive && allowed()) {
                     val online = isOnline()
+                    if (online) offline.compareAndSet(lease, null) else offline.set(lease)
                     val now = SystemClock.elapsedRealtime()
                     val coolingDown = ledger.retryAt()?.isAfter(Instant.now()) == true
                     if (timing.ready(online, now, coolingDown)) {
@@ -214,6 +218,7 @@ internal class BridgeForegroundService : Service() {
     override fun onDestroy() {
         session?.let {
             liveSession.compareAndSet(it, null)
+            offline.compareAndSet(it, null)
             running.compareAndSet(it, null)
             serviceOwner.compareAndSet(it, null)
         }

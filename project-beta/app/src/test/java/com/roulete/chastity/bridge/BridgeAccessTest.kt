@@ -157,6 +157,53 @@ class BridgeAccessTest {
         assertEquals(2,calls)
     }
 
+    @Test fun oldWaitingMarkerGetsBodyOnlyForOriginalGrantAndRevocationScrubsIt() = kotlinx.coroutines.runBlocking {
+        val access = BridgeAccess(dao,pair)
+        val ask = accessGrant(pair,scope,AccessMode.Ask,GrantTerm.Permanent,now)
+        dao.saveBusinessRow(ask)
+        val ticket = BusinessTicket(pair,ask.nonce,false)
+        access.record(input,ticket,"Waiting")
+        assertTrue(access.pending().isEmpty())
+        val wire = org.json.JSONObject().put("type","manage_ordinary_task").put("task_action","list")
+            .put("operation_id",input.operationId).put("idempotency_key",input.idempotencyKey)
+            .put("created_at",input.issuedAt).put("expires_at",input.expiresAt)
+            .put("namespace",input.namespace).put("status","processing").toString()
+        val client = object : BusinessQueue() {
+            override val dao = this@BridgeAccessTest.dao
+            override fun available() = true
+            override fun <T> atomic(block: () -> T) = block()
+            override suspend fun automatic(ready: BridgeDraftRequest, gate: () -> Boolean): BridgeDraftResult =
+                error("never auto-complete a previous confirmation")
+        }
+        suspend fun poll() = client.exchange(device,pair,true,true,{true},{ _,held ->
+            if (input.operationId.toString() in held) null else input.copy(wire = wire)
+        },{ _,_ -> error("no automatic receipts") })
+        assertEquals(input.operationId,poll()?.operationId)
+        val entry = access.pending().single()
+        assertEquals(input.operationId,access.restore(entry)?.operationId)
+        dao.saveBusinessRow(accessGrant(pair,scope,AccessMode.Auto,GrantTerm.Permanent,now))
+        assertNull(poll())
+        assertNull(access.restore(entry))
+        assertEquals("",dao.businessInbox(pair).single().result)
+        assertEquals("Revoked",dao.businessRow("call:${input.operationId}")?.result)
+        access.expireInbox(input.expiresAt.toEpochMilli())
+        assertTrue(dao.businessInbox(pair).isEmpty())
+    }
+
+    @Test fun diagnosisMatchesSharedTaskSelectionWithoutExposingTaskText() {
+        val base = DailyTask(id = "study-1",title = "日语阅读")
+        val eligible = listOf(base,base.copy(id="daily",missionSource=com.roulete.chastity.MissionSource.Daily),
+            base.copy(id="template",missionSource=com.roulete.chastity.MissionSource.Template,bridgeSchedule="once",completed=true),
+            base.copy(id="custom",title="N1",bridgeCategory="study"))
+        val excluded = listOf(base.copy(id="ai",missionSource=com.roulete.chastity.MissionSource.Ai),
+            base.copy(id="unclear",title="明日计划"),base.copy(id="private",title="私密记录"))
+        assertTrue(eligible.all { taskExclusionLabel(it).startsWith("可查") })
+        assertTrue(excluded.none { taskExclusionLabel(it).startsWith("可查") })
+        val preview = softwareTaskReadPreview(eligible + excluded, input.taskManagement!!, device)
+        assertEquals(eligible.toSet(),preview.toSet())
+        assertTrue((eligible + excluded).none { taskExclusionLabel(it).contains(it.title) })
+    }
+
     @Test fun ledgerPairGenerationPersistsWhileModesChangeAndRotatesOnNewBinding() {
         val file = folder.newFile()
         val origin = BridgeOrigin.parse(BridgeSandboxOrigin)

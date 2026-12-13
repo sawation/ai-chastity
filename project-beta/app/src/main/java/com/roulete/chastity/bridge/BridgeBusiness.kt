@@ -69,7 +69,6 @@ internal abstract class BusinessQueue : BridgeBusiness {
     protected open fun onInbox(count: Int) = Unit
     protected open fun time() = System.currentTimeMillis()
 
-
     override suspend fun exchange(device: UUID, generation: String, auto: Boolean, claim: Boolean, gate: () -> Boolean,
         claimNext: suspend (Set<BusinessScope>, List<String>) -> BridgeDraftRequest?,
         send: suspend (BridgeDraftReceipt, () -> Boolean) -> Unit): BridgeDraftRequest? {
@@ -82,7 +81,7 @@ internal abstract class BusinessQueue : BridgeBusiness {
         val held = dao.businessInbox(generation).map { it.id.removePrefix("inbox:") }.toMutableSet()
         val waiting = access.pending(time())
         onInbox(waiting.size)
-        suspend fun flush(background: Boolean): Boolean {
+        suspend fun flush(background: Boolean) {
             for (receipt in dao.pendingBridgeDraftReceipts(device.toString())) {
                 val canSend = { access.deliverable(receipt, background) }
                 if (!canSend()) {
@@ -98,9 +97,9 @@ internal abstract class BusinessQueue : BridgeBusiness {
                 send(receipt, canSend)
                 dao.acknowledgeBridgeDraftReceipt(receipt.operationId, device.toString(), System.currentTimeMillis())
             }
-            return true
         }
-        if (!flush(auto) || !claim) return null
+        flush(auto)
+        if (!claim) return null
         val scopes = access.active(false).filter { (_, grant) ->
             !(auto && grant.mode == AccessMode.Auto.name && access.paused()) &&
                 !(grant.singleUse && waiting.any { it.nonce == grant.nonce })
@@ -109,21 +108,35 @@ internal abstract class BusinessQueue : BridgeBusiness {
         val request = claimNext(scopes.keys, held.toList().takeLast(64)) ?: return null
         if (request.issuedAt.toEpochMilli() > time() || request.expiresAt.toEpochMilli() <= time())
             throw BridgeException(BridgeIssue.ExpiredOperation)
-        if (!gate() || request.sandbox?.device != device || !request.validPayload()) throw BridgeException(BridgeIssue.Protocol)
+        if (!gate()) return null
+        if (request.sandbox?.device != device || !request.validPayload()) throw BridgeException(BridgeIssue.Protocol)
         val row = scopes[request.scope()] ?: throw BridgeException(BridgeIssue.TaskConsent)
         val ticket = BusinessTicket(generation, row.nonce, false, scopes[BusinessScope.PointsRead]?.nonce)
         val pending = request.copy(ticket = ticket)
         val original = atomic {
             val old = dao.businessRow("call:${request.operationId}")
-            if (old == null && gate() && access.accepts(pending, ticket, System.currentTimeMillis()))
-                access.record(pending, ticket, "Waiting")
+            if (gate()) {
+                if (access.accepts(pending, ticket, time())) {
+                    // Build 16 kept the call marker but not the wire body. Its original nonce
+                    // must still match. Auto can be reclaimed if killed before the commit.
+                    if (old == null || row.mode == AccessMode.Ask.name)
+                        access.record(if (row.mode == AccessMode.Auto.name) pending.copy(wire = null) else pending, ticket, "Waiting")
+                } else {
+                    // Never turn a response crossing a grant change into a fresh authorization.
+                    // A scrubbed marker also keeps stale processing rows from blocking others.
+                    if (old == null) dao.saveBusinessRow(row.copy(id = "call:${request.operationId}",
+                        issued = time(), result = "Revoked"))
+                    dao.saveBusinessRow(row.copy(id = "inbox:${request.operationId}",
+                        issued = time(), expiry = request.expiresAt.toEpochMilli(), result = ""))
+                }
+            }
             old
         }
         if (original != null && (original.result != "Waiting" || original.pairing != generation || original.nonce != row.nonce)) return null
         if (!gate() || !access.accepts(pending,ticket,time())) return null
         if (row.mode == AccessMode.Auto.name && !access.paused()) {
             val ready = request.copy(ticket = ticket.copy(automatic = true))
-            val result = if (gate() && access.accepts(ready, checkNotNull(ready.ticket), System.currentTimeMillis()))
+            val result = if (gate() && access.accepts(ready, checkNotNull(ready.ticket), time()))
                 automatic(ready, gate) else BridgeDraftResult(BridgeDraftStatus.Denied)
             if (result.receipt != null) {
                 lastResult = result
@@ -131,8 +144,13 @@ internal abstract class BusinessQueue : BridgeBusiness {
                 return null
             }
         }
+        // Auto with missing task evidence or a request predating the grant still needs
+        // explicit review. Never re-run this branch after the operation is parked.
+        if (row.mode == AccessMode.Auto.name) atomic {
+            if (gate() && access.accepts(pending, ticket, time())) access.record(pending, ticket, "Waiting")
+        }
         onInbox(access.pending(time()).size)
-        return pending
+        return pending.takeIf { gate() && access.accepts(it, ticket, time()) }
     }
 
 }

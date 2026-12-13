@@ -188,7 +188,9 @@ class BridgeV3aReleaseWireTest {
         assumeTrue(!path.isNullOrBlank())
         val now = Instant.ofEpochMilli(System.currentTimeMillis() - 2000)
         val origin = BridgeOrigin.parse(BridgeSandboxOrigin)
-        val rows = FixtureRows(AppState(betaTokens = 17))
+        val rows = FixtureRows(AppState(betaTokens = 17, tasks = listOf(
+            DailyTask(id = "ordinary", title = "复习单词"),
+            DailyTask(id = "not-shared", title = "私聊", missionSource = com.roulete.chastity.MissionSource.Ai))))
         val records = mutableMapOf<String, BridgeAccessRow>()
         val db = files.newFile()
         val device = JdbcBridgeSql(db).use { sql ->
@@ -231,9 +233,15 @@ class BridgeV3aReleaseWireTest {
                         override fun available() = true
                         override fun <T> atomic(block: () -> T) = block()
                         override suspend fun automatic(ready: BridgeDraftRequest, gate: () -> Boolean): BridgeDraftResult {
-                            val reader = BridgeSoftwareStateReader(rows) { now }
-                            val report = reader.preview(checkNotNull(ready.stateRead),device).toString()
-                            val result = reader.run(ready.copy(approvedStateRead = report),gate)
+                            val result = if (ready.taskManagement != null) {
+                                val preview = softwareTaskReadPreview(rows.state.tasks,ready.taskManagement,device)
+                                val stamp = softwareTaskReadStamp(preview,device)
+                                BridgeSoftwareTaskWriter(rows) { now }.run(ready.copy(approvedTaskRead = stamp),rows.state,gate)
+                            } else {
+                                val reader = BridgeSoftwareStateReader(rows) { now }
+                                val report = reader.preview(checkNotNull(ready.stateRead),device).toString()
+                                reader.run(ready.copy(approvedStateRead = report),gate)
+                            }
                             access.record(ready,ready.ticket!!,result.status.name)
                             return result
                         }
@@ -271,6 +279,19 @@ class BridgeV3aReleaseWireTest {
                         assertEquals("rejected",worker.status(ask).getString("status"))
                         assertTrue(access.pending().isEmpty())
                         assertFalse(access.accepts(stored,stored.ticket!!,System.currentTimeMillis()))
+
+                        // Same native list endpoint as a task query, no page, no target or filter.
+                        fixture.saveBusinessRow(accessGrant(pair,BusinessScope.TasksRead,AccessMode.Auto,GrantTerm.Permanent,now.toEpochMilli()-1))
+                        val tasks = worker.queue("sandbox_list_ordinary_tasks")
+                        assertEquals(BridgeBackgroundResult.Completed,engine.syncInBackground(ledger.background().lease!!))
+                        val answer = worker.status(tasks)
+                        assertEquals("applied",answer.getString("status"))
+                        val entries = answer.getJSONObject("task_report").getJSONArray("entries")
+                        assertEquals(1,entries.length())
+                        assertEquals("复习单词",entries.getJSONObject(0).getString("title"))
+                        assertFalse(answer.toString().contains("私聊"))
+                        assertTrue(access.pending().isEmpty())
+                        assertEquals("业务回执已送达",engine.view().run.businessStatus)
                     }
                 }
             }
