@@ -746,7 +746,7 @@ class BridgePhaseOneTest {
             var stop = false
             val business = object : BridgeBusiness {
                 override suspend fun exchange(device: UUID, generation: String, auto: Boolean, claim: Boolean, gate: () -> Boolean,
-                    claimNext: suspend (Set<BusinessScope>) -> BridgeDraftRequest?,
+                    claimNext: suspend (Set<BusinessScope>, List<String>) -> BridgeDraftRequest?,
                     send: suspend (BridgeDraftReceipt, () -> Boolean) -> Unit): BridgeDraftRequest? {
                     assertEquals(ledger.businessPair(),generation)
                     assertTrue(auto && claim && gate())
@@ -761,17 +761,21 @@ class BridgePhaseOneTest {
             engine.syncOnce(explicit = true)
             engine.syncOnce(pageResumed = { true })
             assertEquals(2,calls)
+            engine.allowConnection(false)
+            assertFalse(ledger.enabled())
+            engine.syncOnce(explicit = true)
+            assertEquals(3,calls)
             for (mode in listOf(BridgeMode.Live,BridgeMode.Balanced,BridgeMode.Saving)) {
                 engine.configure(BridgeSyncSettings(mode))
                 if (mode.usesService) engine.authorizeLive()
                 assertEquals(BridgeBackgroundResult.Completed,engine.syncInBackground(ledger.background().lease!!))
             }
-            assertEquals(5,calls)
+            assertEquals(6,calls)
             stop = true
             assertEquals(BridgeBackgroundResult.Stopped,engine.syncInBackground(ledger.background().lease!!))
             simulated.authDenied = true
             assertEquals(BridgeIssue.Authorization,engine.syncOnce(explicit = true).issue)
-            assertEquals(5,calls)
+            assertEquals(6,calls)
         }
     }
 

@@ -6,6 +6,7 @@ import java.util.UUID
 // The simulator is reachable only in debug builds.
 @Suppress("UNUSED_PARAMETER")
 internal object BridgePlatformScheduler {
+    fun status(context: Context): String? = null
     suspend fun reconcile(context: Context, job: () -> BridgeScheduledJob?) = Unit
 }
 

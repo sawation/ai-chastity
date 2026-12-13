@@ -5,7 +5,8 @@ import androidx.room.PrimaryKey
 import com.roulete.chastity.BetalockerDao
 import java.util.UUID
 
-// No credential, account, task text or proof belongs in the authorization journal.
+// Grant and call rows never include task text. A short-lived inbox row contains only the
+// strict operation schema, in the same private Room DB as the ordinary tasks.
 @Entity(tableName = "bridge_access")
 data class BridgeAccessRow(
     @PrimaryKey val id: String, val pairing: String, val scope: String, val mode: String,
@@ -77,7 +78,7 @@ internal class BridgeAccess(private val dao: BetalockerDao, val pair: String) {
         val active = grant(scope) ?: return false
         if (active.nonce != ticket.grant || !active.permits(pair, scope, now, ticket.automatic, paused())) return false
         val previous = dao.businessRow("call:$id")
-        if (previous != null && (previous.pairing != pair || previous.scope != scope.name ||
+        if (previous != null && (previous.result != "Waiting" || previous.pairing != pair || previous.scope != scope.name ||
                 (!request.decline && previous.nonce != ticket.grant))) return false
         if (ticket.automatic && (request.decline || request.issuedAt.toEpochMilli() < active.issued)) return false
         if (request.shareCompletionBalances) {
@@ -93,12 +94,50 @@ internal class BridgeAccess(private val dao: BetalockerDao, val pair: String) {
         val now = System.currentTimeMillis()
         val row = checkNotNull(grant(scope))
         dao.saveBusinessRow(row.copy(id = "call:$id", issued = now, nonce = ticket.grant, result = status))
+        if (status == "Waiting" && request.wire != null) {
+            dao.saveBusinessRow(row.copy(id = "inbox:$id", issued = now, expiry = request.expiresAt.toEpochMilli(),
+                nonce = ticket.grant, result = request.wire))
+        }
         if (status != "Waiting") {
+            dao.removeInbox("inbox:$id")
             if (row.singleUse) dao.saveBusinessRow(row.copy(result = id))
             if (request.shareCompletionBalances) grant(BusinessScope.PointsRead)?.takeIf { it.singleUse }?.let {
                 dao.saveBusinessRow(it.copy(result = id))
             }
         }
+    }
+
+    fun pending(now: Long = System.currentTimeMillis()): List<BridgeAccessRow> =
+        dao.businessInbox(pair).filter { entry ->
+            val scope = BusinessScope.entries.find { it.name == entry.scope } ?: return@filter false
+            val grant = grant(scope) ?: return@filter false
+            entry.expiry > now && entry.result.isNotEmpty() && entry.nonce == grant.nonce && grant.permits(pair, scope, now, false, false) &&
+                dao.businessRow("call:" + entry.id.removePrefix("inbox:"))?.result == "Waiting"
+        }
+
+    fun restore(entry: BridgeAccessRow): BridgeDraftRequest? {
+        if (entry.pairing != pair || entry !in pending()) return null
+        return runCatching {
+            val device = UUID.fromString(pair.substringBefore(':'))
+            val decoded = org.json.JSONObject(entry.result).decodeSandboxDraft(device, true, true, true, true, true,
+                BridgeOrdinaryTaskAction.entries.toSet(), true, true)
+            check("inbox:${decoded.operationId}" == entry.id && decoded.scope().name == entry.scope &&
+                decoded.expiresAt.toEpochMilli() == entry.expiry)
+            val ticket = BusinessTicket(pair, entry.nonce, false, grant(BusinessScope.PointsRead)?.nonce)
+            decoded.copy(ticket = ticket).takeIf { accepts(it, ticket, System.currentTimeMillis()) }
+        }.getOrNull()
+    }
+
+    fun expireInbox(now: Long) {
+        val valid = pending(now).map { it.id }.toSet()
+        dao.businessInbox(pair).filter { it.id !in valid && it.result.isNotEmpty() }.forEach { entry ->
+            val call = dao.businessRow("call:" + entry.id.removePrefix("inbox:"))
+            if (call?.result == "Waiting") dao.saveBusinessRow(call.copy(result =
+                if (entry.expiry <= now) "Expired" else "Revoked"))
+            // Hold a revoked ID without retaining its body until the server TTL has elapsed.
+            if (entry.expiry > now) dao.saveBusinessRow(entry.copy(result = ""))
+        }
+        dao.businessInbox(pair).filter { it.expiry <= now }.forEach { dao.removeInbox(it.id) }
     }
 
     // A one-shot decision permits re-sending the same stored response, never the next request.

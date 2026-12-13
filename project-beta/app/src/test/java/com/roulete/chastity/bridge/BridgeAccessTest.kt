@@ -22,6 +22,8 @@ class BridgeAccessTest {
     private val data = mutableMapOf<String, BridgeAccessRow>()
     private val dao = Proxy.newProxyInstance(BetalockerDao::class.java.classLoader, arrayOf(BetalockerDao::class.java)) { _, method, args ->
         when (method.name) {
+            "businessInbox" -> data.values.filter { it.id.startsWith("inbox:") && it.pairing == args[0] }
+            "removeInbox" -> { data.remove(args[0]); null }
             "pendingBridgeDraftReceipts" -> emptyList<BridgeDraftReceipt>()
             "businessRow" -> data[args[0] as String]
             "saveBusinessRow" -> (args[0] as BridgeAccessRow).let { data[it.id] = it; null }
@@ -132,7 +134,7 @@ class BridgeAccessTest {
             }
         }
         suspend fun poll(background: Boolean, duringClaim: () -> Unit = {}) =
-            client.exchange(device,pair,background,true,{true},{ scopes ->
+            client.exchange(device,pair,background,true,{true},{ scopes, _ ->
                 assertEquals(setOf(scope),scopes)
                 claims++
                 duringClaim()
@@ -140,8 +142,8 @@ class BridgeAccessTest {
             },{ _,_ -> error("no outbox in fixture") })
         assertNull(poll(true))
         dao.saveBusinessRow(accessGrant(pair,scope,AccessMode.Ask,GrantTerm.Week,now))
-        assertNull(poll(true))
-        assertEquals(0,claims)
+        assertFalse(poll(true)!!.ticket!!.automatic)
+        assertEquals(1,claims)
         assertFalse(poll(false)!!.ticket!!.automatic)
         assertEquals(0,calls)
         dao.saveBusinessRow(accessGrant(pair,scope,AccessMode.Auto,GrantTerm.Day,now))
@@ -149,7 +151,7 @@ class BridgeAccessTest {
         assertNull(poll(false))
         assertEquals(2,calls)
         val access = BridgeAccess(dao,pair)
-        assertNull(poll(true) { access.pause(true) })
+        assertFalse(poll(true) { access.pause(true) }!!.ticket!!.automatic)
         access.pause(false)
         assertNull(poll(true) { dao.saveBusinessRow(accessGrant(pair,scope,AccessMode.Deny,GrantTerm.Once,now)) })
         assertEquals(2,calls)

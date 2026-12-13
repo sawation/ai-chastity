@@ -72,7 +72,7 @@ internal fun BridgeDraftDialog(
 
     AlertDialog(
         onDismissRequest = { if (confirming) confirming = false else { revoke(); onClose() } },
-        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.Inherit),
         title = { Text("添加普通任务草稿") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

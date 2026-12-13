@@ -11,6 +11,7 @@ internal const val BridgeMaxPoints = 1_000_000
 internal const val BridgeInitialPoints = 100
 
 internal enum class BridgeIssue(val label: String) {
+    ExpiredOperation("操作时间不在有效期内，请检查手机时间或重新发起。"),
     Authorization("站点授权或设备授权不可用。请使用新的测试配对码修复。"),
     Conflict("本机和站点版本或回执冲突。本机模拟点数保留。"),
     Temporary("连接暂时不可用，未送达回执仍在本机。"),

@@ -124,7 +124,7 @@ internal fun BridgeLocalReadDialog(onClose: () -> Unit) {
     val data = snapshot
     AlertDialog(
         onDismissRequest = { revoke(); onClose() },
-        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.Inherit),
         title = { Text("本机只读预览") },
         text = {
             Column(Modifier.heightIn(max = 500.dp).verticalScroll(rememberScrollState()),

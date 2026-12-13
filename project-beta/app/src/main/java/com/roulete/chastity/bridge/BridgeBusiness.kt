@@ -16,7 +16,7 @@ import kotlinx.coroutines.withContext
 
 internal interface BridgeBusiness {
     suspend fun exchange(device: UUID, generation: String, auto: Boolean, claim: Boolean, gate: () -> Boolean,
-        claimNext: suspend (Set<BusinessScope>) -> BridgeDraftRequest?,
+        claimNext: suspend (Set<BusinessScope>, List<String>) -> BridgeDraftRequest?,
         send: suspend (BridgeDraftReceipt, () -> Boolean) -> Unit): BridgeDraftRequest?
 }
 
@@ -66,15 +66,22 @@ internal abstract class BusinessQueue : BridgeBusiness {
     protected abstract fun <T> atomic(block: () -> T): T
     protected abstract suspend fun automatic(ready: BridgeDraftRequest, gate: () -> Boolean): BridgeDraftResult
     var lastResult: BridgeDraftResult? = null
+    protected open fun onInbox(count: Int) = Unit
+    protected open fun time() = System.currentTimeMillis()
+
 
     override suspend fun exchange(device: UUID, generation: String, auto: Boolean, claim: Boolean, gate: () -> Boolean,
-        claimNext: suspend (Set<BusinessScope>) -> BridgeDraftRequest?,
+        claimNext: suspend (Set<BusinessScope>, List<String>) -> BridgeDraftRequest?,
         send: suspend (BridgeDraftReceipt, () -> Boolean) -> Unit): BridgeDraftRequest? {
         if (!gate() || !available()) {
             if (!auto) throw BridgeException(BridgeIssue.Disabled)
             return null
         }
         val access = BridgeAccess(dao, generation)
+        atomic { access.expireInbox(time()) }
+        val held = dao.businessInbox(generation).map { it.id.removePrefix("inbox:") }.toMutableSet()
+        val waiting = access.pending(time())
+        onInbox(waiting.size)
         suspend fun flush(background: Boolean): Boolean {
             for (receipt in dao.pendingBridgeDraftReceipts(device.toString())) {
                 val canSend = { access.deliverable(receipt, background) }
@@ -82,7 +89,10 @@ internal abstract class BusinessQueue : BridgeBusiness {
                     // A previous pairing's outbox must never be disclosed in this pairing.
                     val origin = dao.businessRow("call:${receipt.operationId}")?.pairing
                     if (origin != null && origin != generation || origin == null && !generation.endsWith(":legacy")) continue
-                    if (background) return false
+                    if (background) {
+                        held += receipt.operationId
+                        continue
+                    }
                     throw BridgeException(if (receipt.stateReportType != null) BridgeIssue.StateConsent else BridgeIssue.TaskConsent)
                 }
                 send(receipt, canSend)
@@ -91,9 +101,14 @@ internal abstract class BusinessQueue : BridgeBusiness {
             return true
         }
         if (!flush(auto) || !claim) return null
-        val scopes = access.active(auto)
+        val scopes = access.active(false).filter { (_, grant) ->
+            !(auto && grant.mode == AccessMode.Auto.name && access.paused()) &&
+                !(grant.singleUse && waiting.any { it.nonce == grant.nonce })
+        }
         if (scopes.isEmpty()) return null
-        val request = claimNext(scopes.keys) ?: return null
+        val request = claimNext(scopes.keys, held.toList().takeLast(64)) ?: return null
+        if (request.issuedAt.toEpochMilli() > time() || request.expiresAt.toEpochMilli() <= time())
+            throw BridgeException(BridgeIssue.ExpiredOperation)
         if (!gate() || request.sandbox?.device != device || !request.validPayload()) throw BridgeException(BridgeIssue.Protocol)
         val row = scopes[request.scope()] ?: throw BridgeException(BridgeIssue.TaskConsent)
         val ticket = BusinessTicket(generation, row.nonce, false, scopes[BusinessScope.PointsRead]?.nonce)
@@ -104,7 +119,8 @@ internal abstract class BusinessQueue : BridgeBusiness {
                 access.record(pending, ticket, "Waiting")
             old
         }
-        if (original != null && original.result != "Waiting") return null
+        if (original != null && (original.result != "Waiting" || original.pairing != generation || original.nonce != row.nonce)) return null
+        if (!gate() || !access.accepts(pending,ticket,time())) return null
         if (row.mode == AccessMode.Auto.name && !access.paused()) {
             val ready = request.copy(ticket = ticket.copy(automatic = true))
             val result = if (gate() && access.accepts(ready, checkNotNull(ready.ticket), System.currentTimeMillis()))
@@ -115,7 +131,8 @@ internal abstract class BusinessQueue : BridgeBusiness {
                 return null
             }
         }
-        return if (auto) null else pending
+        onInbox(access.pending(time()).size)
+        return pending
     }
 
 }
@@ -123,6 +140,7 @@ internal abstract class BusinessQueue : BridgeBusiness {
 internal class AndroidBridgeBusiness(private val context: Context) : BusinessQueue() {
     private val db get() = BetalockerDatabase.get(context)
     override val dao get() = db.dao()
+    override fun onInbox(count: Int) = BridgeInboxAlerts.update(context, count)
     override fun available() = BridgeSoftwareRuntime.status(context) == BridgeSoftwareStatus.Available
     override fun <T> atomic(block: () -> T) = db.runInTransaction(Callable(block))
     override suspend fun automatic(ready: BridgeDraftRequest, gate: () -> Boolean) =
@@ -138,7 +156,8 @@ internal class AndroidBridgeBusiness(private val context: Context) : BusinessQue
         val access = BridgeAccess(dao, ticket.pair)
         val permitted = { gate() && access.accepts(input, ticket, System.currentTimeMillis()) }
         return db.runInTransaction(Callable {
-            if (!permitted()) return@Callable denied
+            if (!permitted() || input.issuedAt.toEpochMilli() > System.currentTimeMillis() ||
+                input.expiresAt.toEpochMilli() <= System.currentTimeMillis()) return@Callable denied
             val meta = dao.getMeta() ?: return@Callable denied
             val tasks = dao.getOriginalCustomMissions().map { it.toDailyTask() }
             val state = visible ?: AppState(tasks = tasks, betaTokens = meta.betaTokens,

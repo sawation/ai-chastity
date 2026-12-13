@@ -29,7 +29,7 @@ internal interface BridgePeer {
 }
 
 internal interface BridgeSandboxDraftPeer {
-    suspend fun claimSandboxDraft(auth: BridgePairing, device: UUID, revisions: Boolean, softwareCompletion: Boolean = false, pointsAdjustment: Boolean = false, timerAdjustment: Boolean = false, taskRead: Boolean = false, taskWrites: Set<BridgeOrdinaryTaskAction> = emptySet(), walletRead: Boolean = false, timerRead: Boolean = false, draftActions: List<String>? = null): BridgeDraftRequest?
+    suspend fun claimSandboxDraft(auth: BridgePairing, device: UUID, revisions: Boolean, softwareCompletion: Boolean = false, pointsAdjustment: Boolean = false, timerAdjustment: Boolean = false, taskRead: Boolean = false, taskWrites: Set<BridgeOrdinaryTaskAction> = emptySet(), walletRead: Boolean = false, timerRead: Boolean = false, draftActions: List<String>? = null, held: List<String>? = null): BridgeDraftRequest?
     suspend fun acknowledgeSandboxDraft(auth: BridgePairing, receipt: BridgeDraftReceipt)
 }
 
@@ -101,8 +101,9 @@ internal class BridgeApi(
         parse { check(response.get("revoked") == true) }
     }
 
-    override suspend fun claimSandboxDraft(auth: BridgePairing, device: UUID, revisions: Boolean, softwareCompletion: Boolean, pointsAdjustment: Boolean, timerAdjustment: Boolean, taskRead: Boolean, taskWrites: Set<BridgeOrdinaryTaskAction>, walletRead: Boolean, timerRead: Boolean, draftActions: List<String>?): BridgeDraftRequest? {
+    override suspend fun claimSandboxDraft(auth: BridgePairing, device: UUID, revisions: Boolean, softwareCompletion: Boolean, pointsAdjustment: Boolean, timerAdjustment: Boolean, taskRead: Boolean, taskWrites: Set<BridgeOrdinaryTaskAction>, walletRead: Boolean, timerRead: Boolean, draftActions: List<String>?, held: List<String>?): BridgeDraftRequest? {
         val input = JSONObject().apply {
+            held?.let { put("held_operation_ids", org.json.JSONArray(it)) }
             draftActions?.let { put("draft_actions", org.json.JSONArray(it)) }
             if (revisions) put("revision_protocol", 1)
             if (softwareCompletion) {
@@ -121,85 +122,10 @@ internal class BridgeApi(
             when (val operation = response.get("operation")) {
                 JSONObject.NULL -> null
                 is JSONObject -> operation.decodeSandboxDraft(device, revisions, softwareCompletion, pointsAdjustment, timerAdjustment, taskRead, taskWrites, walletRead, timerRead)
+                    .let { if (held == null) it.copy(wire = null) else it }
                 else -> error("invalid draft envelope")
             }
         }
-    }
-
-    private fun JSONObject.decodeSandboxDraft(device: UUID, revisions: Boolean, softwareCompletion: Boolean, pointsAdjustment: Boolean, timerAdjustment: Boolean, taskRead: Boolean, taskWrites: Set<BridgeOrdinaryTaskAction>, walletRead: Boolean, timerRead: Boolean): BridgeDraftRequest {
-        val type = string("type")
-        val completion = type == "complete_ordinary_task"
-        val points = type == "adjust_points"
-        val timer = type == "adjust_timer"
-        val management = if (type == "manage_ordinary_task") BridgeOrdinaryTaskAction.entries.single { it.wire == string("task_action") } else null
-        check(management == null || if (management.readsText) taskRead else management in taskWrites)
-        val state = if (type == "read_software_state") BridgeSoftwareStateKind.entries.single { it.wire == string("state_kind") } else null
-        check(state == null || if (state == BridgeSoftwareStateKind.Timer) timerRead else walletRead)
-        val action = if (type == "create_task_draft" || completion || points || timer || management != null || state != null) null else BridgeDraftAction.entries.single { it.wire == type }
-        check((action == null || revisions) && (!completion || softwareCompletion) && (!points || pointsAdjustment) && (!timer || timerAdjustment) && get("status") == "processing")
-        val metadataOnly = completion || points || timer || management != null || state != null || action == BridgeDraftAction.Archive
-        val common = setOf("namespace", "operation_id", "idempotency_key", "type", "status", "created_at", "expires_at")
-        val fields = if (metadataOnly) emptySet() else setOf("title", "details", "category", "schedule", "due_at")
-        val targetFields = if (action == null) emptySet() else setOf("target_operation_id", "expected_revision")
-        val pointFields = if (points) setOf("delta", "expected_balance_version", "reason") else emptySet()
-        val timerFields = if (timer) setOf("delta_seconds", "expected_timer_version", "expected_end_millis") else emptySet()
-        val taskFields = buildSet {
-            if (completion && has("targets")) add("targets")
-            if (completion && (has("task_ref") || has("expected_task_revision"))) {
-                add("task_ref")
-                add("expected_task_revision")
-            }
-            if (state != null) add("state_kind")
-            if (state == BridgeSoftwareStateKind.PointTransactions && has("before_operation_id")) add("before_operation_id")
-            if (management != null) {
-                add("task_action")
-                if (management.targetsExisting) add("task_ref")
-                if (management.targetsExisting && !management.readsText) add("expected_task_revision")
-                if (management.editsContent) {
-                    addAll(setOf("title", "details", "category", "schedule", "due_at"))
-                    if (has("acceptance")) add("acceptance")
-                }
-                if ((management.editsContent || management == BridgeOrdinaryTaskAction.Review) && has("difficulty")) add("difficulty")
-                if (management == BridgeOrdinaryTaskAction.ListTasks) {
-                    if (has("completed_filter")) add("completed_filter")
-                    if (has("schedule_filter")) add("schedule_filter")
-                    if (has("after_task_ref")) add("after_task_ref")
-                }
-            }
-        }
-        check(keys().asSequence().toSet() == common + fields + targetFields + pointFields + timerFields + taskFields)
-        val draft = if (metadataOnly) BridgeSandboxDraft(device, "", "", "", null)
-            else BridgeSandboxDraft(device, string("category"), string("details"), string("schedule"),
-                if (isNull("due_at")) null else time("due_at"))
-        val change = action?.let { BridgeDraftChange(it, uuid("target_operation_id"), int("expected_revision")) }
-        val title = if (metadataOnly) "" else string("title")
-        val pointsChange = if (points) BridgeSoftwarePointsChange(int("delta"), long("expected_balance_version"), string("reason")) else null
-        val timerChange = if (timer) BridgeSoftwareTimerChange(int("delta_seconds"), long("expected_timer_version"), long("expected_end_millis")) else null
-        val taskManagement = management?.let {
-            BridgeSoftwareTaskChange(it, if (it.targetsExisting) string("task_ref") else null,
-                if (it.targetsExisting && !it.readsText) int("expected_task_revision") else null,
-                if (it.editsContent) BridgeSoftwareTaskContent(string("title"), string("details"), string("category"), string("schedule"),
-                    if (isNull("due_at")) null else time("due_at"),
-                    if (has("acceptance")) string("acceptance") else null) else null,
-                if (has("completed_filter")) get("completed_filter") as Boolean else null,
-                if (has("schedule_filter")) string("schedule_filter") else null,
-                if (has("after_task_ref")) string("after_task_ref") else null,
-                if (has("difficulty")) com.roulete.chastity.MissionDifficulty.valueOf(string("difficulty")) else null)
-        }
-        return BridgeDraftRequest(string("namespace"), uuid("operation_id"), uuid("idempotency_key"),
-            title, time("created_at"), time("expires_at"), draft, change, softwareCompletion = completion,
-            pointsChange = pointsChange, timerChange = timerChange, taskManagement = taskManagement, stateRead = state,
-            batch = if (has("targets")) getJSONArray("targets").let { targets ->
-                check(targets.length() in 1..8)
-                List(targets.length()) { index ->
-                    val item = targets.getJSONObject(index)
-                    check(item.keys().asSequence().toSet() == setOf("task_ref", "expected_task_revision"))
-                    BridgeTaskCompletionTarget(item.string("task_ref"), item.int("expected_task_revision"))
-                }
-            } else emptyList(),
-            completionTarget = if (completion && has("task_ref"))
-                BridgeTaskCompletionTarget(string("task_ref"), int("expected_task_revision")) else null,
-            pointReceiptCursor = if (has("before_operation_id")) uuid("before_operation_id") else null).also { check(it.validPayload()) }
     }
 
     override suspend fun acknowledgeSandboxDraft(auth: BridgePairing, receipt: BridgeDraftReceipt) {
@@ -332,3 +258,79 @@ private fun JSONObject.long(key: String): Long = when (val n = get(key)) {
     else -> error("non integral")
 }
 private fun JSONObject.int(key: String): Int = long(key).also { check(it in Int.MIN_VALUE..Int.MAX_VALUE) }.toInt()
+
+internal fun JSONObject.decodeSandboxDraft(device: UUID, revisions: Boolean, softwareCompletion: Boolean, pointsAdjustment: Boolean, timerAdjustment: Boolean, taskRead: Boolean, taskWrites: Set<BridgeOrdinaryTaskAction>, walletRead: Boolean, timerRead: Boolean): BridgeDraftRequest {
+    val type = string("type")
+    val completion = type == "complete_ordinary_task"
+    val points = type == "adjust_points"
+    val timer = type == "adjust_timer"
+    val management = if (type == "manage_ordinary_task") BridgeOrdinaryTaskAction.entries.single { it.wire == string("task_action") } else null
+    check(management == null || if (management.readsText) taskRead else management in taskWrites)
+    val state = if (type == "read_software_state") BridgeSoftwareStateKind.entries.single { it.wire == string("state_kind") } else null
+    check(state == null || if (state == BridgeSoftwareStateKind.Timer) timerRead else walletRead)
+    val action = if (type == "create_task_draft" || completion || points || timer || management != null || state != null) null else BridgeDraftAction.entries.single { it.wire == type }
+    check((action == null || revisions) && (!completion || softwareCompletion) && (!points || pointsAdjustment) && (!timer || timerAdjustment) && get("status") == "processing")
+    val metadataOnly = completion || points || timer || management != null || state != null || action == BridgeDraftAction.Archive
+    val common = setOf("namespace", "operation_id", "idempotency_key", "type", "status", "created_at", "expires_at")
+    val fields = if (metadataOnly) emptySet() else setOf("title", "details", "category", "schedule", "due_at")
+    val targetFields = if (action == null) emptySet() else setOf("target_operation_id", "expected_revision")
+    val pointFields = if (points) setOf("delta", "expected_balance_version", "reason") else emptySet()
+    val timerFields = if (timer) setOf("delta_seconds", "expected_timer_version", "expected_end_millis") else emptySet()
+    val taskFields = buildSet {
+        if (completion && has("targets")) add("targets")
+        if (completion && (has("task_ref") || has("expected_task_revision"))) {
+            add("task_ref")
+            add("expected_task_revision")
+        }
+        if (state != null) add("state_kind")
+        if (state == BridgeSoftwareStateKind.PointTransactions && has("before_operation_id")) add("before_operation_id")
+        if (management != null) {
+            add("task_action")
+            if (management.targetsExisting) add("task_ref")
+            if (management.targetsExisting && !management.readsText) add("expected_task_revision")
+            if (management.editsContent) {
+                addAll(setOf("title", "details", "category", "schedule", "due_at"))
+                if (has("acceptance")) add("acceptance")
+            }
+            if ((management.editsContent || management == BridgeOrdinaryTaskAction.Review) && has("difficulty")) add("difficulty")
+            if (management == BridgeOrdinaryTaskAction.ListTasks) {
+                if (has("completed_filter")) add("completed_filter")
+                if (has("schedule_filter")) add("schedule_filter")
+                if (has("after_task_ref")) add("after_task_ref")
+            }
+        }
+    }
+    check(keys().asSequence().toSet() == common + fields + targetFields + pointFields + timerFields + taskFields)
+    val draft = if (metadataOnly) BridgeSandboxDraft(device, "", "", "", null)
+        else BridgeSandboxDraft(device, string("category"), string("details"), string("schedule"),
+            if (isNull("due_at")) null else time("due_at"))
+    val change = action?.let { BridgeDraftChange(it, uuid("target_operation_id"), int("expected_revision")) }
+    val title = if (metadataOnly) "" else string("title")
+    val pointsChange = if (points) BridgeSoftwarePointsChange(int("delta"), long("expected_balance_version"), string("reason")) else null
+    val timerChange = if (timer) BridgeSoftwareTimerChange(int("delta_seconds"), long("expected_timer_version"), long("expected_end_millis")) else null
+    val taskManagement = management?.let {
+        BridgeSoftwareTaskChange(it, if (it.targetsExisting) string("task_ref") else null,
+            if (it.targetsExisting && !it.readsText) int("expected_task_revision") else null,
+            if (it.editsContent) BridgeSoftwareTaskContent(string("title"), string("details"), string("category"), string("schedule"),
+                if (isNull("due_at")) null else time("due_at"),
+                if (has("acceptance")) string("acceptance") else null) else null,
+            if (has("completed_filter")) get("completed_filter") as Boolean else null,
+            if (has("schedule_filter")) string("schedule_filter") else null,
+            if (has("after_task_ref")) string("after_task_ref") else null,
+            if (has("difficulty")) com.roulete.chastity.MissionDifficulty.valueOf(string("difficulty")) else null)
+    }
+    return BridgeDraftRequest(string("namespace"), uuid("operation_id"), uuid("idempotency_key"),
+        title, time("created_at"), time("expires_at"), draft, change, softwareCompletion = completion, wire = toString(),
+        pointsChange = pointsChange, timerChange = timerChange, taskManagement = taskManagement, stateRead = state,
+        batch = if (has("targets")) getJSONArray("targets").let { targets ->
+            check(targets.length() in 1..8)
+            List(targets.length()) { index ->
+                val item = targets.getJSONObject(index)
+                check(item.keys().asSequence().toSet() == setOf("task_ref", "expected_task_revision"))
+                BridgeTaskCompletionTarget(item.string("task_ref"), item.int("expected_task_revision"))
+            }
+        } else emptyList(),
+        completionTarget = if (completion && has("task_ref"))
+            BridgeTaskCompletionTarget(string("task_ref"), int("expected_task_revision")) else null,
+        pointReceiptCursor = if (has("before_operation_id")) uuid("before_operation_id") else null).also { check(it.validPayload()) }
+}

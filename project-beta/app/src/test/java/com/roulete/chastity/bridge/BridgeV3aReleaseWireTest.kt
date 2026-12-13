@@ -183,8 +183,103 @@ class BridgeV3aReleaseWireTest {
         }
     }
 
+    @Test fun liveLeaseWithoutPagePollingParksAskAndFinishesNextAutoAcrossReopen() = runBlocking {
+        val path = System.getenv("BETA_BRIDGE_WORKER_HARNESS")
+        assumeTrue(!path.isNullOrBlank())
+        val now = Instant.ofEpochMilli(System.currentTimeMillis() - 2000)
+        val origin = BridgeOrigin.parse(BridgeSandboxOrigin)
+        val rows = FixtureRows(AppState(betaTokens = 17))
+        val records = mutableMapOf<String, BridgeAccessRow>()
+        val db = files.newFile()
+        val device = JdbcBridgeSql(db).use { sql ->
+            BridgeLedger(sql).run { initialize(); bind(origin); state().id }
+        }
+        val daoType = com.roulete.chastity.BetalockerDao::class.java
+        val fixture = java.lang.reflect.Proxy.newProxyInstance(daoType.classLoader, arrayOf(daoType)) { _, method, args ->
+            when (method.name) {
+                "businessInbox" -> records.values.filter { it.id.startsWith("inbox:") && it.pairing == args[0] }
+                "removeInbox" -> { records.remove(args[0]); null }
+                "pendingBridgeDraftReceipts" -> rows.pending(device)
+                "acknowledgeBridgeDraftReceipt" -> {
+                    rows.markDelivered(device, rows.pending(device).single { it.operationId == args[0] }, args[2] as Long)
+                    null
+                }
+                "businessRow" -> records[args[0] as String]
+                "saveBusinessRow" -> (args[0] as BridgeAccessRow).let { records[it.id] = it; null }
+                else -> error(method.name)
+            }
+        } as com.roulete.chastity.BetalockerDao
+        NodeWorker(checkNotNull(path), device, now).use { worker ->
+            val vault = object : BridgeVault {
+                override fun read() = BridgePairing(origin, "synthetic-site-fixture", "synthetic-device-fixture", now.plusSeconds(3600))
+                override fun save(pairing: BridgePairing) = error("unexpected write")
+                override fun clear() = error("unexpected clear")
+            }
+            val api = BridgeApi(worker.transport(), now = { now }, foreground = { true })
+            val peer = object : BridgePeer by api, BridgeSandboxDraftPeer by api {
+                override suspend fun state(auth: BridgePairing) = BridgeRemoteState(device,100,0L,now,true)
+                override suspend fun claim(auth: BridgePairing): BridgeOperation? = null
+            }
+            val ask = worker.queue("sandbox_list_ordinary_tasks")
+            repeat(2) { round ->
+                JdbcBridgeSql(db).use { sql ->
+                    val ledger = BridgeLedger(sql).apply { initialize() }
+                    val pair = ledger.businessPair()
+                    val access = BridgeAccess(fixture,pair)
+                    val client = object : BusinessQueue() {
+                        override val dao = fixture
+                        override fun available() = true
+                        override fun <T> atomic(block: () -> T) = block()
+                        override suspend fun automatic(ready: BridgeDraftRequest, gate: () -> Boolean): BridgeDraftResult {
+                            val reader = BridgeSoftwareStateReader(rows) { now }
+                            val report = reader.preview(checkNotNull(ready.stateRead),device).toString()
+                            val result = reader.run(ready.copy(approvedStateRead = report),gate)
+                            access.record(ready,ready.ticket!!,result.status.name)
+                            return result
+                        }
+                    }
+                    val engine = BridgeEngine(ledger,vault,peer,{true},{now},business = client)
+                    assertFalse(ledger.enabled())
+                    if (round == 0) {
+                        fixture.saveBusinessRow(accessGrant(pair,BusinessScope.TasksRead,AccessMode.Ask,GrantTerm.Week,now.toEpochMilli()-1))
+                        fixture.saveBusinessRow(accessGrant(pair,BusinessScope.PointsRead,AccessMode.Auto,GrantTerm.Week,now.toEpochMilli()-1))
+                        engine.configure(BridgeSyncSettings(BridgeMode.Live,3))
+                        engine.authorizeLive()
+                        assertEquals(BridgeBackgroundResult.Completed,engine.syncInBackground(ledger.background().lease!!))
+                        assertEquals("processing",worker.status(ask).getString("status"))
+                        assertEquals("inbox:$ask",access.pending().single().id)
+                    } else {
+                        val stored = checkNotNull(access.restore(access.pending().single()))
+                        assertFalse(stored.ticket!!.automatic)
+                        assertNull(BridgeAccess(fixture,"$device:other").restore(access.pending().single()))
+                        val auto = worker.queue("sandbox_get_points")
+                        worker.loseNextReceiptResponse = true
+                        assertEquals(BridgeBackgroundResult.Retry,engine.syncInBackground(ledger.background().lease!!))
+                        assertEquals("applied",worker.status(auto).getString("status"))
+                        assertEquals("processing",worker.status(ask).getString("status"))
+                        assertEquals(1,rows.pending(device).size)
+                        assertEquals(BridgeBackgroundResult.Completed,engine.syncInBackground(ledger.background().lease!!))
+                        assertTrue(rows.pending(device).isEmpty())
+                        assertEquals(1,access.pending().size)
+                        engine.confirmSandboxDraft(stored.copy(decline = true),{true}) { request, gate ->
+                            val result = BridgeSoftwareTaskWriter(rows) { now }.run(request,rows.state,gate)
+                            assertEquals(BridgeDraftStatus.Declined,result.status)
+                            access.record(request,request.ticket!!,result.status.name)
+                            result
+                        }
+                        engine.businessExchange(client,false,{true})
+                        assertEquals("rejected",worker.status(ask).getString("status"))
+                        assertTrue(access.pending().isEmpty())
+                        assertFalse(access.accepts(stored,stored.ticket!!,System.currentTimeMillis()))
+                    }
+                }
+            }
+        }
+    }
+
     private class FixtureRows(var state: AppState) :
-        BridgeSoftwareTimerRows, BridgeSoftwareSettlementRows, BridgeSoftwareTaskRows {
+        BridgeSoftwareTimerRows, BridgeSoftwareSettlementRows, BridgeSoftwareTaskRows, BridgeSoftwareStateRows {
+        override fun pointReceipts(device: UUID, cursor: UUID?) = emptyList<BridgeDraftReceipt>()
         private val results = mutableListOf<BridgeDraftReceipt>()
         private var revision = 0L
         override fun meta() = state.toMetaEntity().copy(bridgeBalanceRevision = revision)

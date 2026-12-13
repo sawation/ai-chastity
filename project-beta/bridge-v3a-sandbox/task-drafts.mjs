@@ -318,11 +318,14 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
     }
     if (!ownerValid(identity?.owner) || !isUuid(identity?.device)) return json({ error: "forbidden" }, 403);
     const { owner, device } = identity;
-    const body = await smallJson(request, url.pathname === path + "receipt" ? 8192 : 2048);
+    const body = await smallJson(request, url.pathname === path + "receipt" ? 8192 : 4096);
     const at = clock();
     if (url.pathname === path + "claim") {
         const taskWriteFields = ["software_task_create", "software_task_update", "software_task_review", "software_task_archive"];
-        if (!shape(body, [], ["draft_actions", "software_only", "software_batch", "revision_protocol", "software_completion", "software_points", "software_timer", "software_task_read", "software_timer_read", "software_wallet_read", ...taskWriteFields]) ||
+        if (!shape(body, [], ["held_operation_ids", "draft_actions", "software_only", "software_batch", "revision_protocol", "software_completion", "software_points", "software_timer", "software_task_read", "software_timer_read", "software_wallet_read", ...taskWriteFields]) ||
+            (Object.hasOwn(body, "held_operation_ids") && (!Array.isArray(body.held_operation_ids) ||
+                body.held_operation_ids.length > 64 || !body.held_operation_ids.every(isUuid) ||
+                new Set(body.held_operation_ids).size !== body.held_operation_ids.length)) ||
             (Object.hasOwn(body, "draft_actions") && (!Array.isArray(body.draft_actions) || body.draft_actions.length > 3 ||
                 body.draft_actions.some(action => !["create_task_draft","update_task_draft","archive_task_draft"].includes(action)))) ||
             (Object.hasOwn(body, "software_only") && body.software_only !== 1) ||
@@ -346,10 +349,11 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
         const taskWrites = taskWriteFields.map((field) => Number(body[field] === 1));
         const timerRead = body.software_timer_read === 1 ? 1 : 0;
         const walletRead = body.software_wallet_read === 1 ? 1 : 0;
-        const result = await db.batch([
-            db.prepare(`UPDATE ${table} SET status='processing', claimed_at=?
-                WHERE operation_id=(SELECT operation_id FROM ${table}
-                    WHERE owner_key=? AND device_id=? AND status='pending' AND expires_at>?
+        // v17: the authenticated device can park an already persisted decision while
+        // receiving other eligible work. No remote status or TTL changes for parked IDs.
+        const inbox = Object.hasOwn(body, "held_operation_ids");
+        const held = JSON.stringify(body.held_operation_ids ?? []);
+        const eligible = `owner_key=? AND device_id=? AND expires_at>?
                     AND (command_type='create_task_draft' OR ?=1) AND (software_completion=0 OR ?=1)
                     AND (batch_targets IS NULL OR ?=1)
                     AND ((command_type='create_task_draft' AND ?=1) OR (command_type='update_task_draft' AND ?=1)
@@ -360,22 +364,21 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
                          OR (task_management='create' AND ?=1) OR (task_management='update' AND ?=1)
                          OR (task_management='review' AND ?=1) OR (task_management='archive' AND ?=1))
                     AND (state_read_kind IS NULL OR (state_read_kind='timer' AND ?=1)
-                         OR (state_read_kind IN ('points','point_transactions') AND ?=1)) ORDER BY created_at, operation_id LIMIT 1)
-                AND NOT EXISTS (SELECT 1 FROM ${table} WHERE owner_key=? AND device_id=? AND status='processing' AND expires_at>?)`)
-                .bind(at, owner, device, at, supportsRevisions, supportsCompletion, batchAllowed, ...drafts, supportsPoints, supportsTimer, taskRead, ...taskWrites, timerRead, walletRead, owner, device, at),
-            db.prepare(`SELECT * FROM ${table} WHERE owner_key=? AND device_id=? AND status='processing' AND expires_at>?
-                AND (command_type='create_task_draft' OR ?=1) AND (software_completion=0 OR ?=1)
-                    AND (batch_targets IS NULL OR ?=1)
-                    AND ((command_type='create_task_draft' AND ?=1) OR (command_type='update_task_draft' AND ?=1)
-                        OR (command_type='archive_task_draft' AND ?=1) OR task_management IS NOT NULL OR state_read_kind IS NOT NULL OR requested_points_delta IS NOT NULL
-                        OR timer_delta_seconds IS NOT NULL OR software_completion=1)
-                    AND (requested_points_delta IS NULL OR ?=1) AND (timer_delta_seconds IS NULL OR ?=1)
-                    AND (task_management IS NULL OR (task_management IN ('list','get') AND ?=1)
-                         OR (task_management='create' AND ?=1) OR (task_management='update' AND ?=1)
-                         OR (task_management='review' AND ?=1) OR (task_management='archive' AND ?=1))
-                    AND (state_read_kind IS NULL OR (state_read_kind='timer' AND ?=1)
-                         OR (state_read_kind IN ('points','point_transactions') AND ?=1)) ORDER BY claimed_at, operation_id LIMIT 1`)
-                .bind(owner, device, at, supportsRevisions, supportsCompletion, batchAllowed, ...drafts, supportsPoints, supportsTimer, taskRead, ...taskWrites, timerRead, walletRead),
+                         OR (state_read_kind IN ('points','point_transactions') AND ?=1))`;
+        const values = [owner, device, at, supportsRevisions, supportsCompletion, batchAllowed, ...drafts,
+            supportsPoints, supportsTimer, taskRead, ...taskWrites, timerRead, walletRead];
+        const result = await db.batch([
+            db.prepare(`UPDATE ${table} SET status='processing', claimed_at=?
+                WHERE status='pending' AND operation_id=(SELECT operation_id FROM ${table}
+                    WHERE ${eligible} AND (status='pending' OR (?=1 AND status='processing'
+                        AND operation_id NOT IN (SELECT value FROM json_each(?))))
+                    ORDER BY CASE WHEN status='processing' THEN 0 ELSE 1 END,created_at,operation_id LIMIT 1)
+                AND (?=1 OR NOT EXISTS (SELECT 1 FROM ${table}
+                    WHERE owner_key=? AND device_id=? AND status='processing' AND expires_at>?))`)
+                .bind(at,...values,Number(inbox),held,Number(inbox),owner,device,at),
+            db.prepare(`SELECT * FROM ${table} WHERE ${eligible} AND status='processing'
+                AND operation_id NOT IN (SELECT value FROM json_each(?))
+                ORDER BY claimed_at, operation_id LIMIT 1`).bind(...values,held),
         ]);
         const row = result[1].results[0];
         return json({ operation: row ? wire(row) : null });

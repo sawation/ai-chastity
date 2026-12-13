@@ -17,20 +17,21 @@ private fun localTime(ms: Long) = Instant.ofEpochMilli(ms).atZone(ZoneId.systemD
     .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
 
 @Composable
-internal fun PermissionPanel(dao: BetalockerDao, access: BridgeAccess, editable: Boolean, refresh: () -> Unit) {
+internal fun PermissionPanel(dao: BetalockerDao, access: BridgeAccess, section: BridgeSection, editable: Boolean, refresh: () -> Unit) {
     val pair = access.pair
     val device = UUID.fromString(pair.substringBefore(':'))
     var selection by remember(pair) { mutableStateOf<BusinessScope?>(null) }
     var mode by remember(pair) { mutableStateOf(AccessMode.Ask) }
     var term by remember(pair) { mutableStateOf(GrantTerm.Once) }
-    var history by remember(pair) { mutableStateOf(false) }
+    var history by remember(pair) { mutableStateOf(section == BridgeSection.History) }
     val calls = dao.recentBusinessCalls(pair)
     val paused = access.paused()
+    if (section != BridgeSection.History) {
     Text("仅本设备 · 配对 ${pair.takeLast(8)}。仅本次在一次决定（含整批或拒绝）后用完。重新配对须重新授权。")
-    Text("自动授权在已启用的同步中生效，可能在后台共享所选数据或更改本机记录。每次确认需在此页领取。")
+    Text("自动授权在已启用的同步中生效，可能在后台共享所选数据或更改本机记录。每次确认将进入操作记录，需本人核对。")
     TextButton(onClick = { access.pause(!paused); refresh() }) { Text(if (paused) "恢复自动执行" else "暂停全部自动执行") }
     TextButton(onClick = { dao.revokeBusiness(pair); selection = null; refresh() }) { Text("撤销全部业务授权") }
-    BusinessScope.entries.forEach { capability ->
+    BusinessScope.entries.filter(section::includes).forEach { capability ->
         val grant = access.grant(capability)
         val available = grant?.permits(pair, capability, System.currentTimeMillis(), false, paused) == true
         val label = when {
@@ -89,11 +90,13 @@ internal fun PermissionPanel(dao: BetalockerDao, access: BridgeAccess, editable:
             }
         }
     }
+    }
+    if (section != BridgeSection.History) return
     TextButton(onClick = { history = !history }) { Text("执行历史 · 最近 50 项") }
     if (history) calls.forEach { item ->
         val scope = BusinessScope.entries.find { it.name == item.scope }?.label ?: "未知操作"
         val op = item.id.removePrefix("call:")
-        Text("${localTime(item.issued)} · $scope · ${item.result}\n$op")
+        Text("${localTime(item.issued)} · $scope · ${businessResult(item.result)}\n$op")
         val receipt = dao.businessReceipt(op)
         receipt?.let {
             Text((it.reason ?: it.outcome.orEmpty()) + if (it.deliveredAt == null) " · 待回执" else " · 已回执")

@@ -26,6 +26,11 @@ private const val LeaseKey = "lease"
 internal object BridgePlatformScheduler {
     private val workLock = Mutex()
 
+    fun status(context: Context): String? = runCatching {
+        WorkManager.getInstance(context).getWorkInfosForUniqueWork(WorkName)
+            .get(2, TimeUnit.SECONDS).firstOrNull { !it.state.isFinished }?.state?.name ?: "STOPPED"
+    }.getOrNull()
+
     suspend fun reconcile(context: Context, job: () -> BridgeScheduledJob?) = workLock.withLock {
         val manager = WorkManager.getInstance(context)
         val current = job()

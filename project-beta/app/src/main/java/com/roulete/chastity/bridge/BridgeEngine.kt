@@ -13,6 +13,7 @@ internal data class BridgeView(
     val receipt: BridgeAck? = null, val remoteOperation: BridgeOperationStatus? = null,
     val issue: BridgeIssue? = null, val background: BridgeBackgroundState,
     val settings: BridgeSyncSettings, val stats: BridgeSyncStats, val retryAt: Instant?,
+    val run: BridgeRun = BridgeRun(), val generation: String = "",
 )
 
 internal enum class BridgeBackgroundResult { Completed, Retry, Stopped }
@@ -145,11 +146,24 @@ internal class BridgeEngine(
         val start = System.nanoTime()
         var issue: BridgeIssue? = null
         try {
-            synchronize(lease, permitted)
-            if (business != null && ledger.enabled() && ledger.state().origin?.value == BridgeSandboxOrigin) {
+            // The simulator page preference controls only the optional page poll. A validated
+            // service lease, scheduled worker or explicit sync is already an intake trigger.
+            val software = business?.takeIf { ledger.state().origin?.value == BridgeSandboxOrigin }
+            val simulatorIssue = try {
+                synchronize(lease, permitted)
+                null
+            } catch (problem: BridgeException) {
+                if (software == null || problem.issue !in setOf(BridgeIssue.Temporary, BridgeIssue.Conflict)) throw problem
+                problem.issue
+            }
+            if (software != null) {
                 val job = currentCoroutineContext()[kotlinx.coroutines.Job]
                 val valid = { job?.isActive != false && permitted() && (lease == null || ledger.background().lease == lease) }
-                if (valid()) businessExchangeLocked(business, true, true, valid)
+                if (valid()) businessExchangeLocked(software, true, true, valid)
+            }
+            if (simulatorIssue != null) {
+                ledger.businessStatus(ledger.runStatus().businessStatus.substringBefore(" · 模拟") + " · 模拟队列异常")
+                throw BridgeException(BridgeIssue.Temporary)
             }
         } catch (failure: BridgeException) {
             issue = failure.issue
@@ -161,6 +175,7 @@ internal class BridgeEngine(
             issue = BridgeIssue.Storage
             throw failure
         } finally {
+            ledger.finished(now(), issue)
             ledger.recordSync(issue, (System.nanoTime() - start) / 1_000_000, meter?.drain() ?: BridgeTraffic())
         }
     }
@@ -191,12 +206,13 @@ internal class BridgeEngine(
         serial.withLock { businessExchangeLocked(client, false, claim, allowed) }
 
     private suspend fun businessExchangeLocked(client: BridgeBusiness, auto: Boolean, claim: Boolean,
-        allowed: () -> Boolean): BridgeDraftRequest? = sandboxAction(allowed) { auth, device ->
+        allowed: () -> Boolean): BridgeDraftRequest? = sandboxAction(allowed, false) { auth, device ->
         val generation = ledger.businessPair()
-        val gate = { allowed() && foreground() && ledger.enabled() && !ledger.repairRequired() &&
+        val gate = { allowed() && foreground() && !ledger.repairRequired() &&
             auth.expires > now() && ledger.businessPair() == generation }
         val transport = peer as? BridgeSandboxDraftPeer ?: throw BridgeException(BridgeIssue.Protocol)
-        client.exchange(device, generation, auto, claim, gate, claimNext = { grants ->
+        var contacted = false
+        val pending = client.exchange(device, generation, auto, claim, gate, claimNext = { grants, held ->
             outbound(gate) {
                 transport.claimSandboxDraft(auth, device, true, BusinessScope.Complete in grants,
                     BusinessScope.PointsWrite in grants, BusinessScope.TimerWrite in grants, BusinessScope.TasksRead in grants,
@@ -205,11 +221,19 @@ internal class BridgeEngine(
                         if (BusinessScope.NewDraft in grants) add("create_task_draft")
                         if (BusinessScope.EditDraft in grants) add("update_task_draft")
                         if (BusinessScope.ArchiveDraft in grants) add("archive_task_draft")
-                    })
+                    }, held).also { operation ->
+                        contacted = true
+                        ledger.checkedBusiness(now(), operation != null, if (operation == null) "业务队列已检查" else "已领取业务")
+                    }
             }
         }, send = { receipt, maySend ->
             outbound({ gate() && maySend() }) { transport.acknowledgeSandboxDraft(auth, receipt) }
+            contacted = true
+            ledger.checkedBusiness(now(), true, "业务回执已送达")
         })
+        if (pending != null) ledger.businessStatus("业务等待本人确认")
+        else if (!contacted && claim) ledger.businessStatus("业务未领取 · 请检查授权、暂停或单次占用")
+        pending
     }
 
     suspend fun claimSandboxDraft(
@@ -251,20 +275,21 @@ internal class BridgeEngine(
         permitted: () -> Boolean,
         commit: suspend (BridgeDraftRequest, () -> Boolean) -> BridgeDraftResult,
     ): BridgeDraftResult = serial.withLock {
-        sandboxAction(permitted) { auth, device ->
+        sandboxAction(permitted, draft.ticket == null) { auth, device ->
             if (draft.sandbox?.device != device || !draft.validPayload()) throw BridgeException(BridgeIssue.Protocol)
-            commit(draft) { permitted() && foreground() && ledger.enabled() && auth.expires > now() &&
+            commit(draft) { permitted() && foreground() && (draft.ticket != null || ledger.enabled()) && auth.expires > now() &&
                 !ledger.repairRequired() && (draft.ticket == null || draft.ticket.pair == ledger.businessPair()) }
         }
     }
 
     private suspend fun <T> sandboxAction(
         permitted: () -> Boolean,
+        requirePageOptIn: Boolean = true,
         action: suspend (BridgePairing, UUID) -> T,
     ): T {
         val auth = grant()
         if (!permitted()) throw BridgeException(BridgeIssue.Foreground)
-        if (!ledger.enabled()) throw BridgeException(BridgeIssue.Disabled)
+        if (requirePageOptIn && !ledger.enabled()) throw BridgeException(BridgeIssue.Disabled)
         if (auth.origin.value != BridgeSandboxOrigin) throw BridgeException(BridgeIssue.OriginPinned)
         return try {
             action(auth, ledger.state().id)
@@ -381,12 +406,12 @@ internal class BridgeEngine(
     private fun viewCurrent(issue: BridgeIssue? = null): BridgeView {
         val pairing = try { vault.read() } catch (failure: BridgeException) {
             return BridgeView(ledger.state(), false, null, false, ledger.pendingCount(), ledger.last(), issue = failure.issue,
-                background = ledger.background(), settings = ledger.settings(), stats = ledger.stats(), retryAt = ledger.retryAt())
+                background = ledger.background(), settings = ledger.settings(), stats = ledger.stats(), retryAt = ledger.retryAt(), run = ledger.runStatus(), generation = ledger.businessPair())
         }
         val repair = pairing != null && ledger.repairRequired()
         return BridgeView(ledger.state(), pairing != null, pairing?.expires, ledger.enabled() && !repair, ledger.pendingCount(),
             ledger.last(), observed, receipt, remoteOperation, issue ?: if (repair) BridgeIssue.Authorization else null,
-            ledger.background(), ledger.settings(), ledger.stats(), ledger.retryAt())
+            ledger.background(), ledger.settings(), ledger.stats(), ledger.retryAt(), ledger.runStatus(), ledger.businessPair())
     }
 
     private suspend inline fun runAction(action: () -> Unit): BridgeView {

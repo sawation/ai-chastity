@@ -3812,8 +3812,8 @@ private fun SettingsScreen(
         }
         if (BuildConfig.DEBUG) item {
             SettingsRow(
-                title = "Bridge 模拟同步",
-                subtitle = "独立模拟点数与同步模式。",
+                title = "ProjectBeta Bridge",
+                subtitle = "同步、业务授权与操作记录",
                 trailing = { TextButton(onClick = { showBridgeSimulator = true }) { Text("打开") } },
             )
         }

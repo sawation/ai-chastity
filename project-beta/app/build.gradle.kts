@@ -18,7 +18,7 @@ android {
         applicationId = "com.roulete.chastity"
         minSdk = 26
         targetSdk = 35
-        versionCode = if (bridgeSoftwareOnly.get()) 16 else 14
+        versionCode = if (bridgeSoftwareOnly.get()) 17 else 14
         versionName = "0.1.3"
         manifestPlaceholders["launcherLabel"] = "@string/app_name"
         buildConfigField("boolean", "ENABLE_DEBUG_TOOLS", "false")

@@ -40,10 +40,11 @@ private const val Stop = "bridge.stop"
 private const val Once = "bridge.once"
 private const val Lease = "bridge.lease"
 private val liveSession = AtomicReference<UUID?>(null)
+private val running = AtomicReference<UUID?>(null)
 private val serviceOwner = AtomicReference<UUID?>(null)
 
 internal object BridgeLiveSession {
-    fun isRunning(lease: UUID?) = lease != null && liveSession.get() == lease
+    fun isRunning(lease: UUID?) = lease != null && liveSession.get() == lease && running.get() == lease
 
     fun canNotify(context: Context): Boolean {
         if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
@@ -86,7 +87,7 @@ internal class BridgeForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val lease = intent?.getStringExtra(Lease)?.let { runCatching { UUID.fromString(it) }.getOrNull() }
         if (intent?.action == Start && lease != null && serviceOwner.get() == lease && session == null) session = lease
-        if (!BridgeLiveSession.isRunning(lease)) {
+        if (lease == null || liveSession.get() != lease) {
             if (session == null || session == lease) stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -98,9 +99,10 @@ internal class BridgeForegroundService : Service() {
                 started = true
                 try {
                     val manager = getSystemService(NotificationManager::class.java)
-                    manager.createNotificationChannel(NotificationChannel(SyncChannel, "Bridge 模拟同步", NotificationManager.IMPORTANCE_LOW))
+                    manager.createNotificationChannel(NotificationChannel(SyncChannel, "Bridge 全局同步", NotificationManager.IMPORTANCE_LOW))
                     check(BridgeLiveSession.canNotify(this))
                     ServiceCompat.startForeground(this, NotificationId, notification(owner, "正在连接…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                    running.set(owner)
                     scope.launch { runLoop(owner) }
                 } catch (_: Exception) {
                     finish(owner)
@@ -128,6 +130,8 @@ internal class BridgeForegroundService : Service() {
                 val timing = BridgeLiveTiming()
                 var failures = 0
                 var previousVersion = ledger.state().version
+                var lastBusiness = ledger.runStatus().lastActivity
+                ledger.cadence(settings.seconds.toLong())
                 var displayed: String? = null
                 while (scope.isActive && allowed()) {
                     val online = isOnline()
@@ -140,16 +144,21 @@ internal class BridgeForegroundService : Service() {
                         failures = if (result == BridgeBackgroundResult.Retry) (failures + 1).coerceAtMost(5) else 0
                         val version = ledger.state().version
                         val finished = SystemClock.elapsedRealtime()
-                        if (version != previousVersion || requested) activeAt = finished
+                        val activity = ledger.runStatus().lastActivity
+                        if (version != previousVersion || requested || activity != lastBusiness) activeAt = finished
+                        lastBusiness = activity
                         previousVersion = version
                         val battery = getSystemService(BatteryManager::class.java)
                             .getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).takeIf { it in 0..100 }
                         val powerSaver = getSystemService(PowerManager::class.java).isPowerSaveMode
-                        timing.due = finished + settings.delaySeconds((finished - activeAt) / 1000, battery, powerSaver, failures) * 1000
+                        val actual = settings.delaySeconds((finished - activeAt) / 1000, battery, powerSaver, failures)
+                        ledger.cadence(actual)
+                        timing.due = finished + actual * 1000
                     }
                     val background = ledger.background()
                     val connection = if (!online) "离线，等待重连" else background.lastIssue?.label ?: "联网"
-                    val line = "${settings.mode.label} · $connection · 最近 ${background.lastAttempt ?: "尚未同步"}"
+                    val run = ledger.runStatus()
+                    val line = "${settings.mode.label} · $connection · ${run.seconds} 秒 · ${run.businessStatus} · 最近 ${background.lastAttempt ?: "尚未同步"}"
                     if (displayed != line && allowed()) {
                         getSystemService(NotificationManager::class.java).notify(NotificationId, notification(lease, line))
                         displayed = line
@@ -162,7 +171,9 @@ internal class BridgeForegroundService : Service() {
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            // The user can restart from the visible settings page after a system or storage failure.
+            runCatching { AndroidBridgeSql(directory).use { db ->
+                BridgeLedger(db).apply { initialize(); finished(Instant.now(), BridgeIssue.Storage); disableBackground(lease) }
+            } }
         } finally {
             finish(lease)
         }
@@ -180,7 +191,7 @@ internal class BridgeForegroundService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return NotificationCompat.Builder(this, SyncChannel)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("ProjectBeta Bridge · 模拟同步")
+            .setContentTitle("ProjectBeta Bridge · 全局同步")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setOnlyAlertOnce(true)
@@ -203,6 +214,7 @@ internal class BridgeForegroundService : Service() {
     override fun onDestroy() {
         session?.let {
             liveSession.compareAndSet(it, null)
+            running.compareAndSet(it, null)
             serviceOwner.compareAndSet(it, null)
         }
         scope.cancel()

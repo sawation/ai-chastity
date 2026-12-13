@@ -9,6 +9,13 @@ internal data class BridgeBackgroundState(
     val lastIssue: BridgeIssue?,
 )
 
+internal data class BridgeRun(
+    val checked: Instant? = null, val lastActivity: Instant? = null,
+    val success: Instant? = null, val failure: Instant? = null,
+    val lastError: BridgeIssue? = null, val seconds: Long? = null,
+    val businessStatus: String = "尚未同步业务",
+)
+
 internal interface BridgeSql {
     fun <T> transaction(block: () -> T): T
     fun execute(sql: String, vararg args: Any?)
@@ -55,6 +62,9 @@ internal class BridgeLedger(private val db: BridgeSql) {
             CREATE TABLE IF NOT EXISTS sync_stats (result TEXT PRIMARY KEY, attempts INTEGER NOT NULL,
                 elapsed_ms INTEGER NOT NULL, http_calls INTEGER NOT NULL, body_bytes INTEGER NOT NULL)
         """.trimIndent())
+        db.execute("""CREATE TABLE IF NOT EXISTS business_run (id INTEGER PRIMARY KEY, checked TEXT, activity TEXT,
+            success TEXT, failure TEXT, error TEXT, seconds INTEGER, status TEXT)""")
+        db.execute("INSERT OR IGNORE INTO business_run(id) VALUES(1)")
         db.execute("CREATE TABLE IF NOT EXISTS business_pair (id INTEGER PRIMARY KEY, generation TEXT NOT NULL)")
         db.execute("INSERT OR IGNORE INTO business_pair VALUES (1,'legacy')")
         if (db.query("SELECT singleton FROM simulator WHERE singleton=1").isEmpty()) {
@@ -168,9 +178,29 @@ internal class BridgeLedger(private val db: BridgeSql) {
             if (stop) null else lease.toString(), now.toString(), issue?.name, lease.toString())
     }
 
+    fun runStatus(): BridgeRun {
+        val row = db.query("SELECT checked,activity,success,failure,error,seconds,status FROM business_run WHERE id=1").single()
+        return BridgeRun(row[0]?.let(Instant::parse), row[1]?.let(Instant::parse), row[2]?.let(Instant::parse),
+            row[3]?.let(Instant::parse), row[4]?.let(BridgeIssue::valueOf), row[5]?.toLong(), row[6] ?: "尚未同步业务")
+    }
+
+    fun cadence(seconds: Long?) = db.execute("UPDATE business_run SET seconds=? WHERE id=1",seconds)
+
+    fun checkedBusiness(at: Instant, activity: Boolean, status: String) = db.execute(
+        "UPDATE business_run SET checked=?,activity=COALESCE(?,activity),status=? WHERE id=1",
+        at.toString(),at.toString().takeIf { activity },status)
+
+    fun businessStatus(status: String) = db.execute("UPDATE business_run SET status=? WHERE id=1",status)
+
+    fun finished(at: Instant, issue: BridgeIssue?) {
+        if (issue == null) db.execute("UPDATE business_run SET success=? WHERE id=1",at.toString())
+        else db.execute("UPDATE business_run SET failure=?,error=? WHERE id=1",at.toString(),issue.name)
+    }
+
     fun businessPair() = state().id.toString() + ":" + db.query("SELECT generation FROM business_pair WHERE id=1").single().single()!!
 
     fun bind(origin: BridgeOrigin) = db.transaction {
+        db.execute("INSERT OR REPLACE INTO business_run(id) VALUES(1)")
         db.execute("UPDATE business_pair SET generation=? WHERE id=1", UUID.randomUUID().toString())
         ensureOrigin(origin)
         disableBackground()

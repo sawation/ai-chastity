@@ -148,6 +148,13 @@ interface BetalockerDao {
     @Query("SELECT * FROM bridge_access WHERE id=:id")
     fun businessRow(id: String): BridgeAccessRow?
 
+    @Query("SELECT * FROM bridge_access WHERE pairing=:pair AND id LIKE 'inbox:%' ORDER BY issued")
+    fun businessInbox(pair: String): List<BridgeAccessRow>
+
+    @Query("DELETE FROM bridge_access WHERE id=:id AND id LIKE 'inbox:%'")
+    fun removeInbox(id: String)
+
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun saveBusinessRow(row: BridgeAccessRow)
 

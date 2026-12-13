@@ -475,3 +475,25 @@ test("draft capability isolation and proposed rewards cannot mint arbitrary poin
     assert.equal((await (await old.mobile("claim",{draft_actions:["create_task_draft"]})).json()).operation.type,"create_task_draft");
     old.sqlite.close();
 });
+
+test("v17 parks a durable confirmation, recovers a lost claim and preserves v16 serialization", async () => {
+    const f = fixture();
+    const first = await f.tool("create",f.make);
+    assert.equal((await (await f.mobile("claim",{})).json()).operation.operation_id,first.operation_id);
+    f.advance(10);
+    const next = await callSandboxTaskDraftTool("sandbox_get_points",
+        {namespace,device_id:device,idempotency_key:wrongDevice},
+        {db:f.db,clock:()=>fixed+10,owner:"fixture-owner",canTargetDevice:async()=>true});
+    const capabilities = {draft_actions:[],software_wallet_read:1};
+    const claim = async args => (await (await f.mobile("claim",args)).json()).operation;
+    assert.equal(await claim(capabilities),null);
+    const modern = {...capabilities,held_operation_ids:[first.operation_id]};
+    assert.equal((await claim(modern)).operation_id,next.operation_id);
+    assert.equal((await claim(modern)).operation_id,next.operation_id);
+    assert.equal((await f.mobile("claim",{held_operation_ids:["not-an-id"]})).status,400);
+    assert.equal((await f.mobile("claim",{held_operation_ids:Array(65).fill(key)})).status,400);
+    assert.equal((await f.tool("get",{namespace,operation_id:first.operation_id})).status,"processing");
+    assert.equal((await f.mobile("receipt",{operation_id:first.operation_id,idempotency_key:key,
+        recorded_at:new Date(fixed+10).toISOString(),status:"rejected",reason:"declined_on_device"})).status,200);
+    f.sqlite.close();
+});
