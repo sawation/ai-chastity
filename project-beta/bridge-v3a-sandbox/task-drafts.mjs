@@ -528,9 +528,13 @@ function matchesCompletion(saved, incoming) {
     const original = JSON.parse(saved), retry = JSON.parse(incoming);
     const newer = retry.batch ?? [retry];
     (original.batch ?? [original]).forEach((item, index) => {
-        if (!Object.hasOwn(newer[index] ?? {}, "title")) delete item.title;
+        const next = newer[index];
+        if (next && (!Object.hasOwn(item, "title") || !Object.hasOwn(next, "title"))) {
+            delete item.title;
+            delete next.title;
+        }
     });
-    return JSON.stringify(original) === incoming;
+    return JSON.stringify(original) === JSON.stringify(retry);
 }
 
 function completionExtras(item, fields, reason, earned) {

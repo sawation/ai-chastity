@@ -80,9 +80,14 @@ internal class BridgeAccess(private val dao: BetalockerDao, val pair: String) {
         val active = grant(scope) ?: return false
         if (active.nonce != ticket.grant || !active.permits(pair, scope, now, ticket.automatic, paused())) return false
         val previous = dao.businessRow("call:$id")
-        if (previous != null && (previous.result != "Waiting" && !(request.softwareCompletion && previous.result == "Executing") || previous.pairing != pair || previous.scope != scope.name ||
-                (!request.decline && previous.nonce != ticket.grant))) return false
-        if (ticket.automatic && request.softwareCompletion && previous?.result == "Waiting") return false
+        if (previous != null) {
+            if (previous.pairing != pair || previous.scope != scope.name || previous.nonce != ticket.grant) return false
+            when (previous.result) {
+                "Waiting" -> if (ticket.automatic && request.softwareCompletion) return false
+                "Executing" -> if (!request.softwareCompletion) return false
+                else -> return false
+            }
+        }
         if (ticket.automatic && (request.decline || request.issuedAt.toEpochMilli() < active.issued)) return false
         if (request.shareCompletionBalances) {
             val read = grant(BusinessScope.PointsRead) ?: return false
@@ -179,9 +184,18 @@ internal class BridgeAccess(private val dao: BetalockerDao, val pair: String) {
         if (receipt.requestDigest?.startsWith("batch:") != true || receipt.outcome != "applied") return true
         return runCatching {
             val items = checkNotNull(receipt.completionReport()).items()
-            items.size in 1..8 && items.all {
-                it.getString("status") == "failed" || it.getString("status") == "applied" &&
-                    dao.verifiedBridgeAward(it.getString("ledger_id"), device, it.getInt("earned_points"))
+            val seen = mutableSetOf<String>()
+            items.size in 1..8 && items.all { item ->
+                if (item.getString("status") == "failed") return@all true
+                val id = item.getString("ledger_id")
+                val child = dao.businessReceipt(id) ?: return@all false
+                val evidence = child.completionReport() ?: return@all false
+                item.getString("status") == "applied" && seen.add(id) &&
+                    child.recordedAt == receipt.recordedAt && child.issuedAt == receipt.issuedAt &&
+                    child.expiresAt == receipt.expiresAt && evidence.getString("ledger_id") == id &&
+                    evidence.getString("task_ref") == item.getString("task_ref") &&
+                    evidence.getInt("revision") == item.getInt("revision") && evidence.getBoolean("completed") &&
+                    dao.verifiedBridgeAward(id, device, item.getInt("earned_points"))
             }
         }.getOrDefault(false)
     }

@@ -28,6 +28,20 @@ internal fun DailyTask.isOrdinarySoftwareRewardCandidate(): Boolean =
         validationStatus == MissionValidationStatus.Validated && difficulty?.tokens == rewardTokens &&
         bridgeRevision < Int.MAX_VALUE && (bridgeSchedule != "once" || rewardClaimedDay == null)
 
+// Before the first foreground resume, use the same day projection for reads,
+// confirmation previews and settlement. Never introduce a task missing from Room.
+internal fun List<DailyTask>.ordinaryForDay(lastResetDay: String?, day: String): List<DailyTask> {
+    val eligible = filter { it.isOriginalSoftwareTask() }
+    if (lastResetDay == null || lastResetDay >= day) return eligible
+    val reset = AppState(tasks = eligible, lastResetDay = lastResetDay)
+        .withDailyReset(legacyTimerEffects = false, today = day).tasks.associateBy { it.id }
+    return eligible.mapNotNull { old ->
+        val current = reset[old.id] ?: return@mapNotNull null
+        if (!current.isOriginalSoftwareTask()) return@mapNotNull null
+        current.copy(bridgeRevision = old.bridgeRevision)
+    }
+}
+
 internal data class BridgeTaskCompletionTarget(val reference: String, val expectedRevision: Int) {
     fun valid() = reference.matches(Regex("[a-f0-9]{64}")) && expectedRevision in 0 until Int.MAX_VALUE
 
@@ -126,11 +140,7 @@ internal class BridgeSoftwareSettlementWriter(
         val visible = selected?.takeIf { it.isOriginalSoftwareTask() &&
             (target == null || it.bridgeTaskReference(pairedDevice) == target.reference) }
         val daily = visible != null && visible.bridgeSchedule != "once" && request.ticket != null
-        val rollover = daily && before != null && before.lastResetDay < day
-        val candidate = if (rollover) {
-            AppState(tasks = listOf(visible), lastResetDay = checkNotNull(before).lastResetDay)
-                .withDailyReset(legacyTimerEffects = false, today = day).tasks.singleOrNull { it.id == visible.id }
-        } else visible
+        val candidate = if (daily) listOf(visible).ordinaryForDay(before?.lastResetDay, day).singleOrNull() else visible
         val reason = when {
             now >= request.expiresAt -> "expired"
             request.decline -> "declined_on_device"

@@ -78,9 +78,9 @@ internal fun TaskLabelDialog(
             TextButton(enabled = valid, onClick = { applyLabel("") }) { Text("设为未分类") }
             value.choices.forEach { item ->
                 val index = value.custom.indexOf(item)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(enabled = valid, modifier = Modifier.weight(1f), onClick = { applyLabel(item.id) }) { Text(item.name) }
-                    if (index >= 0) {
+                TextButton(enabled = valid, onClick = { applyLabel(item.id) }) { Text(item.name) }
+                if (index >= 0) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(enabled = index > 0, onClick = { commit { value.move(index,-1) } }) { Text("↑") }
                         TextButton(enabled = index < value.custom.lastIndex, onClick = { commit { value.move(index,1) } }) { Text("↓") }
                         TextButton(onClick = { edit = item.id; input = item.name; remove = null }) { Text("编辑") }

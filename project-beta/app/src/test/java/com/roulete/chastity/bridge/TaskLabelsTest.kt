@@ -55,7 +55,7 @@ class TaskLabelsTest {
         val reset = AppState(tasks=tasks,lastResetDay=today).withDailyReset(false,tomorrow)
         daily.forEach { task ->
             assertEquals("未分类",value.label(task,today))
-            assertEquals("运动",inherit.label(task.copy(title="改名"),today))
+            assertEquals("运动",inherit.label(task.copy(title="改名",missionSource=MissionSource.Custom),today))
             val next = reset.tasks.single { it.id == task.id }
             assertEquals("运动",value.label(next,tomorrow))
             assertEquals(task.taskExclusion(),next.taskExclusion())
@@ -71,7 +71,13 @@ class TaskLabelsTest {
             .move(1,-1).name(id,"新的类别")
         assertEquals(id,changed.custom.first().id)
         assertTrue(tasks.all { changed.label(it,today) == "新的类别" })
-        val removed = TaskLabels.decode(changed.delete(id).encode())
+        val dir = folder.newFolder()
+        val store = TaskLabelStore(dir)
+        val original = store.open(tasks,today)
+        store.save(original,changed)
+        assertEquals(changed, TaskLabelStore(dir).open(tasks,tomorrow))
+        store.save(changed,changed.delete(id))
+        val removed = TaskLabelStore(dir).open(tasks,tomorrow)
         assertTrue(tasks.all { removed.label(it,today) == "未分类" })
         assertTrue(daily.all { removed.label(it,tomorrow) == "未分类" })
         assertFalse(removed.encode().contains(id))

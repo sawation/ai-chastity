@@ -20,8 +20,12 @@ class BridgeAccessTest {
     private val now = System.currentTimeMillis() - 500
     private val scope = BusinessScope.TasksRead
     private val data = mutableMapOf<String, BridgeAccessRow>()
+    private val children = mutableMapOf<String, BridgeDraftReceipt>()
+    private val ledger = mutableMapOf<String,Int>()
     private val dao = Proxy.newProxyInstance(BetalockerDao::class.java.classLoader, arrayOf(BetalockerDao::class.java)) { _, method, args ->
         when (method.name) {
+            "businessReceipt" -> children[args[0]]
+            "verifiedBridgeAward" -> args[1] == device.toString() && ledger[args[0]] == args[2]
             "businessInbox" -> data.values.filter { it.id.startsWith("inbox:") && it.pairing == args[0] }
             "removeInbox" -> { data.remove(args[0]); null }
             "pendingBridgeDraftReceipts" -> emptyList<BridgeDraftReceipt>()
@@ -256,6 +260,52 @@ class BridgeAccessTest {
         access.record(fresh,ticket.copy(grant=once.nonce),"Declined")
         assertEquals("已用完",reopened.configuration(BusinessScope.Complete,now).label)
         assertFalse(BusinessScope.Complete in reopened.active(false))
+    }
+
+    @Test fun v18BatchReplayNeedsOriginalChildAndLedgerWithoutRegeneratingAnyAward() {
+        val access = BridgeAccess(dao,pair)
+        val id = UUID.randomUUID().toString()
+        val reference = "b".repeat(64)
+        val child = org.json.JSONObject().put("ledger_id",id).put("task_ref",reference)
+            .put("revision",4).put("completed",true)
+        val saved = BridgeDraftReceipt(id,"key","","","start","end",now,device.toString(),deliveredAt=now,
+            outcome="applied",earnedPoints=5,taskReportJson=child.toString())
+        val items = org.json.JSONArray().put(child.put("expected_task_revision",3).put("status","applied")
+            .put("earned_points",5)).put(org.json.JSONObject().put("status","failed").put("reason","task_unavailable"))
+        val parent = BridgeDraftReceipt("batch-op","key2","","","start","end",now,device.toString(),
+            requestDigest="batch:synthetic",outcome="applied",taskReportJson=org.json.JSONObject().put("batch",items).toString())
+        assertFalse(access.ledgerMatches(parent))
+        children[id] = saved
+        assertFalse(access.ledgerMatches(parent))
+        ledger[id] = 5
+        assertTrue(BridgeAccess(dao,pair).ledgerMatches(parent))
+        assertFalse(access.ledgerMatches(parent.copy(recordedAt=now+1)))
+        children[id] = saved.copy(taskReportJson=child.put("task_ref","c".repeat(64)).toString())
+        assertFalse(access.ledgerMatches(parent))
+        assertEquals(mapOf(id to 5),ledger)
+    }
+
+    @Test fun onceAutomaticCompletionGrantCannotRepeatAndRevocationBlocksCommit() {
+        val scope = BusinessScope.Complete
+        val access = BridgeAccess(dao,pair)
+        val grant = accessGrant(pair,scope,AccessMode.Auto,GrantTerm.Once,now)
+        dao.saveBusinessRow(grant)
+        val ticket = BusinessTicket(pair,grant.nonce,true)
+        val command = input.copy(softwareCompletion=true,taskManagement=null,
+            batch=listOf(BridgeTaskCompletionTarget("a".repeat(64),0)))
+        assertTrue(access.accepts(command,ticket,now))
+        dao.saveBusinessRow(grant.copy(id="call:${command.operationId}",result="Executing"))
+        assertTrue(access.accepts(command,ticket,now))
+        dao.saveBusinessRow(accessGrant(pair,scope,AccessMode.Deny,GrantTerm.Once,now))
+        assertFalse(access.accepts(command,ticket,now))
+        val replacement = accessGrant(pair,scope,AccessMode.Auto,GrantTerm.Once,now)
+        dao.saveBusinessRow(replacement)
+        val newTicket = ticket.copy(grant=replacement.nonce)
+        assertFalse(access.accepts(command,newTicket,now))
+        val fresh = command.copy(operationId=UUID.randomUUID())
+        assertTrue(access.accepts(fresh,newTicket,now))
+        access.record(fresh,newTicket,"Partial")
+        assertFalse(BridgeAccess(dao,pair).accepts(fresh.copy(operationId=UUID.randomUUID()),newTicket,now))
     }
 
     @Test fun diagnosisMatchesSharedTaskSelectionWithoutExposingTaskText() {

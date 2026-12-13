@@ -90,7 +90,7 @@ internal abstract class BusinessQueue : BridgeBusiness {
                     held += receipt.operationId
                     continue
                 }
-                val outgoing = access.withPermittedTitles(receipt)
+                val outgoing = if (access.deliverable(receipt, background)) access.withPermittedTitles(receipt) else receipt
                 val canSend = { access.deliverable(receipt, background) &&
                     (outgoing === receipt || access.withPermittedTitles(receipt) == outgoing) }
                 if (!canSend()) {
@@ -115,6 +115,7 @@ internal abstract class BusinessQueue : BridgeBusiness {
         }
         if (scopes.isEmpty()) return null
         val request = claimNext(scopes.keys, held.toList().takeLast(64)) ?: return null
+        if (request.operationId.toString() in held) return null
         if (request.issuedAt.toEpochMilli() > time() || request.expiresAt.toEpochMilli() <= time())
             throw BridgeException(BridgeIssue.ExpiredOperation)
         if (!gate()) return null
@@ -209,7 +210,7 @@ internal class AndroidBridgeBusiness(private val context: Context) : BusinessQue
                 }) return@Callable denied
                 input.selectOrdinaryTarget(tasks,device).copy(
                     approvedTaskRead = input.taskManagement?.takeIf { it.action.readsText }?.let {
-                        softwareTaskReadStamp(softwareTaskReadPreview(tasks, it, device), device)
+                        softwareTaskReadStamp(softwareTaskReadPreview(tasks.ordinaryForDay(meta.lastResetDay,day.toString()), it, device), device)
                     },
                     approvedStateRead = input.stateRead?.let {
                         BridgeSoftwareStateReader(RoomBridgeSoftwareSettlementRows(db)).preview(it, device, input.pointReceiptCursor)?.toString()
@@ -224,7 +225,7 @@ internal class AndroidBridgeBusiness(private val context: Context) : BusinessQue
                 if (!permitted() || !available() || result.status == BridgeDraftStatus.Saved &&
                     (System.currentTimeMillis() >= request.expiresAt.toEpochMilli() || day != LocalDate.now()))
                     throw BridgeException(BridgeIssue.TaskConsent)
-                access.record(input, ticket, result.status.name)
+                access.record(input, ticket, result.callStatus())
                 if (!gate()) throw BridgeException(BridgeIssue.Disabled)
             }
             result

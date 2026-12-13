@@ -13,7 +13,8 @@ import org.json.JSONObject
 // Local organization only. Neither DailyTask nor a Bridge request contains these keys.
 // Daily rows reuse the same ID after reset. The business day separates their instances.
 internal data class TaskLabel(val id: String, val name: String)
-internal val DailyTask.seriesKey get() = "${missionSource.name}:$id"
+// Native edits can change the source to Custom. The missions primary key survives.
+internal val DailyTask.seriesKey get() = id
 internal fun DailyTask.instanceKey(day: String) =
     (if (ordinaryTaskSchedule() == "once") "once" else day) + ":" + seriesKey
 

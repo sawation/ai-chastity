@@ -78,3 +78,14 @@ internal class BridgeBatch(
             }, receipt, settlements = changes)
         }
 }
+
+internal fun BridgeDraftResult.callStatus(): String {
+    val batch = receipt?.completionReport()?.optJSONArray("batch")
+    if (status != BridgeDraftStatus.Saved || batch == null) return status.name
+    val successes = (0 until batch.length()).count { batch.getJSONObject(it).getString("status") == "applied" }
+    return when (successes) {
+        0 -> "NoAwards"
+        batch.length() -> status.name
+        else -> "Partial"
+    }
+}

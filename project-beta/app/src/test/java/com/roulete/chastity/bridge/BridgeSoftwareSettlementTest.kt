@@ -193,6 +193,11 @@ class BridgeSoftwareSettlementTest {
         val writer = BridgeSoftwareSettlementWriter(rows,{time},{day})
         assertEquals(5,writer.complete(next(0),rows.state){true}.receipt?.earnedPoints)
         val yesterday = next(1)
+        val stillSaved = rows.state.tasks.single()
+        val projected = rows.state.tasks.ordinaryForDay("2026-01-01","2026-01-02").single()
+        assertFalse(projected.completed)
+        assertEquals(1,projected.bridgeRevision)
+        assertTrue(stillSaved.completed)
         time = now.plusSeconds(120)
         assertEquals("cycle_changed",writer.complete(yesterday,rows.state){true}.receipt?.reason)
         assertEquals(5,writer.complete(next(1),rows.state){true}.receipt?.earnedPoints)
@@ -223,6 +228,7 @@ class BridgeSoftwareSettlementTest {
         rows.failParent = false
         val saved = writer.complete(batch, source) { true }
         assertEquals(2, saved.settlements.size)
+        assertEquals("Partial", saved.callStatus())
         assertEquals(22, rows.state.betaTokens)
         assertTrue(saved.receipt!!.taskReportJson!!.contains("task_unavailable"))
         assertEquals(1, rows.receipts.count { it.deliveredAt == null })

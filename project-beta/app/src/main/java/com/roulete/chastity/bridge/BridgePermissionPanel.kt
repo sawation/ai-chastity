@@ -91,13 +91,19 @@ internal fun PermissionPanel(dao: BetalockerDao, access: BridgeAccess, section: 
     }
     if (section != BridgeSection.History) return
     TextButton(onClick = { history = !history }) { Text("执行历史 · 最近 50 项") }
+    if (history) Text("旧请求按领取时的授权处理。待确认项不会因升级或新授权自动批准。记录与流水不能相互核实时，请勿重复提交。")
     if (history) calls.forEach { item ->
         val scope = BusinessScope.entries.find { it.name == item.scope }?.label ?: "未知操作"
         val op = item.id.removePrefix("call:")
         Text("${localTime(item.issued)} · $scope · ${businessResult(item.result)}\n$op")
         val receipt = dao.businessReceipt(op)
         receipt?.let {
-            Text((it.reason ?: it.outcome.orEmpty()) + if (it.deliveredAt == null) " · 待回执" else " · 已回执")
+            val delivery = when {
+                it.deliveredAt != null -> "已回执"
+                item.result == "NeedsCheck" -> "证据不完整 · 暂停回执"
+                else -> "回执待传"
+            }
+            Text(if (item.scope == BusinessScope.Complete.name) delivery else (it.reason ?: it.outcome.orEmpty()) + " · " + delivery)
             if (item.scope == BusinessScope.Complete.name) {
                 access.withPermittedTitles(it).completionReport()?.items()?.forEach { entry ->
                     val name = entry.optString("title").ifBlank { entry.optString("task_ref").take(10) }

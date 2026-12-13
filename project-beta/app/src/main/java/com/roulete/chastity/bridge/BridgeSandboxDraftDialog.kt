@@ -172,7 +172,9 @@ internal fun BridgeSandboxDraftDialog(
         if (allowPoints && allowed()) localBalance = readLocalBalance()
         if (allowTimer && allowed()) localTimer = readLocalTimer()
         val candidates = if (result?.softwareCompletion == true && allowed()) withContext(Dispatchers.IO) {
-            BetalockerDatabase.get(context).dao().getMissions().map { it.toDailyTask() }
+            val dao = BetalockerDatabase.get(context).dao()
+            dao.getOriginalCustomMissions().map { it.toDailyTask() }
+                .ordinaryForDay(dao.getMeta()?.lastResetDay, java.time.LocalDate.now().toString())
                 .filter { it.isOrdinarySoftwareRewardCandidate() &&
                     (result.completionTarget?.matches(it, checkNotNull(result.sandbox).device) != false) &&
                     (result.batch.isEmpty() || result.batch.any { target -> target.matches(it, checkNotNull(result.sandbox).device) }) }
@@ -180,8 +182,10 @@ internal fun BridgeSandboxDraftDialog(
         val taskChange = result?.taskManagement
         val pairedDevice = result?.sandbox?.device
         val tasks = if (taskChange != null && pairedDevice != null && allowed()) withContext(Dispatchers.IO) {
-            val local = BetalockerDatabase.get(context).dao().getOriginalCustomMissions().map { it.toDailyTask() }
-            if (taskChange.action.readsText) softwareTaskReadPreview(local, taskChange, pairedDevice)
+            val dao = BetalockerDatabase.get(context).dao()
+            val local = dao.getOriginalCustomMissions().map { it.toDailyTask() }
+            if (taskChange.action.readsText) softwareTaskReadPreview(
+                local.ordinaryForDay(dao.getMeta()?.lastResetDay,java.time.LocalDate.now().toString()), taskChange, pairedDevice)
             else local.filter { it.isOriginalSoftwareTask() && it.bridgeTaskReference(pairedDevice) == taskChange.reference }
         } else emptyList()
         val kind = result?.stateRead

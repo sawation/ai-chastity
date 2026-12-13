@@ -238,6 +238,7 @@ class BridgeV3aReleaseWireTest {
         val fixture = java.lang.reflect.Proxy.newProxyInstance(daoType.classLoader, arrayOf(daoType)) { _, method, args ->
             when (method.name) {
                 "getOriginalCustomMissions" -> rows.state.tasks.map { it.toEntity() }
+                "businessReceipt" -> rows.receipts(args[0] as String,"").singleOrNull()
                 "verifiedBridgeAward" -> rows.state.history.any { it.id == args[0] && it.pointsDelta == args[2] }
                 "businessInbox" -> records.values.filter { it.id.startsWith("inbox:") && it.pairing == args[0] }
                 "removeInbox" -> { records.remove(args[0]); null }

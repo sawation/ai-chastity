@@ -366,3 +366,39 @@ with TemporaryDirectory() as directory:
             "整理书桌", 0, "Validated", "Medium", 7, "once")
     db.close()
 print("Build 17 Room 20 synthetic daily, template, once, grant and pending records reopen without destructive migration.")
+
+# v18 -> v19 leaves Room v20 unchanged. Exercise the exact ledger proof query,
+# not a balance comparison. Use a disposable v18-shaped pending batch + child.
+award_sql = re.search(r'@Query\("""(SELECT EXISTS\(SELECT 1 FROM bridge_draft_receipts r JOIN token_transactions.*?)"""\)\s+fun verifiedBridgeAward', source, re.S)[1]
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "v18-outbox.db"
+    with sqlite3.connect(path) as db:
+        for stmt in current_sql:
+            db.execute(stmt)
+        db.execute("PRAGMA user_version=20")
+        db.execute("INSERT INTO bridge_access VALUES('grant:local:Complete','local','Complete','Auto',1,9223372036854775807,0,'fixture','')")
+        db.execute("INSERT INTO bridge_access VALUES('call:queued','local','Complete','Auto',2,9223372036854775807,0,'fixture','Waiting')")
+        db.execute("""INSERT INTO bridge_draft_receipts
+            (operationId,idempotencyKey,title,taskId,issuedAt,expiresAt,recordedAt,sandboxDevice,deliveredAt,
+             completionClaim,earnedPoints,outcome)
+            VALUES ('child','k1','','old-daily','start','end',100,'local',100,'cycle',5,'applied'),
+                   ('parent','k2','','','start','end',100,'local',NULL,NULL,NULL,'applied')""")
+        db.execute("INSERT INTO token_transactions VALUES ('child','fixture',5,'task',100)")
+    db.close()
+    with sqlite3.connect(path) as db:
+        def matches(id="child", device="local", points=5):
+            return db.execute(award_sql,dict(id=id,device=device,points=points)).fetchone()[0] == 1
+        assert matches() and not matches("parent") and not matches(device="another") and not matches(points=7)
+        assert db.execute(access_sql("businessRow"), dict(id="grant:local:Complete")).fetchone()[3] == "Auto"
+        assert db.execute(access_sql("businessRow"), dict(id="call:queued")).fetchone()[-1] == "Waiting"
+        for change in ["timestampMillis=99", "source='other'", "delta=7", "id='unrelated'"]:
+            db.execute("SAVEPOINT fixture")
+            db.execute(f"UPDATE token_transactions SET {change}")
+            assert not matches()
+            db.execute("ROLLBACK TO fixture")
+            db.execute("RELEASE fixture")
+        assert matches()
+        db.execute("DELETE FROM token_transactions")
+        assert not matches()
+    db.close()
+print("Build 18 -> 19 verified pending grant, prior decision and exact reward evidence after reopening Room 20.")

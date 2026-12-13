@@ -44,6 +44,8 @@ internal fun Instant.localLabel(): String =
 internal fun businessResult(value: String) = when (value) {
     "Waiting" -> "待确认"
     "Saved" -> "已处理"
+    "Partial" -> "部分成功 · 查看逐项结果"
+    "NoAwards" -> "未结算 · 查看逐项原因"
     "Declined" -> "已拒绝"
     "Revoked" -> "该请求的原授权已失效"
     "Executing" -> "执行中或中断 · 待核对"

@@ -118,11 +118,13 @@ internal class BridgeSoftwareTaskWriter(
         }
         val now = clock()
         if (now < request.issuedAt) return@transaction BridgeDraftResult(BridgeDraftStatus.Invalid)
-        val tasks = rows.originalCustomTasks().filter { it.isOriginalSoftwareTask() }
+        val before = rows.meta()
+        val tasks = if (request.ticket != null && change.action.readsText)
+            rows.originalCustomTasks().ordinaryForDay(before?.lastResetDay, now.atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString())
+        else rows.originalCustomTasks().filter { it.isOriginalSoftwareTask() }
         val target = change.reference?.let { reference -> tasks.singleOrNull { it.bridgeTaskReference(device) == reference } }
         val page = if (change.action.readsText) softwareTaskReadPage(tasks, change, device) else emptyList()
         val preview = page.take(12)
-        val before = rows.meta()
         val current = target?.let { selected -> state.tasks.singleOrNull { it.id == selected.id } }
         val reason = when {
             now >= request.expiresAt -> "expired"
