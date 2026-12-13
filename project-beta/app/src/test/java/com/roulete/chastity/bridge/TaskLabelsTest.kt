@@ -63,6 +63,60 @@ class TaskLabelsTest {
         assertThrows(IllegalArgumentException::class.java) { value.assign(tasks,today,"exercise",true) }
     }
 
+    @Test fun removalMigratesAllCyclesOnceAndTemplatesAcrossReopenWithoutChangingMissions() {
+        val daily = tasks.filter { it.ordinaryTaskSchedule() == "daily" }
+        val previous = "2025-12-31"
+        val directory = folder.newFolder()
+        val store = TaskLabelStore(directory)
+        val original = store.open(tasks,today)
+        val named = original.name(null,"待清理").name(null,"新分组")
+        val from = named.custom.first().id
+        val to = named.custom.last().id
+        val before = named.assign(daily,previous,from,false).assign(tasks,today,from,false)
+            .assign(daily,today,from,true).assign(listOf(daily.first()),today,"",false)
+        val savedRows = tasks.map { it.toEntity() }
+        store.save(original,before)
+        assertFalse(before.deletionTargets(from).any { it.id == from })
+        assertTrue(before.deletionTargets(from).any { it.id == to })
+        store.save(before,before.delete(from,to))
+        val after = TaskLabelStore(directory).open(tasks,tomorrow)
+        assertFalse(after.encode().contains(from))
+        assertEquals("未分类",after.label(daily.first(),today))
+        assertTrue(daily.all { after.label(it,previous) == "新分组" && after.label(it,tomorrow) == "新分组" })
+        assertTrue(tasks.drop(1).all { after.label(it,today) == "新分组" })
+        assertEquals("新分组",after.label(tasks.single { it.id == "once" },tomorrow))
+        assertEquals(savedRows,tasks.map { it.toEntity() })
+        val builtin = after.delete(to,"study")
+        store.save(after,builtin)
+        assertTrue(daily.all { TaskLabelStore(directory).open(tasks,tomorrow).label(it,tomorrow) == "学习" })
+        assertEquals("未分类",builtin.label(daily.first(),today))
+    }
+
+    @Test fun removalRejectsSelfMissingAndStaleChoiceWithoutPartialMigration() {
+        val dir = folder.newFolder()
+        val store = TaskLabelStore(dir)
+        val original = store.open(tasks,today)
+        val named = original.name(null,"来源").name(null,"候选")
+        val from = named.custom.first().id
+        val to = named.custom.last().id
+        val before = named.assign(tasks,today,from,false)
+        store.save(original,before)
+        assertThrows(IllegalArgumentException::class.java) { before.delete(from,from) }
+        assertThrows(IllegalArgumentException::class.java) { before.delete(from,"unknown") }
+        assertThrows(IllegalArgumentException::class.java) { before.delete("unknown","") }
+        val stale = before.delete(from,to)
+        val concurrent = before.delete(to,"")
+        TaskLabelStore(dir).save(before,concurrent)
+        assertThrows(IllegalArgumentException::class.java) { concurrent.delete(from,to) }
+        assertThrows(IllegalStateException::class.java) { store.save(before,stale) }
+        assertEquals(concurrent,TaskLabelStore(dir).open(tasks,tomorrow))
+        assertTrue(tasks.all { concurrent.label(it,today) == "来源" })
+        assertEquals("",concurrent.deletionTargets(from).first().id)
+        val cleared = concurrent.delete(from,"")
+        store.save(concurrent,cleared)
+        assertTrue(tasks.all { TaskLabelStore(dir).open(tasks,tomorrow).label(it,today) == "未分类" })
+    }
+
     @Test fun customOrderRenameRemovalClearsBothKindsOfReferenceWithoutDeletingRows() {
         val daily = tasks.filter { it.ordinaryTaskSchedule()=="daily" }
         val created = TaskLabels().name(null,"甲").name(null,"乙")
@@ -76,7 +130,7 @@ class TaskLabelsTest {
         val original = store.open(tasks,today)
         store.save(original,changed)
         assertEquals(changed, TaskLabelStore(dir).open(tasks,tomorrow))
-        store.save(changed,changed.delete(id))
+        store.save(changed,changed.delete(id,""))
         val removed = TaskLabelStore(dir).open(tasks,tomorrow)
         assertTrue(tasks.all { removed.label(it,today) == "未分类" })
         assertTrue(daily.all { removed.label(it,tomorrow) == "未分类" })

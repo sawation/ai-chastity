@@ -54,10 +54,19 @@ internal data class TaskLabels(
         add(index + step, removeAt(index))
     })
 
-    fun delete(id: String): TaskLabels {
+    // Empty ID always denotes an explicit override, including when no other choice exists.
+    fun deletionTargets(id: String): List<TaskLabel> =
+        listOf(TaskLabel("", "设为未分类")) + choices.filterNot { it.id == id }
+
+    fun delete(id: String, destination: String): TaskLabels {
         require(custom.any { it.id == id })
-        fun clear(values: Map<String,String>) = values.mapValues { if (it.value == id) "" else it.value }
-        return TaskLabels(custom.filterNot { it.id == id }, clear(instances), clear(templates))
+        require(destination != id && deletionTargets(id).any { it.id == destination })
+        // Walk stored references, not just today's visible tasks. Unrelated overrides
+        // (including explicit unclassified) must keep taking precedence over templates.
+        fun migrate(values: Map<String,String>) = values.mapValues { (_, key) ->
+            if (key == id) destination else key
+        }
+        return TaskLabels(custom.filterNot { it.id == id }, migrate(instances), migrate(templates))
     }
 
     fun encode(): String = JSONObject().put("format",1)

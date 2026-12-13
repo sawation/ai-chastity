@@ -39,6 +39,38 @@ internal fun TaskLabelDialog(
             false
         }
     }
+    val deleting = remove
+    if (deleting != null) {
+        val source = value.custom.singleOrNull { it.id == deleting }
+        val options = value.deletionTargets(deleting)
+        var destination by remember(deleting) { mutableStateOf("") }
+        val valid = source != null && options.any { it.id == destination }
+        val cancel = { remove = null; message = "" }
+        AlertDialog(onDismissRequest = cancel, title = { Text("删除分类") }, text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("“${source?.name.orEmpty()}”关联的当前、历史任务和模板将一起更改。所有任务都会保留。")
+                if (!valid) Text("分类已变化，请取消后重新选择。", color = MaterialTheme.colorScheme.error)
+                if (message.isNotEmpty()) Text(message, color = MaterialTheme.colorScheme.error)
+                options.forEach { option ->
+                    Row(Modifier.fillMaxWidth().clickable { destination = option.id }.padding(vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = destination == option.id, onClick = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (option.id.isEmpty()) option.name else "迁移到 · ${option.name}")
+                    }
+                }
+            }
+        }, confirmButton = {
+            TextButton(enabled = valid, onClick = {
+                if (commit { value.delete(deleting, destination) }) {
+                    remove = null
+                    edit = null
+                    input = ""
+                }
+            }) { Text(if (destination.isEmpty()) "设为未分类并删除" else "迁移并删除") }
+        }, dismissButton = { TextButton(onClick = cancel) { Text("取消") } })
+        return
+    }
     AlertDialog(onDismissRequest = dismiss, title = { Text("本机分类") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState())) {
             Text("不更改任务内容、审核、奖励或 Bridge 共享范围。")
@@ -95,14 +127,8 @@ internal fun TaskLabelDialog(
                 }) { Text(if (edit == null) "添加" else "保存") }
                 edit?.let { id ->
                     TextButton(onClick = { edit = null; input = ""; remove = null }) { Text("取消") }
-                    TextButton(onClick = { remove = id }) { Text("删除") }
+                    TextButton(onClick = { message = ""; remove = id }) { Text("删除") }
                 }
-            }
-            remove?.let { id ->
-                Text("关联实例和模板将设为未分类，任务保留。")
-                TextButton(onClick = {
-                    if (commit { value.delete(id) }) { remove = null; edit = null; input = "" }
-                }) { Text("确认删除分类") }
             }
         }
     }, confirmButton = { TextButton(onClick = dismiss) { Text("关闭") } })
