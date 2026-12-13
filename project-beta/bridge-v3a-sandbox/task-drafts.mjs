@@ -61,7 +61,8 @@ function summarize(row, at) {
         status: expired ? "expired" : row.decision_status ?? row.status,
         ...(row.decision_reason ? { reason: row.decision_reason } : {}),
         ...(row.status === "applied" && (row.decision_status === null || row.decision_status === "applied")
-            ? resultFields(row) : {}),
+            ? resultFields(row) : row.decision_status === "failed" && row.completion_report_json && row.batch_targets === null
+                ? { completion_report: JSON.parse(row.completion_report_json) } : {}),
         expires_at: iso(row.expires_at),
         recorded_at: row.recorded_at === null ? null : iso(row.recorded_at),
         received_at: row.received_at === null ? null : iso(row.received_at),
@@ -336,7 +337,7 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
     const at = clock();
     if (url.pathname === path + "claim") {
         const taskWriteFields = ["software_task_create", "software_task_update", "software_task_review", "software_task_archive"];
-        if (!shape(body, [], ["software_life", "held_operation_ids", "draft_actions", "software_only", "software_batch", "revision_protocol", "software_completion", "software_points", "software_timer", "software_task_read", "software_timer_read", "software_wallet_read", ...taskWriteFields]) ||
+        if (!shape(body, [], ["completion_protocol", "software_life", "held_operation_ids", "draft_actions", "software_only", "software_batch", "revision_protocol", "software_completion", "software_points", "software_timer", "software_task_read", "software_timer_read", "software_wallet_read", ...taskWriteFields]) ||
             (Object.hasOwn(body, "software_life") && body.software_life !== 1) ||
             (Object.hasOwn(body, "held_operation_ids") && (!Array.isArray(body.held_operation_ids) ||
                 body.held_operation_ids.length > 64 || !body.held_operation_ids.every(isUuid) ||
@@ -344,6 +345,7 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
             (Object.hasOwn(body, "draft_actions") && (!Array.isArray(body.draft_actions) || body.draft_actions.length > 3 ||
                 body.draft_actions.some(action => !["create_task_draft","update_task_draft","archive_task_draft"].includes(action)))) ||
             (Object.hasOwn(body, "software_only") && body.software_only !== 1) ||
+            (Object.hasOwn(body, "completion_protocol") && (body.completion_protocol !== 2 || body.software_completion !== 1)) ||
             (Object.hasOwn(body, "software_batch") && (body.software_batch !== 1 || body.software_completion !== 1)) ||
             (Object.hasOwn(body, "revision_protocol") && body.revision_protocol !== 1) ||
             (Object.hasOwn(body, "software_completion") && body.software_completion !== 1) ||
@@ -385,7 +387,14 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
                          OR (state_read_kind IN ('points','point_transactions') AND ?=1))`;
         const values = [owner, device, at, supportsRevisions, supportsCompletion, batchAllowed, ...drafts,
             supportsPoints, supportsTimer, taskRead, ...taskWrites, timerRead, walletRead];
+        // Read prior processing IDs in the same atomic batch. No reliance on an
+        // adapter's affected-row metadata, matching timestamps or RETURNING support.
+        const before = body.completion_protocol === 2 ? [
+            db.prepare(`SELECT operation_id FROM ${table} WHERE owner_key=? AND device_id=?
+                AND status='processing' AND software_completion=1 AND expires_at>?`).bind(owner, device, at),
+        ] : [];
         const result = await db.batch([
+            ...before,
             db.prepare(`UPDATE ${table} SET status='processing', claimed_at=?
                 WHERE status='pending' AND operation_id=(SELECT operation_id FROM ${table}
                     WHERE ${eligible} AND (status='pending' OR (?=1 AND status='processing'
@@ -398,8 +407,12 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
                 AND operation_id NOT IN (SELECT value FROM json_each(?))
                 ORDER BY claimed_at, operation_id LIMIT 1`).bind(...values,held),
         ]);
-        const row = result[1].results[0];
-        return json({ operation: row ? wire(row) : null });
+        const row = result[before.length + 1].results[0];
+        const operation = row ? wire(row) : null;
+        if (row?.software_completion === 1 && body.completion_protocol === 2) {
+            operation.recovered_claim = result[0].results.some(item => item.operation_id === row.operation_id);
+        }
+        return json({ operation });
     }
     return acceptReceipt(db, owner, device, body, at);
 }
@@ -443,9 +456,9 @@ async function acceptReceipt(db, owner, device, body, at) {
         (!hasReport || (!hasTimer && !hasPoints && !Object.hasOwn(body, "earned_points") && !Object.hasOwn(body, "task_revision"))) &&
         (!hasTimer || validTimer) && (!hasPoints || (pointDeltaValid(delta) && Number.isSafeInteger(balanceVersion) && balanceVersion > 0 &&
             !Object.hasOwn(body, "task_revision") && !Object.hasOwn(body, "earned_points")))
-        : !hasCompletion && !hasStateReport && !hasReport && !hasTimer && !hasPoints && !Object.hasOwn(body, "task_revision") && !Object.hasOwn(body, "earned_points") &&
+        : (!hasCompletion || status === "failed" && completionFailures.has(reason)) && !hasStateReport && !hasReport && !hasTimer && !hasPoints && !Object.hasOwn(body, "task_revision") && !Object.hasOwn(body, "earned_points") &&
           ((status === "rejected" && reason === "declined_on_device") ||
-           (status === "failed" && ["stale_revision", "task_unavailable", "expired", "points_out_of_range", ...timerReasons].includes(reason)));
+           (status === "failed" && (["stale_revision", "task_unavailable", "expired", "points_out_of_range", ...timerReasons].includes(reason) || hasCompletion && completionFailures.has(reason))));
     if (!valid) return json(invalid(), 400);
     let taskReportJson = null;
     if (hasReport) {
@@ -468,7 +481,7 @@ async function acceptReceipt(db, owner, device, body, at) {
         const request = await db.prepare(`SELECT software_completion,task_ref,expected_task_revision FROM ${table}
             WHERE owner_key=? AND device_id=? AND operation_id=? AND idempotency_key=?`)
             .bind(owner, device, body.operation_id, body.idempotency_key).first();
-        completionReportJson = validatedCompletionReport(body.completion_report, request, body.operation_id, earned);
+        completionReportJson = validatedCompletionReport(body.completion_report, request, body.operation_id, earned, reason);
         if (completionReportJson === null) return json(invalid(), 400);
     }
     const result = await db.batch([
@@ -497,16 +510,60 @@ async function acceptReceipt(db, owner, device, body, at) {
     if (row?.status !== "applied" || row.recorded_at !== recorded || (row.decision_status ?? "applied") !== status ||
         row.decision_reason !== reason || row.task_revision !== revision || row.earned_points !== earned || row.balance_version !== balanceVersion ||
         (status === "applied" && (row.requested_points_delta ?? null) !== delta) ||
-        row.completion_report_json !== completionReportJson || row.task_report_json !== taskReportJson || row.state_report_json !== stateReportJson || row.timer_version !== timerVersion || row.timer_after_end_millis !== afterEnd ||
+        !matchesCompletion(row.completion_report_json, completionReportJson) || row.task_report_json !== taskReportJson || row.state_report_json !== stateReportJson || row.timer_version !== timerVersion || row.timer_after_end_millis !== afterEnd ||
         row.timer_before_remaining_seconds !== beforeSeconds || row.timer_after_remaining_seconds !== afterSeconds ||
         (hasTimer && (row.expected_end_millis !== beforeEnd || row.timer_delta_seconds === null))) return json({ error: "receipt_conflict" }, 409);
     return json({ operation_id: row.operation_id, status });
 }
 
 
-function validatedCompletionReport(report, request, operationId, earned) {
+const completionFailures = new Set(["task_unavailable", "stale_revision", "review_required",
+    "already_completed", "reward_invalid", "cycle_changed"]);
+
+// A retry after expiry/revocation can omit a previously delivered title. No other
+// difference is accepted. Never change the first durable response.
+function matchesCompletion(saved, incoming) {
+    if (saved === incoming) return true;
+    if (!saved || !incoming) return false;
+    const original = JSON.parse(saved), retry = JSON.parse(incoming);
+    const newer = retry.batch ?? [retry];
+    (original.batch ?? [original]).forEach((item, index) => {
+        if (!Object.hasOwn(newer[index] ?? {}, "title")) delete item.title;
+    });
+    return JSON.stringify(original) === incoming;
+}
+
+function completionExtras(item, fields, reason, earned) {
+    if (Object.hasOwn(item, "title")) {
+        if (reason === "task_unavailable" || !ordinaryText(item.title, 1, 80)) return false;
+        fields.push("title");
+    }
+    if (reason) {
+        if (!completionFailures.has(reason)) return false;
+        fields.push("completed", "revision", "earned_points");
+        return item.completed === false && item.earned_points === 0 &&
+            (versionValid(item.revision) || reason === "task_unavailable" && item.revision === null);
+    }
+    if (!fields.includes("completed") && Object.hasOwn(item, "completed")) {
+        if (item.completed !== true) return false;
+        fields.push("completed");
+    }
+    if (!fields.includes("earned_points") && Object.hasOwn(item, "earned_points")) {
+        if (item.earned_points !== earned) return false;
+        fields.push("earned_points");
+    }
+    return true;
+}
+
+function validatedCompletionReport(report, request, operationId, earned, reason) {
+    if (request?.software_completion !== 1 || !taskRefValid(request.task_ref) || report?.task_ref !== request.task_ref) return null;
+    if (reason) {
+        const fields = ["task_ref", "reason"];
+        if (report.reason !== reason || !completionExtras(report, fields, reason) || !shape(report, fields)) return null;
+        return JSON.stringify(Object.fromEntries(fields.map(key => [key, report[key]])));
+    }
     const fields = ["task_ref", "completed", "revision", "ledger_id"];
-    if (request?.software_completion !== 1 || !taskRefValid(request.task_ref) ||
+    if (!completionExtras(report, fields, null, earned) ||
         !shape(report, fields, ["before_balance", "after_balance"]) || report.task_ref !== request.task_ref ||
         report.completed !== true || report.revision !== request.expected_task_revision + 1 || report.ledger_id !== operationId) return null;
     const sharesBalances = Object.hasOwn(report, "before_balance") || Object.hasOwn(report, "after_balance");
@@ -631,8 +688,12 @@ async function acceptBatch(db, row, body, at) {
                 ledgers.add(item.ledger_id);
             } else {
                 fields.push("reason");
-                if (item.status !== "failed" || !["task_unavailable", "stale_revision"].includes(item.reason)) return json(invalid(), 400);
+                if (item.status !== "failed" || !completionFailures.has(item.reason)) return json(invalid(), 400);
             }
+            // v16–18 failures carry only a reason. v19 always carries a zero-credit outcome.
+            if (item.status === "applied" || Object.hasOwn(item, "completed")) {
+                if (!completionExtras(item, fields, item.reason, item.earned_points)) return json(invalid(), 400);
+            } else if (!["task_unavailable", "stale_revision"].includes(item.reason)) return json(invalid(), 400);
             if (!shape(item, fields)) return json(invalid(), 400);
             canonical.push(Object.fromEntries(fields.map((field) => [field, item[field]])));
         }
@@ -648,6 +709,6 @@ async function acceptBatch(db, row, body, at) {
     ]);
     const saved = result[1].results[0];
     if (saved?.status !== "applied" || saved.recorded_at !== time || saved.decision_status !== status ||
-        saved.decision_reason !== reason || saved.completion_report_json !== report) return json({ error: "receipt_conflict" }, 409);
+        saved.decision_reason !== reason || !matchesCompletion(saved.completion_report_json, report)) return json({ error: "receipt_conflict" }, 409);
     return json({ operation_id: row.operation_id, status });
 }

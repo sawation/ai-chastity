@@ -5,6 +5,7 @@ import com.roulete.chastity.DailyTask
 import com.roulete.chastity.MissionDifficulty
 import com.roulete.chastity.MissionValidationStatus
 import com.roulete.chastity.toMetaEntity
+import com.roulete.chastity.withDailyReset
 import java.time.Instant
 import java.time.ZoneId
 import java.util.UUID
@@ -179,6 +180,30 @@ class BridgeSoftwareSettlementTest {
         val positive = insufficient.copy(operationId = UUID.randomUUID(), idempotencyKey = UUID.randomUUID(),
             pointsChange = insufficient.pointsChange!!.copy(delta = 3))
         assertEquals(3, writer.adjust(positive, withNoBalance) { true }.settlement?.balance)
+    }
+
+    @Test fun automaticDailyBeforeFirstForegroundResetUsesRealCycleAndSurvivesOpeningApp() {
+        val rows = SettlementRows(original.copy(lastResetDay="2026-01-01"))
+        val base = request()
+        val device = base.sandbox!!.device
+        var time = now
+        fun next(revision:Int) = base.copy(issuedAt=time.minusSeconds(1),operationId=UUID.randomUUID(),
+            idempotencyKey=UUID.randomUUID(),completionTarget=BridgeTaskCompletionTarget(task.bridgeTaskReference(device),revision),
+            ticket=BusinessTicket("$device:pair","auto",true))
+        val writer = BridgeSoftwareSettlementWriter(rows,{time},{day})
+        assertEquals(5,writer.complete(next(0),rows.state){true}.receipt?.earnedPoints)
+        val yesterday = next(1)
+        time = now.plusSeconds(120)
+        assertEquals("cycle_changed",writer.complete(yesterday,rows.state){true}.receipt?.reason)
+        assertEquals(5,writer.complete(next(1),rows.state){true}.receipt?.earnedPoints)
+        assertEquals("already_completed",writer.complete(next(2),rows.state){true}.receipt?.reason)
+        val refreshed = rows.state.withDailyReset(false,"2026-01-02")
+        assertEquals(22,refreshed.betaTokens)
+        val updated = refreshed.tasks.single { it.id == task.id }
+        assertTrue(updated.completed)
+        assertEquals("2026-01-02",updated.rewardClaimedDay)
+        assertEquals(2,updated.bridgeRevision)
+        assertEquals(2,rows.receipts.count { it.earnedPoints == 5 })
     }
 
     @Test fun batchMixedRollbackReplayAndNextDay() {

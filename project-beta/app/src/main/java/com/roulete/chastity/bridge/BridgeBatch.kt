@@ -57,14 +57,12 @@ internal class BridgeBatch(
                     operationId = UUID.randomUUID(), idempotencyKey = UUID.randomUUID())
                 val result = writer.complete(child, current, allowed)
                 val saved = checkNotNull(result.receipt)
-                val item = JSONObject().put("task_ref", target.reference)
+                val item = JSONObject(checkNotNull(saved.taskReportJson))
                     .put("expected_task_revision", target.expectedRevision).put("status", saved.outcome)
-                if (result.settlement != null) {
-                    changes += result.settlement
-                    current = result.settlement.publish(current)
-                    item.put("earned_points", saved.earnedPoints).put("ledger_id", saved.operationId)
-                        .put("revision", target.expectedRevision + 1)
-                } else item.put("reason", checkNotNull(saved.reason))
+                result.settlement?.let {
+                    changes += it
+                    current = it.publish(current)
+                }
                 items.put(item)
             }
             check(allowed() && (reason != null || clock() < request.expiresAt))

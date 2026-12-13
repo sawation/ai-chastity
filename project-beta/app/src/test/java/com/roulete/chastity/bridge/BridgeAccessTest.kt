@@ -97,7 +97,7 @@ class BridgeAccessTest {
         assertFalse(access.accepts(input,ticket.copy(grant = replacement.nonce),now))
     }
 
-    @Test fun automaticReviewAndCompletionNeedLocalEvidenceForExactRevisionAndDate() {
+    @Test fun automaticReviewNeedsEvidenceButExplicitTargetedCompletionHasNoDailyGrant() {
         val task = DailyTask(id = "fixture", title = "阅读单词")
         val target = BridgeTaskCompletionTarget(task.bridgeTaskReference(device), 0)
         val review = input.copy(taskManagement = BridgeSoftwareTaskChange(BridgeOrdinaryTaskAction.Review,
@@ -108,7 +108,7 @@ class BridgeAccessTest {
             listOf(task)) { true })
         val valid = task.copy(validationStatus = MissionValidationStatus.Validated,difficulty = MissionDifficulty.Easy,rewardTokens = 5)
         val command = input.copy(taskManagement = null,softwareCompletion = true,batch = listOf(target))
-        assertFalse(automaticEvidence(command,listOf(valid)) { false })
+        assertTrue(automaticEvidence(command,listOf(valid)) { false })
         assertTrue(automaticEvidence(command,listOf(valid)) { true })
         assertFalse(automaticEvidence(command.copy(batch = emptyList()),listOf(valid)) { true })
         val day = LocalDate.of(2026,1,2)
@@ -188,6 +188,74 @@ class BridgeAccessTest {
         assertEquals("Revoked",dao.businessRow("call:${input.operationId}")?.result)
         access.expireInbox(input.expiresAt.toEpochMilli())
         assertTrue(dao.businessInbox(pair).isEmpty())
+    }
+
+    @Test fun effectiveConfigIsScopedAndNeverInferredFromDraftOrLastCall() {
+        val scope = BusinessScope.Complete
+        val access = BridgeAccess(dao,pair)
+        val old = accessGrant(pair,scope,AccessMode.Ask,GrantTerm.Once,now)
+        dao.saveBusinessRow(old.copy(id="call:old",result="Revoked"))
+        val grant = accessGrant(pair,scope,AccessMode.Auto,GrantTerm.Permanent,now)
+        dao.saveBusinessRow(grant)
+        val saved = access.configuration(scope,now)
+        assertEquals("范围内自动 · 直到撤销",saved.label)
+        val draft = saved.draft().copy(mode=AccessMode.Ask,term=GrantTerm.Once)
+        assertNotEquals(draft,BridgeAccess(dao,pair).configuration(scope,now+86400000L).draft())
+        assertTrue(scope in access.active(true))
+        access.pause(true)
+        assertTrue(access.configuration(scope,now).label.contains("已暂停"))
+        assertFalse(scope in access.active(true))
+        access.pause(false)
+        assertFalse(BridgeAccess(dao,"$device:second").configuration(scope,now).available)
+        dao.saveBusinessRow(accessGrant(pair,scope,draft.mode,draft.term,now))
+        assertEquals(draft,access.configuration(scope,now).draft())
+        assertFalse(scope in access.active(true))
+        dao.saveBusinessRow(accessGrant(pair,scope,AccessMode.Deny,GrantTerm.Once,now))
+        assertFalse(access.configuration(scope,now).available)
+        assertFalse(scope in access.active(false))
+    }
+
+    @Test fun oldCompletionInboxRequiresOriginalDecisionAndOrphansAreNeverRun() = kotlinx.coroutines.runBlocking {
+        val access = BridgeAccess(dao,pair)
+        val grant = accessGrant(pair,BusinessScope.Complete,AccessMode.Auto,GrantTerm.Permanent,now-1)
+        dao.saveBusinessRow(grant)
+        val ticket = BusinessTicket(pair,grant.nonce,false)
+        val ref = "a".repeat(64)
+        val wire = org.json.JSONObject().put("type","complete_ordinary_task")
+            .put("task_ref",ref).put("expected_task_revision",1)
+            .put("operation_id",input.operationId).put("idempotency_key",input.idempotencyKey)
+            .put("created_at",input.issuedAt).put("expires_at",input.expiresAt)
+            .put("namespace",input.namespace).put("status","processing").toString()
+        val command = input.copy(wire=wire,softwareCompletion=true,taskManagement=null,
+            completionTarget=BridgeTaskCompletionTarget(ref,1))
+        access.record(command,ticket,"Waiting")
+        val reopened = BridgeAccess(dao,pair)
+        val restored = checkNotNull(reopened.restore(reopened.pending().single()))
+        assertFalse(restored.ticket!!.automatic)
+        assertFalse(reopened.accepts(restored,ticket.copy(automatic=true),now))
+        val orphan = command.copy(operationId=UUID.randomUUID(),wire=null)
+        access.record(orphan,ticket,"Waiting")
+        val client = object : BusinessQueue() {
+            override val dao = this@BridgeAccessTest.dao
+            override fun available() = true
+            override fun <T> atomic(block: () -> T) = block()
+            override suspend fun automatic(ready: BridgeDraftRequest, gate: () -> Boolean): BridgeDraftResult =
+                error("old operation cannot run")
+        }
+        assertNull(client.exchange(device,pair,true,true,{true},{ _,held ->
+            assertTrue(command.operationId.toString() in held)
+            orphan
+        },{_,_->error("no synthetic receipt")}))
+        assertEquals("NeedsCheck",data["call:${orphan.operationId}"]?.result)
+        assertEquals(1,access.pending().size)
+        val once = accessGrant(pair,BusinessScope.Complete,AccessMode.Ask,GrantTerm.Once,now)
+        dao.saveBusinessRow(once)
+        reopened.expireInbox(now)
+        assertTrue(reopened.pending().isEmpty())
+        val fresh = command.copy(operationId=UUID.randomUUID())
+        access.record(fresh,ticket.copy(grant=once.nonce),"Declined")
+        assertEquals("已用完",reopened.configuration(BusinessScope.Complete,now).label)
+        assertFalse(BusinessScope.Complete in reopened.active(false))
     }
 
     @Test fun diagnosisMatchesSharedTaskSelectionWithoutExposingTaskText() {

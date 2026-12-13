@@ -109,6 +109,7 @@ internal class BridgeApi(
             if (softwareCompletion) {
                 put("software_completion", 1)
                 put("software_batch", 1)
+                if (held != null) put("completion_protocol", 2)
             }
             if (pointsAdjustment) put("software_points", 1)
             if (timerAdjustment) put("software_timer", 1)
@@ -123,6 +124,7 @@ internal class BridgeApi(
             when (val operation = response.get("operation")) {
                 JSONObject.NULL -> null
                 is JSONObject -> operation.decodeSandboxDraft(device, revisions, softwareCompletion, pointsAdjustment, timerAdjustment, taskRead, taskWrites, walletRead, timerRead)
+                    .also { check(held == null || !it.softwareCompletion || operation.has("recovered_claim")) }
                     .let { if (held == null) it.copy(wire = null) else it }
                 else -> error("invalid draft envelope")
             }
@@ -148,7 +150,7 @@ internal class BridgeApi(
             val report = JSONObject(it)
             val field = when {
                 report.has("batch") -> "batch_report"
-                receipt.earnedPoints != null -> "completion_report"
+                receipt.earnedPoints != null || report.has("task_ref") -> "completion_report"
                 else -> "task_report"
             }
             input.put(field, report)
@@ -278,6 +280,10 @@ internal fun JSONObject.decodeSandboxDraft(device: UUID, revisions: Boolean, sof
     val pointFields = if (points) setOf("delta", "expected_balance_version", "reason") else emptySet()
     val timerFields = if (timer) setOf("delta_seconds", "expected_timer_version", "expected_end_millis") else emptySet()
     val taskFields = buildSet {
+        if (completion && has("recovered_claim")) {
+            check(get("recovered_claim") is Boolean)
+            add("recovered_claim")
+        }
         if (completion && has("targets")) add("targets")
         if (completion && (has("task_ref") || has("expected_task_revision"))) {
             add("task_ref")
@@ -322,6 +328,7 @@ internal fun JSONObject.decodeSandboxDraft(device: UUID, revisions: Boolean, sof
     }
     return BridgeDraftRequest(string("namespace"), uuid("operation_id"), uuid("idempotency_key"),
         title, time("created_at"), time("expires_at"), draft, change, softwareCompletion = completion, wire = toString(),
+        recoveredClaim = completion && optBoolean("recovered_claim", false),
         pointsChange = pointsChange, timerChange = timerChange, taskManagement = taskManagement, stateRead = state,
         batch = if (has("targets")) getJSONArray("targets").let { targets ->
             check(targets.length() in 1..8)

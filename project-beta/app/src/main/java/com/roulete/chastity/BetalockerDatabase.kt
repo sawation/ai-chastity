@@ -170,6 +170,11 @@ interface BetalockerDao {
     @Query("SELECT * FROM bridge_draft_receipts WHERE operationId=:id")
     fun businessReceipt(id: String): BridgeDraftReceipt?
 
+    @Query("""SELECT EXISTS(SELECT 1 FROM bridge_draft_receipts r JOIN token_transactions t ON t.id=r.operationId
+        WHERE r.operationId=:id AND r.sandboxDevice=:device AND r.earnedPoints=:points AND r.completionClaim IS NOT NULL
+        AND r.outcome='applied' AND t.delta=:points AND t.source='task' AND t.timestampMillis=r.recordedAt)""")
+    fun verifiedBridgeAward(id: String, device: String, points: Int): Boolean
+
     @Query("DELETE FROM bridge_access WHERE id=:id AND id LIKE 'evidence:%'")
     fun removeBusinessEvidence(id: String)
 

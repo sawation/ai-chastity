@@ -36,7 +36,7 @@ export const sandboxTaskDraftTools = [
     },
     {
         name: "sandbox_complete_ordinary_tasks",
-        description: "Submit 1-8 distinct scoped task references and revisions. Inspect every batch result for actual credit.",
+        description: "Only on an explicit user declaration of completion, submit 1-8 distinct ordinary task references and revisions. Device policy may settle automatically. Inspect each result for actual credit.",
         inputSchema: schema({ ...queueFields, targets: { type: "array", minItems: 1, maxItems: 8,
             items: { type: "object", additionalProperties: false, required: ["task_ref", "expected_task_revision"],
                 properties: { task_ref: { type: "string", pattern: "^[0-9a-f]{64}$" },
@@ -45,7 +45,7 @@ export const sandboxTaskDraftTools = [
     },
     {
         name: "sandbox_complete_ordinary_task",
-        description: "Queue a request for the phone owner to select and confirm one already reviewed ordinary software task. Only a supported software build can claim it. Optionally name a previously shared task reference and its revision. Do not transmit evidence or a reward amount.",
+        description: "Only on an explicit user declaration, submit an already reviewed ordinary task. A scoped reference and revision may settle automatically under device policy. Without a target the owner must select and confirm on the phone. Do not transmit evidence or a reward amount.",
         inputSchema: { ...schema({ ...queueFields, task_ref: { type: "string", pattern: "^[0-9a-f]{64}$" },
             expected_task_revision: { type: "integer", minimum: 0, maximum: 2147483646 } }, ["device_id", "idempotency_key"]),
             dependentRequired: { task_ref: ["expected_task_revision"], expected_task_revision: ["task_ref"] } },

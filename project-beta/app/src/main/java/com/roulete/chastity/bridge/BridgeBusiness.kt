@@ -41,13 +41,9 @@ internal fun DailyTask.evidenceId(device: UUID, nonce: String, day: LocalDate) =
 internal fun automaticEvidence(request: BridgeDraftRequest, tasks: List<DailyTask>, hasEvidence: (DailyTask) -> Boolean): Boolean {
     val device = request.sandbox?.device ?: return false
     if (request.softwareCompletion) {
-        val targets = request.batch + listOfNotNull(request.completionTarget)
-        if (targets.isEmpty()) return false // untargeted v15 commands require selection on the phone
-        return targets.all { target ->
-            val task = tasks.singleOrNull { target.matches(it, device) }
-            // Unavailable targets can only produce a failed item; never attest on behalf of a user.
-            task == null || !task.isOrdinarySoftwareRewardCandidate() || hasEvidence(task)
-        }
+        // The explicit, versioned command declares completion. It cannot approve a draft,
+        // set a reward or supply a proof. The native writer checks each row independently.
+        return request.batch.isNotEmpty() || request.completionTarget != null
     }
     val change = request.taskManagement
     if (change?.action == BridgeOrdinaryTaskAction.Review) {
@@ -59,6 +55,11 @@ internal fun automaticEvidence(request: BridgeDraftRequest, tasks: List<DailyTas
     }
     return true
 }
+
+internal fun BridgeDraftRequest.selectOrdinaryTarget(tasks: List<DailyTask>, device: UUID) =
+    copy(selectedTask = completionTarget?.let { target ->
+        tasks.singleOrNull { it.isOriginalSoftwareTask() && it.bridgeTaskReference(device) == target.reference }?.id
+    })
 
 internal abstract class BusinessQueue : BridgeBusiness {
     protected abstract val dao: com.roulete.chastity.BetalockerDao
@@ -83,7 +84,15 @@ internal abstract class BusinessQueue : BridgeBusiness {
         onInbox(waiting.size)
         suspend fun flush(background: Boolean) {
             for (receipt in dao.pendingBridgeDraftReceipts(device.toString())) {
-                val canSend = { access.deliverable(receipt, background) }
+                if (!access.ledgerMatches(receipt)) {
+                    dao.businessRow("call:${receipt.operationId}")?.takeIf { it.pairing == generation && it.result != "NeedsCheck" }
+                        ?.let { dao.saveBusinessRow(it.copy(result = "NeedsCheck")) }
+                    held += receipt.operationId
+                    continue
+                }
+                val outgoing = access.withPermittedTitles(receipt)
+                val canSend = { access.deliverable(receipt, background) &&
+                    (outgoing === receipt || access.withPermittedTitles(receipt) == outgoing) }
                 if (!canSend()) {
                     // A previous pairing's outbox must never be disclosed in this pairing.
                     val origin = dao.businessRow("call:${receipt.operationId}")?.pairing
@@ -94,7 +103,7 @@ internal abstract class BusinessQueue : BridgeBusiness {
                     }
                     throw BridgeException(if (receipt.stateReportType != null) BridgeIssue.StateConsent else BridgeIssue.TaskConsent)
                 }
-                send(receipt, canSend)
+                send(outgoing, canSend)
                 dao.acknowledgeBridgeDraftReceipt(receipt.operationId, device.toString(), System.currentTimeMillis())
             }
         }
@@ -116,11 +125,19 @@ internal abstract class BusinessQueue : BridgeBusiness {
         val original = atomic {
             val old = dao.businessRow("call:${request.operationId}")
             if (gate()) {
-                if (access.accepts(pending, ticket, time())) {
-                    // Build 16 kept the call marker but not the wire body. Its original nonce
-                    // must still match. Auto can be reclaimed if killed before the commit.
-                    if (old == null || row.mode == AccessMode.Ask.name)
-                        access.record(if (row.mode == AccessMode.Auto.name) pending.copy(wire = null) else pending, ticket, "Waiting")
+                if (request.softwareCompletion && (request.recoveredClaim || old != null)) {
+                    // A valid saved inbox was already excluded via held. Without its exact
+                    // body, never reconstruct approval from an old processing marker.
+                    if (old == null || old.pairing == generation && old.result in setOf("Waiting", "Executing"))
+                        dao.saveBusinessRow(row.copy(id = "call:${request.operationId}", issued = time(), result = "NeedsCheck"))
+                    dao.saveBusinessRow(row.copy(id = "inbox:${request.operationId}", issued = time(),
+                        expiry = request.expiresAt.toEpochMilli(), result = ""))
+                } else if (access.accepts(pending, ticket, time())) {
+                    if (old == null || row.mode == AccessMode.Ask.name) {
+                        if (row.mode == AccessMode.Auto.name && request.softwareCompletion)
+                            dao.saveBusinessRow(row.copy(id = "call:${request.operationId}", issued = time(), result = "Executing"))
+                        else access.record(if (row.mode == AccessMode.Auto.name) pending.copy(wire = null) else pending, ticket, "Waiting")
+                    }
                 } else {
                     // Never turn a response crossing a grant change into a fresh authorization.
                     // A scrubbed marker also keeps stale processing rows from blocking others.
@@ -132,6 +149,7 @@ internal abstract class BusinessQueue : BridgeBusiness {
             }
             old
         }
+        if (request.softwareCompletion && (request.recoveredClaim || original != null)) return null
         if (original != null && (original.result != "Waiting" || original.pairing != generation || original.nonce != row.nonce)) return null
         if (!gate() || !access.accepts(pending,ticket,time())) return null
         if (row.mode == AccessMode.Auto.name && !access.paused()) {
@@ -144,7 +162,7 @@ internal abstract class BusinessQueue : BridgeBusiness {
                 return null
             }
         }
-        // Auto with missing task evidence or a request predating the grant still needs
+        // Auto with missing review evidence or a request predating the grant still needs
         // explicit review. Never re-run this branch after the operation is parked.
         if (row.mode == AccessMode.Auto.name) atomic {
             if (gate() && access.accepts(pending, ticket, time())) access.record(pending, ticket, "Waiting")
@@ -185,15 +203,11 @@ internal class AndroidBridgeBusiness(private val context: Context) : BusinessQue
                 bridgeTimerRevision = meta.bridgeTimerRevision, bridgeTimerStartedAtMillis = meta.bridgeTimerStartedAtMillis,
                 lockedUntilMillis = meta.lockedUntilMillis)
             val day = LocalDate.now()
-            if (!input.decline && input.softwareCompletion && meta.lastResetDay != day.toString()) return@Callable denied
             val request = if (!ticket.automatic) input else {
                 if (!automaticEvidence(input, tasks) { task ->
                     dao.businessRow(task.evidenceId(device, ticket.grant, day))?.pairing == ticket.pair
                 }) return@Callable denied
-                input.copy(
-                    selectedTask = input.completionTarget?.let { target ->
-                        tasks.singleOrNull { it.isOriginalSoftwareTask() && it.bridgeTaskReference(device) == target.reference }?.id
-                    },
+                input.selectOrdinaryTarget(tasks,device).copy(
                     approvedTaskRead = input.taskManagement?.takeIf { it.action.readsText }?.let {
                         softwareTaskReadStamp(softwareTaskReadPreview(tasks, it, device), device)
                     },

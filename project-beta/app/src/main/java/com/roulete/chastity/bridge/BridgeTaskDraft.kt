@@ -45,6 +45,7 @@ internal data class BridgeDraftRequest(
     val completionTarget: BridgeTaskCompletionTarget? = null,
     val shareCompletionBalances: Boolean = false,
     val ticket: BusinessTicket? = null,
+    val recoveredClaim: Boolean = false,
     val wire: String? = null, // validated operation fields only, never HTTP headers
 )
 

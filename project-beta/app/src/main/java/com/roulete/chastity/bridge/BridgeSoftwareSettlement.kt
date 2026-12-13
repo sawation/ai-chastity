@@ -11,6 +11,7 @@ import com.roulete.chastity.MissionValidationStatus
 import com.roulete.chastity.toDailyTask
 import com.roulete.chastity.toEntity
 import com.roulete.chastity.toggleTask
+import com.roulete.chastity.withDailyReset
 import com.roulete.chastity.tokenTransactionsFromHistory
 import java.security.MessageDigest
 import java.time.Instant
@@ -73,6 +74,12 @@ internal class RoomBridgeSoftwareSettlementRows(private val database: Betalocker
             before.bridgeSettlementEpoch, before.bridgeTimerOwned, change.usedSeconds, change.startedAtMillis) == 1)
     }
     override fun settle(selected: DailyTask, day: String, before: AppMetaEntity, projection: BridgeSoftwareSettlement) {
+        // The native reset normally runs on RESUMED. Only reopen the selected ordinary
+        // daily row when the native software reset already made it eligible for this day.
+        if (selected.completed) {
+            check(selected.bridgeSchedule != "once" && selected.rewardClaimedDay != day && before.lastResetDay < day)
+            check(dao.writeOriginalCustomMission(selected.copy(completed = false, rewardClaimedDay = null).toEntity()) == 1)
+        }
         check(dao.completeSoftwareMission(selected.id, selected.title, day, selected.rewardTokens, checkNotNull(selected.difficulty).name, selected.bridgeRevision) == 1)
         adjustBalance(before, projection)
     }
@@ -83,7 +90,7 @@ internal class RoomBridgeSoftwareSettlementRows(private val database: Betalocker
     }
 }
 
-/** A request can name an already disclosed task revision. Settlement always requires local confirmation. */
+/** A request can name an already disclosed task revision. An explicit target still requires a valid grant or foreground confirmation. */
 internal class BridgeSoftwareSettlementWriter(
     private val rows: BridgeSoftwareSettlementRows,
     private val clock: () -> Instant = Instant::now,
@@ -116,12 +123,30 @@ internal class BridgeSoftwareSettlementWriter(
         val before = rows.meta()
         val reward = selected?.rewardTokens ?: 0
         val claim = selected?.let { hash("ordinary-reward:${if (it.bridgeSchedule == "once") "once" else day}:${it.id}") }
+        val visible = selected?.takeIf { it.isOriginalSoftwareTask() &&
+            (target == null || it.bridgeTaskReference(pairedDevice) == target.reference) }
+        val daily = visible != null && visible.bridgeSchedule != "once" && request.ticket != null
+        val rollover = daily && before != null && before.lastResetDay < day
+        val candidate = if (rollover) {
+            AppState(tasks = listOf(visible), lastResetDay = checkNotNull(before).lastResetDay)
+                .withDailyReset(legacyTimerEffects = false, today = day).tasks.singleOrNull { it.id == visible.id }
+        } else visible
         val reason = when {
             now >= request.expiresAt -> "expired"
             request.decline -> "declined_on_device"
-            target != null && selected != null && !target.matches(selected, pairedDevice) -> "stale_revision"
-            selected == null || !matchesDisplayedTask || !selected.isOrdinarySoftwareRewardCandidate() ||
-                selected.rewardClaimedDay == day || (claim != null && rows.alreadyEarned(claim)) -> "task_unavailable"
+            visible == null || visible.bridgeArchived -> "task_unavailable"
+            target != null && !target.matches(visible, pairedDevice) -> "stale_revision"
+            !matchesDisplayedTask -> if (target == null) "task_unavailable" else "stale_revision"
+            daily && (before == null || before.lastResetDay > day ||
+                request.issuedAt.atZone(zone()).toLocalDate().toString() != day) -> "cycle_changed"
+            visible.rewardClaimedDay == day || (claim != null && rows.alreadyEarned(claim)) ||
+                candidate?.completed == true || (visible.bridgeSchedule == "once" && visible.rewardClaimedDay != null) ->
+                if (target == null) "task_unavailable" else "already_completed"
+            candidate == null || candidate.validationStatus != MissionValidationStatus.Validated ||
+                visible.validationStatus != MissionValidationStatus.Validated ->
+                if (target == null) "task_unavailable" else "review_required"
+            !candidate.isOrdinarySoftwareRewardCandidate() || candidate.rewardTokens != reward ||
+                candidate.difficulty != visible.difficulty -> if (target == null) "task_unavailable" else "reward_invalid"
             before == null || before.strictMode || before.proofCheckJson != null || before.betaTokens != state.betaTokens ||
                 before.bridgeSettlementEpoch != state.bridgeSettlementEpoch || before.betaTokens !in 0..Int.MAX_VALUE - reward -> "stale_revision"
             else -> null
@@ -129,28 +154,32 @@ internal class BridgeSoftwareSettlementWriter(
         var projection: BridgeSoftwareSettlement? = null
         if (!permitted()) return@transaction BridgeDraftResult(BridgeDraftStatus.Denied)
         if (reason == null) {
-            val task = checkNotNull(selected)
+            val task = checkNotNull(candidate).copy(bridgeRevision = checkNotNull(selected).bridgeRevision)
             val meta = checkNotNull(before)
             val current = AppState(tasks = listOf(task), betaTokens = meta.betaTokens)
             val changed = current.toggleTask(task, true, day) { now.toEpochMilli() }
             check(changed.betaTokens - current.betaTokens == reward)
             projection = BridgeSoftwareSettlement(changed.tasks.single().copy(bridgeRevision = task.bridgeRevision + 1), changed.betaTokens,
                 changed.history.single().copy(id = operation, pointsDelta = reward), meta.bridgeSettlementEpoch + 1)
-            rows.settle(task, day, meta, projection)
+            rows.settle(selected, day, meta, projection)
         }
         val outcome = when (reason) {
             null -> "applied"
             "declined_on_device" -> "rejected"
             else -> "failed"
         }
-        val report = projection?.takeIf { target != null }?.let {
-            JSONObject().put("task_ref", checkNotNull(target).reference).put("completed", true)
-                .put("revision", checkNotNull(it.task).bridgeRevision).put("ledger_id", operation)
+        val report = target?.takeUnless { reason == "expired" || reason == "declined_on_device" }?.let {
+            JSONObject().put("task_ref", it.reference).put("completed", projection != null)
+                .put("revision", projection?.task?.bridgeRevision ?: visible?.bridgeRevision ?: JSONObject.NULL)
+                .put("earned_points", if (projection != null) reward else 0)
                 .apply {
-                    if (request.shareCompletionBalances) {
-                        put("before_balance", checkNotNull(before).betaTokens)
-                        put("after_balance", it.balance)
-                    }
+                    if (projection != null) {
+                        put("ledger_id", operation)
+                        if (request.shareCompletionBalances) {
+                            put("before_balance", checkNotNull(before).betaTokens)
+                            put("after_balance", projection.balance)
+                        }
+                    } else put("reason", reason)
                 }.toString()
         }
         val receipt = BridgeDraftReceipt(operation, key, "", selected?.id.orEmpty(), request.issuedAt.toString(),
@@ -159,7 +188,7 @@ internal class BridgeSoftwareSettlementWriter(
             earnedPoints = reward.takeIf { projection != null },
             balanceBefore = before?.betaTokens?.takeIf { projection != null }, balanceAfter = projection?.balance, softwareEntryReason = "普通任务完成".takeIf { projection != null },
             taskReportJson = report, stateReportType = BridgeSoftwareStateKind.Points.wire.takeIf {
-                report != null && request.shareCompletionBalances
+                projection != null && report != null && request.shareCompletionBalances
             })
         rows.insertReceipt(receipt)
         BridgeDraftResult(statusForReason(reason), receipt, settlement = projection)

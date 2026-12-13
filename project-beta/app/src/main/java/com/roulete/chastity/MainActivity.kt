@@ -4,11 +4,8 @@ import com.roulete.chastity.bridge.BridgeSimulatorDialog
 import com.roulete.chastity.bridge.AndroidBridgeBusiness
 import com.roulete.chastity.bridge.BridgeDisplay
 import com.roulete.chastity.bridge.publishBusiness
-import com.roulete.chastity.bridge.canClassifyOrdinaryTask
 import com.roulete.chastity.bridge.ordinaryActivity
 import com.roulete.chastity.bridge.ordinaryCategories
-import com.roulete.chastity.bridge.classifiedForBridge
-import com.roulete.chastity.bridge.categoryForBridge
 import com.roulete.chastity.bridge.taskExclusion
 import com.roulete.chastity.bridge.diagnosticTag
 import com.roulete.chastity.bridge.BridgeDraftRequest
@@ -28,6 +25,7 @@ import androidx.compose.material.icons.filled.Schedule
 import com.roulete.chastity.bridge.RoomBridgeSoftwareSettlementRows
 import com.roulete.chastity.bridge.BridgeTaskDraftWriter
 import com.roulete.chastity.bridge.RoomBridgeDraftRows
+import com.roulete.chastity.bridge.isOriginalSoftwareTask
 import com.roulete.chastity.bridge.isBridgeDraft
 import com.roulete.chastity.bridge.legacyMissions
 import androidx.annotation.DrawableRes
@@ -638,7 +636,11 @@ private fun RouleteApp() {
     val reduceMotion = (context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == 0
     val initial = remember {
         try {
-            AppStore.load(context).withDailyReset()
+            AppStore.load(context).also { loaded ->
+                if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME) runCatching {
+                    TaskLabelStore(context.noBackupFilesDir).open(loaded.tasks,loaded.lastResetDay)
+                }
+            }.withDailyReset()
         } catch (_: SoftwareDatabaseRequired) {
             null
         }
@@ -1109,13 +1111,6 @@ private fun RouleteApp() {
                             validationStatus = missionValidationStatus,
                             onValidateMissions = { validateMissions() },
                             onAdd = { title -> if (!strictActive) state = state.addTask(title) },
-                            onClassify = { selectedTask, category ->
-                                if (softwareOnly && !strictActive && selectedTask.canClassifyOrdinaryTask()) {
-                                    state = state.copy(tasks = state.tasks.map {
-                                        if (it == selectedTask) it.classifiedForBridge(category) else it
-                                    })
-                                }
-                            },
                             onEdit = { task, title ->
                                 if (!strictActive && !task.isBridgeDraft && task.missionSource != MissionSource.Daily) {
                                     state = state.editTask(task, title)
@@ -1997,7 +1992,6 @@ private fun TasksScreen(
     validationStatus: String?,
     onValidateMissions: () -> Unit,
     onAdd: (String) -> Unit,
-    onClassify: (DailyTask, String?) -> Unit,
     onEdit: (DailyTask, String) -> Unit,
     onDelete: (DailyTask) -> Unit,
     onTaskChecked: (DailyTask, Boolean) -> Unit,
@@ -2033,6 +2027,20 @@ private fun TasksScreen(
             addProofShots(decoded)
         }
     }
+    val labelsFile = remember { TaskLabelStore(context.noBackupFilesDir) }
+    var labels by remember { mutableStateOf(if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME)
+        runCatching { labelsFile.open(state.tasks,state.lastResetDay) }.getOrNull() else null) }
+    var labelTargets by remember(state.lastResetDay) { mutableStateOf<Set<String>?>(null) }
+    labelTargets?.let { initial ->
+        val current = labels
+        if (current == null) {
+            AlertDialog(onDismissRequest = { labelTargets = null }, text = { Text("本机分类读取失败，原文件已保留。") },
+                confirmButton = { TextButton(onClick = { labelTargets = null }) { Text("关闭") } })
+        } else TaskLabelDialog(state.tasks,state.lastResetDay,initial,current,save = { next ->
+            labelsFile.save(current,next)
+            labels = next
+        },dismiss = { labelTargets = null })
+    }
     var showArchivedDrafts by remember { mutableStateOf(false) }
     val visibleTasks = state.tasks.filter { !it.bridgeArchived || showArchivedDrafts }.filter {
         !it.completed || it.id in completingIds ||
@@ -2059,6 +2067,9 @@ private fun TasksScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = Muted,
                 )
+            }
+            if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME) TextButton(onClick = { labelTargets = emptySet() }) {
+                Text("管理本机分类 · 批量修改")
             }
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2218,34 +2229,16 @@ private fun TasksScreen(
                                 if (task.bridgeCategory != null) {
                                     val category = ordinaryCategories[task.bridgeCategory] ?: "未知分类"
                                     val schedule = if (task.bridgeSchedule == "once") "一次性" else "每日"
-                                    Text("$category · $schedule", color = Muted, fontSize = 11.sp)
+                                    Text("Bridge 业务 · $category · $schedule", color = Muted, fontSize = 11.sp)
                                     task.bridgeDetails?.takeIf { it.isNotBlank() }?.let { Text(it, color = Muted, fontSize = 12.sp) }
                                     task.bridgeAcceptance?.takeIf { it.isNotBlank() }?.let { Text("完成标准：$it", color = Muted, fontSize = 12.sp) }
                                     task.bridgeDueAt?.let { Text("截止 $it", color = Muted, fontSize = 11.sp) }
                                 }
-                                if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME && !task.isBridgeDraft) {
-                                    if (!strictActive && task.canClassifyOrdinaryTask() && !task.bridgeArchived) {
-                                        var choose by remember(task.id, task.bridgeCategory) { mutableStateOf(false) }
-                                        val label = ordinaryCategories[task.categoryForBridge()] ?: "待分类，暂不共享"
-                                        TextButton(onClick = { choose = !choose }) { Text("Bridge · $label · 更改分类") }
-                                        if (choose) {
-                                            Text("仅限普通任务，分类后按已有授权共享。", fontSize = 11.sp)
-                                            Row(Modifier.horizontalScroll(rememberScrollState())) {
-                                                ordinaryCategories.forEach { (value, name) ->
-                                                    TextButton(onClick = { choose = false; onClassify(task, value) }) { Text(name) }
-                                                }
-                                            }
-                                            if (task.bridgeCategory != null) TextButton(onClick = {
-                                                choose = false
-                                                onClassify(task, null)
-                                            }) { Text("恢复自动识别") }
-                                        }
-                                    } else {
-                                        task.taskExclusion()?.let { Text("Bridge 仅本机 · ${it.label} · ${task.diagnosticTag()}", color = Muted, fontSize = 11.sp) }
+                                if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME) {
+                                    TextButton(onClick = { labelTargets = setOf(task.seriesKey) }) {
+                                        Text("本机分类 · " + (labels?.label(task,state.lastResetDay) ?: "读取失败") + "  ›")
                                     }
-                                }
-                                task.validationReason?.let {
-                                    Text(it, color = Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    task.taskExclusion()?.let { Text("Bridge 仅本机 · ${it.label} · ${task.diagnosticTag()}", color = Muted, fontSize = 11.sp) }
                                 }
                             }
                             if (task.isBridgeDraft) {
@@ -4789,8 +4782,13 @@ internal fun AppState.withDailyReset(
         null
     }
 
+    // A background settlement may have committed today before the first foreground reset.
+    val settledToday = if (legacyTimerEffects) emptyMap() else tasks.filter {
+        it.completed && it.rewardClaimedDay == today && it.isOriginalSoftwareTask()
+    }.associateBy { it.id }
     val resetTasks = tasks.map { task ->
         when {
+            task.id in settledToday -> task
             task.isBridgeDraft || (!legacyTimerEffects && (task.bridgeArchived || task.bridgeSchedule == "once")) -> task
             task.completed -> task.copy(
                 completed = false,
@@ -4817,7 +4815,7 @@ internal fun AppState.withDailyReset(
     val dailyIds = DAILY_AUTO_MISSIONS.map { it.id }.toSet()
     val userTasks = resetTasks.filterNot { it.id in dailyIds }
     val freshDailyTasks = DAILY_AUTO_MISSIONS.map { mission ->
-        mission.copy(completed = false, rewardClaimedDay = null)
+        settledToday[mission.id] ?: mission.copy(completed = false, rewardClaimedDay = null)
     }
     val allTasks = freshDailyTasks + userTasks
 

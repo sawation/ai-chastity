@@ -3,6 +3,8 @@ package com.roulete.chastity.bridge
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.roulete.chastity.BetalockerDao
+import com.roulete.chastity.toDailyTask
+import org.json.JSONObject
 import java.util.UUID
 
 // Grant and call rows never include task text. A short-lived inbox row contains only the
@@ -78,8 +80,9 @@ internal class BridgeAccess(private val dao: BetalockerDao, val pair: String) {
         val active = grant(scope) ?: return false
         if (active.nonce != ticket.grant || !active.permits(pair, scope, now, ticket.automatic, paused())) return false
         val previous = dao.businessRow("call:$id")
-        if (previous != null && (previous.result != "Waiting" || previous.pairing != pair || previous.scope != scope.name ||
+        if (previous != null && (previous.result != "Waiting" && !(request.softwareCompletion && previous.result == "Executing") || previous.pairing != pair || previous.scope != scope.name ||
                 (!request.decline && previous.nonce != ticket.grant))) return false
+        if (ticket.automatic && request.softwareCompletion && previous?.result == "Waiting") return false
         if (ticket.automatic && (request.decline || request.issuedAt.toEpochMilli() < active.issued)) return false
         if (request.shareCompletionBalances) {
             val read = grant(BusinessScope.PointsRead) ?: return false
@@ -100,6 +103,11 @@ internal class BridgeAccess(private val dao: BetalockerDao, val pair: String) {
         }
         if (status != "Waiting") {
             dao.removeInbox("inbox:$id")
+            if (request.softwareCompletion && !request.decline) {
+                titleGrant(now)?.takeIf { it.issued <= request.issuedAt.toEpochMilli() }?.let {
+                    dao.saveBusinessRow(it.copy(id = "titles:$id"))
+                }
+            }
             if (row.singleUse) dao.saveBusinessRow(row.copy(result = id))
             if (request.shareCompletionBalances) grant(BusinessScope.PointsRead)?.takeIf { it.singleUse }?.let {
                 dao.saveBusinessRow(it.copy(result = id))
@@ -142,6 +150,42 @@ internal class BridgeAccess(private val dao: BetalockerDao, val pair: String) {
         entries.filter { it.expiry <= now }.forEach { dao.removeInbox(it.id) }
     }
 
+    // Completion receipts stay title-free at rest. A read grant must already exist when
+    // the operation was issued and still match at dispatch, including outbox retries.
+    private fun titleGrant(now: Long) = grant(BusinessScope.TasksRead)?.takeIf {
+        !it.singleUse && it.permits(pair, BusinessScope.TasksRead, now, true, paused())
+    }
+
+    fun withPermittedTitles(receipt: BridgeDraftReceipt): BridgeDraftReceipt {
+        val report = receipt.completionReport() ?: return receipt
+        val row = dao.businessRow("titles:${receipt.operationId}") ?: return receipt
+        if (row.pairing != pair || row.nonce != titleGrant(System.currentTimeMillis())?.nonce) return receipt
+        val device = UUID.fromString(pair.substringBefore(':'))
+        val tasks = dao.getOriginalCustomMissions().map { it.toDailyTask() }.filter { it.isOriginalSoftwareTask() }
+        var added = false
+        for (item in report.items()) {
+            if (item.isNull("revision") || item.optString("reason") == "task_unavailable") continue
+            val task = tasks.singleOrNull { it.bridgeTaskReference(device) == item.optString("task_ref") &&
+                it.bridgeRevision == item.getInt("revision") } ?: continue
+            item.put("title", task.title)
+            added = true
+        }
+        return if (added) receipt.copy(taskReportJson = report.toString()) else receipt
+    }
+
+    fun ledgerMatches(receipt: BridgeDraftReceipt): Boolean {
+        val device = receipt.sandboxDevice ?: return false
+        receipt.earnedPoints?.let { return dao.verifiedBridgeAward(receipt.operationId, device, it) }
+        if (receipt.requestDigest?.startsWith("batch:") != true || receipt.outcome != "applied") return true
+        return runCatching {
+            val items = checkNotNull(receipt.completionReport()).items()
+            items.size in 1..8 && items.all {
+                it.getString("status") == "failed" || it.getString("status") == "applied" &&
+                    dao.verifiedBridgeAward(it.getString("ledger_id"), device, it.getInt("earned_points"))
+            }
+        }.getOrDefault(false)
+    }
+
     // A one-shot decision permits re-sending the same stored response, never the next request.
     fun deliverable(receipt: BridgeDraftReceipt, automatic: Boolean): Boolean {
         val call = dao.businessRow("call:${receipt.operationId}")
@@ -159,3 +203,10 @@ internal class BridgeAccess(private val dao: BetalockerDao, val pair: String) {
         return row.permits(pair, disclosure, System.currentTimeMillis(), false, paused(), receipt.operationId)
     }
 }
+
+internal fun BridgeDraftReceipt.completionReport(): JSONObject? =
+    taskReportJson?.let { JSONObject(it) }?.takeIf { it.has("batch") || it.has("task_ref") }
+
+internal fun JSONObject.items(): List<JSONObject> = optJSONArray("batch")?.let { array ->
+    List(array.length()) { array.getJSONObject(it) }
+} ?: listOf(this)

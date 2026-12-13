@@ -257,7 +257,7 @@ internal fun BridgeSandboxDraftDialog(
                     "no_active_timer" -> "没有正在运行的纯软件倒计时"
                     "timer_limit" -> "超出计时增量上限"
                     "timer_unavailable" -> "当前计时未被批准用于纯软件调整"
-                    else -> "所选记录不能执行此操作"
+                    else -> if (draft.softwareCompletion) completionReason(result.receipt?.reason.orEmpty()) else "所选记录不能执行此操作"
                 }
                 BridgeDraftStatus.Stale -> if (draft.pointsChange != null) "余额版本已变化，未调整" else "记录版本已变化，请重新提交"
             }

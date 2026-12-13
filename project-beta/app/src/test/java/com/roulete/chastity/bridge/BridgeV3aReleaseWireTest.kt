@@ -4,6 +4,9 @@ import com.roulete.chastity.AppMetaEntity
 import com.roulete.chastity.AppState
 import com.roulete.chastity.DailyTask
 import com.roulete.chastity.toMetaEntity
+import com.roulete.chastity.toEntity
+import com.roulete.chastity.MissionDifficulty
+import com.roulete.chastity.MissionValidationStatus
 import java.io.Closeable
 import java.io.IOException
 import java.time.Instant
@@ -234,6 +237,8 @@ class BridgeV3aReleaseWireTest {
         val daoType = com.roulete.chastity.BetalockerDao::class.java
         val fixture = java.lang.reflect.Proxy.newProxyInstance(daoType.classLoader, arrayOf(daoType)) { _, method, args ->
             when (method.name) {
+                "getOriginalCustomMissions" -> rows.state.tasks.map { it.toEntity() }
+                "verifiedBridgeAward" -> rows.state.history.any { it.id == args[0] && it.pointsDelta == args[2] }
                 "businessInbox" -> records.values.filter { it.id.startsWith("inbox:") && it.pairing == args[0] }
                 "removeInbox" -> { records.remove(args[0]); null }
                 "pendingBridgeDraftReceipts" -> rows.pending(device)
@@ -268,7 +273,13 @@ class BridgeV3aReleaseWireTest {
                         override fun available() = true
                         override fun <T> atomic(block: () -> T) = block()
                         override suspend fun automatic(ready: BridgeDraftRequest, gate: () -> Boolean): BridgeDraftResult {
-                            val result = if (ready.taskManagement != null) {
+                            val result = if (ready.softwareCompletion) {
+                                check(automaticEvidence(ready,rows.state.tasks) { error("no extra task authorization") })
+                                val authorized = { gate() && access.accepts(ready,ready.ticket!!,System.currentTimeMillis()) }
+                                if (ready.batch.isNotEmpty()) BridgeBatch(rows,{now}).complete(ready,rows.state,authorized)
+                                else BridgeSoftwareSettlementWriter(rows,{now}).complete(
+                                    ready.selectOrdinaryTarget(rows.state.tasks,device),rows.state,authorized)
+                            } else if (ready.taskManagement != null) {
                                 val preview = softwareTaskReadPreview(rows.state.tasks,ready.taskManagement,device)
                                 val stamp = softwareTaskReadStamp(preview,device)
                                 BridgeSoftwareTaskWriter(rows) { now }.run(ready.copy(approvedTaskRead = stamp),rows.state,gate)
@@ -332,6 +343,55 @@ class BridgeV3aReleaseWireTest {
                         assertFalse(answer.toString().contains("私聊"))
                         assertTrue(access.pending().isEmpty())
                         assertEquals("业务回执已送达",engine.view().run.businessStatus)
+
+                        fixture.saveBusinessRow(accessGrant(pair,BusinessScope.Complete,AccessMode.Auto,
+                            GrantTerm.Permanent,now.toEpochMilli()-1))
+                        rows.state = rows.state.copy(lastResetDay = now.atZone(ZoneId.systemDefault()).toLocalDate().toString(),
+                            tasks = rows.state.tasks.map { if (it.id == "ordinary")
+                                it.copy(validationStatus=MissionValidationStatus.Validated,difficulty=MissionDifficulty.Easy,
+                                    rewardTokens=5,bridgeAcceptance="阅读两页") else it })
+                        fun target(index:Int, rev:Int=0) = JSONObject().put("task_ref",rows.state.tasks[index].bridgeTaskReference(device))
+                            .put("expected_task_revision",rev)
+                        suspend fun sync() = engine.syncInBackground(ledger.background().lease!!)
+                        val batch = worker.queue("sandbox_complete_ordinary_tasks",JSONObject().put("targets",
+                            org.json.JSONArray().put(target(0)).put(target(1)).put(target(2))))
+                        worker.loseNextReceiptResponse = true
+                        assertEquals(BridgeBackgroundResult.Retry,sync())
+                        val items = worker.status(batch).getJSONObject("batch_report").getJSONArray("batch")
+                        assertEquals(5,items.getJSONObject(0).getInt("earned_points"))
+                        assertEquals("复习单词",items.getJSONObject(0).getString("title"))
+                        assertEquals("review_required",items.getJSONObject(1).getString("reason"))
+                        assertEquals(0,items.getJSONObject(1).getInt("earned_points"))
+                        assertEquals("task_unavailable",items.getJSONObject(2).getString("reason"))
+                        assertFalse(items.getJSONObject(2).has("title"))
+                        assertTrue(items.getJSONObject(2).isNull("revision"))
+                        assertEquals(22,rows.state.betaTokens)
+                        assertFalse(rows.pending(device).single().taskReportJson!!.contains("复习单词"))
+                        fixture.saveBusinessRow(accessGrant(pair,BusinessScope.TasksRead,AccessMode.Deny,GrantTerm.Once,now.toEpochMilli()))
+                        assertEquals(BridgeBackgroundResult.Completed,sync())
+                        assertTrue(rows.pending(device).isEmpty())
+                        val sameCycle = worker.queue("sandbox_complete_ordinary_task",target(0,1))
+                        assertEquals(BridgeBackgroundResult.Completed,sync())
+                        val failure = worker.status(sameCycle).getJSONObject("completion_report")
+                        assertEquals("already_completed",failure.getString("reason"))
+                        assertFalse(failure.has("title"))
+                        assertEquals(22,rows.state.betaTokens)
+                        rows.state = rows.state.copy(tasks=rows.state.tasks.map { if (it.id == "life")
+                            it.copy(validationStatus=MissionValidationStatus.Validated,difficulty=MissionDifficulty.Medium,
+                                rewardTokens=7,bridgeRevision=1) else it })
+                        val single = worker.queue("sandbox_complete_ordinary_task",target(1,1))
+                        assertEquals(BridgeBackgroundResult.Completed,sync())
+                        assertEquals(7,worker.status(single).getInt("earned_points"))
+                        assertFalse(worker.status(single).getJSONObject("completion_report").has("title"))
+                        assertEquals(29,rows.state.betaTokens)
+                        assertTrue(access.pending().isEmpty())
+                        val old = worker.queue("sandbox_complete_ordinary_task",target(1,2))
+                        val recovered = api.claimSandboxDraft(vault.read(),device,true,softwareCompletion=true)
+                        assertEquals(old,recovered!!.operationId.toString())
+                        assertEquals(BridgeBackgroundResult.Completed,sync())
+                        assertEquals("NeedsCheck",records["call:$old"]!!.result)
+                        assertEquals("processing",worker.status(old).getString("status"))
+                        assertEquals(29,rows.state.betaTokens)
                     }
                 }
             }

@@ -562,3 +562,47 @@ test("MCP advertises life only for current ordinary create and update", () => {
         assert.deepEqual(category(action+"_task_draft"),["study","exercise"]);
     }
 });
+
+test("v19 distinguishes a fresh claim from a processing replay even in the same millisecond", async () => {
+    const f = fixture();
+    const args = {namespace,device_id:device,idempotency_key:key,task_ref:"c".repeat(64),expected_task_revision:2};
+    const queued = await callSandboxTaskDraftTool("sandbox_complete_ordinary_task",args,
+        {db:f.db,clock:()=>fixed,owner:"fixture-owner",canTargetDevice:async()=>true});
+    const claim = async body => (await (await f.mobile("claim",body)).json()).operation;
+    const input = {software_completion:1,completion_protocol:2,held_operation_ids:[]};
+    assert.equal((await claim(input)).recovered_claim,false);
+    assert.equal((await claim(input)).recovered_claim,true);
+    assert.equal((await claim({software_completion:1})).recovered_claim,undefined);
+    assert.equal(await claim({...input,held_operation_ids:[queued.operation_id]}),null);
+    const basic = {operation_id:queued.operation_id,idempotency_key:key,status:"failed",
+        recorded_at:new Date(fixed).toISOString(),reason:"review_required"};
+    const report = {task_ref:args.task_ref,completed:false,earned_points:0,reason:basic.reason,revision:2};
+    for (const change of [{earned_points:5},{completed:true},{revision:-1},{title:"隐私"},{reason:"stale_revision"}]) {
+        assert.equal((await f.mobile("receipt",{...basic,completion_report:{...report,...change}})).status,400);
+    }
+    assert.equal((await f.mobile("receipt",{...basic,completion_report:report})).status,200);
+    const read = await f.tool("get",{namespace,operation_id:queued.operation_id});
+    assert.equal(read.status,"failed");
+    assert.deepEqual(read.completion_report,report);
+    f.sqlite.close();
+});
+
+test("v19 batch permits redacted retry only, never a changed outcome or protected title", async () => {
+    const f = fixture();
+    const targets = ["c","d"].map(char => ({task_ref:char.repeat(64),expected_task_revision:0}));
+    const queued = await callSandboxTaskDraftTool("sandbox_complete_ordinary_tasks",
+        {namespace,device_id:device,idempotency_key:key,targets},
+        {db:f.db,clock:()=>fixed,owner:"fixture-owner",canTargetDevice:async()=>true});
+    await f.mobile("claim",{software_completion:1,software_batch:1,completion_protocol:2,held_operation_ids:[]});
+    const ok = {...targets[0],status:"applied",revision:1,earned_points:5,completed:true,ledger_id:wrongDevice};
+    const failed = {...targets[1],status:"failed",revision:null,earned_points:0,completed:false,reason:"task_unavailable"};
+    const send = async (a,b) => (await f.mobile("receipt",{operation_id:queued.operation_id,idempotency_key:key,
+        status:"applied",recorded_at:new Date(fixed).toISOString(),batch_report:{batch:[a,b]}})).status;
+    assert.equal(await send(ok,{...failed,title:"普通任务"}),400);
+    assert.equal(await send(ok,{...failed,earned_points:5}),400);
+    assert.equal(await send({...ok,title:"复习单词"},failed),200);
+    assert.equal(await send(ok,failed),200);
+    assert.equal(await send({...ok,title:"整理书桌"},failed),409);
+    assert.equal(await send({...ok,earned_points:7},failed),409);
+    f.sqlite.close();
+});

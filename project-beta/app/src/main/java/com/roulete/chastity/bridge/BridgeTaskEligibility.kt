@@ -13,7 +13,7 @@ internal val ordinaryCategories = linkedMapOf("study" to "学习", "exercise" to
 internal enum class TaskExclusion(val label: String) {
     Draft("旧草稿"), Source("来源不支持"), Character("角色任务"), Protected("受保护的系统任务"),
     SensitiveTitle("标题涉及隐私或受限内容"), SensitiveDetails("要求、标准或审核记录涉及受限内容"),
-    Invalid("分类、周期、版本或奖励格式不兼容"), Unclassified("待本人分类"),
+    Invalid("分类、周期、版本或奖励格式不兼容"), Unclassified("业务类别未识别"),
 }
 
 // Restrict automatic recognition to ordinary chores and routines. Ambiguous legacy titles
@@ -105,8 +105,8 @@ internal fun MissionEntity.localTaskDiagnostic(): TaskDiagnostic {
     val schedule = if (task.ordinaryTaskSchedule() == "once") "一次性" else "每日"
     val state = if (bridgeArchived) "已归档" else if (completed) "已完成" else "未完成"
     val action = when (reason) {
-        null -> if (task.canClassifyOrdinaryTask() && !bridgeArchived && !completed) "可共享 · 分类有误可在任务页更正" else "可共享"
-        TaskExclusion.Unclassified -> if (!bridgeArchived && !completed) "待本人分类 · 在任务页选择学习、运动或生活" else "未分类 · 已结束，保留原记录"
+        null -> "可共享 · 本机分类不改变业务范围"
+        TaskExclusion.Unclassified -> "未识别普通业务类别 · 本机分类不会开启共享"
         else -> reason.label + " · 仅本机处理"
     }
     return TaskDiagnostic("$display\n$source · $category · $schedule · $state\n$action", reason)

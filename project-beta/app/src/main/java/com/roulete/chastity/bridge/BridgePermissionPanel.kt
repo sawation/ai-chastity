@@ -21,8 +21,6 @@ internal fun PermissionPanel(dao: BetalockerDao, access: BridgeAccess, section: 
     val pair = access.pair
     val device = UUID.fromString(pair.substringBefore(':'))
     var selection by remember(pair) { mutableStateOf<BusinessScope?>(null) }
-    var mode by remember(pair) { mutableStateOf(AccessMode.Ask) }
-    var term by remember(pair) { mutableStateOf(GrantTerm.Once) }
     var history by remember(pair) { mutableStateOf(section == BridgeSection.History) }
     val calls = dao.recentBusinessCalls(pair)
     val paused = access.paused()
@@ -35,52 +33,49 @@ internal fun PermissionPanel(dao: BetalockerDao, access: BridgeAccess, section: 
         TextButton(onClick = { access.pause(!paused); refresh() }) { Text(if (paused) "恢复自动执行" else "暂停全部自动执行") }
         TextButton(onClick = { dao.revokeBusiness(pair); selection = null; refresh() }) { Text("撤销全部业务授权") }
         BusinessScope.entries.filter(section::includes).forEach { capability ->
-            val grant = access.grant(capability)
-            val available = grant?.permits(pair, capability, System.currentTimeMillis(), false, paused) == true
-            val label = when {
-                grant == null || grant.mode == AccessMode.Deny.name -> "禁止"
-                !available -> if (grant.result.isNotEmpty()) "已用完" else "已失效"
-                else -> AccessMode.valueOf(grant.mode).label + " · " + when {
-                    grant.singleUse -> "仅本次"
-                    grant.expiry == Long.MAX_VALUE -> "直到撤销"
-                    else -> "至 ${localTime(grant.expiry)}"
-                }
-            }
-            val last = dao.lastBusinessCall(pair, capability.name)
+            val effective = access.configuration(capability, System.currentTimeMillis())
+            val grant = effective.row
             TextButton(onClick = {
                 selection = if (selection == capability) null else capability
-                mode = AccessMode.Ask
-                term = GrantTerm.Once
-            }) { Text("${capability.label}  $label" + (last?.let { "\n最近 ${localTime(it.issued)} · ${businessResult(it.result)}" } ?: "")) }
+            }) { Text("${capability.label} · 当前 ${effective.label}") }
             if (selection == capability) {
+                val initial = effective.draft()
+                var draft by remember(pair, capability, grant) { mutableStateOf(initial) }
+                val last = dao.lastBusinessCall(pair, capability.name)
+                last?.let { Text("上次请求 · ${localTime(it.issued)} · ${businessResult(it.result)}") }
+                if (capability == BusinessScope.Complete) {
+                    Text("自动模式下，指定版本的完成请求即为完成申报。按已审核的奖励逐项结算，不需每天核实。未指定任务仍须本人选择。")
+                    Text("仅在普通任务读取也持续允许自动执行时附带名称。")
+                }
                 TextButton(onClick = {
                     dao.saveBusinessRow(accessGrant(pair, capability, AccessMode.Deny, GrantTerm.Once, System.currentTimeMillis()))
                     selection = null
                     refresh()
                 }) { Text("禁止并撤销本项") }
+                Text(if (effective.available && draft == initial) "编辑授权" else "草稿 · 尚未保存")
                 TextButton(enabled = editable, onClick = {
-                    mode = if (mode == AccessMode.Ask) AccessMode.Auto else AccessMode.Ask
-                }) { Text("执行方式 · ${mode.label}（点按切换）") }
+                    draft = draft.copy(mode = if (draft.mode == AccessMode.Ask) AccessMode.Auto else AccessMode.Ask)
+                }) { Text("执行方式 · ${draft.mode.label}  ›") }
                 TextButton(enabled = editable, onClick = {
-                    term = GrantTerm.entries[(term.ordinal + 1) % GrantTerm.entries.size]
-                }) { Text("有效期 · ${term.label}（点按切换）") }
-                TextButton(enabled = editable, onClick = {
-                    dao.saveBusinessRow(accessGrant(pair, capability, mode, term, System.currentTimeMillis()))
+                    draft = draft.copy(term = GrantTerm.entries[(draft.term.ordinal + 1) % GrantTerm.entries.size])
+                }) { Text("有效期 · ${draft.term.label}  ›") }
+                TextButton(enabled = editable && (!effective.available || draft != initial), onClick = {
+                    if (access.grant(capability) == grant) {
+                        dao.saveBusinessRow(accessGrant(pair, capability, draft.mode, draft.term, System.currentTimeMillis()))
+                    }
+                    selection = null
                     refresh()
-                }) { Text("保存 · ${capability.label} · ${mode.label} · ${term.label}") }
-                if (available && grant?.mode == AccessMode.Auto.name &&
-                    capability in setOf(BusinessScope.Review, BusinessScope.Complete)) {
+                }) { Text("保存授权") }
+                if (effective.available && grant?.mode == AccessMode.Auto.name && capability == BusinessScope.Review) {
                     val day = LocalDate.now()
-                    Text("还需本人核实下列任务。仅限今天、当前版本和本次授权，改动后须重新核实。")
+                    Text("仅用于草稿审核，今天核准的版本及奖励如下。完成已审核任务无需此步骤。")
                     dao.getOriginalCustomMissions().map { it.toDailyTask() }.filter {
                         it.isOriginalSoftwareTask() && !it.completed && !it.bridgeArchived &&
-                            if (capability == BusinessScope.Review) it.validationStatus == MissionValidationStatus.Draft && it.rewardTokens == 0
-                            else it.isOrdinarySoftwareRewardCandidate()
+                            it.validationStatus == MissionValidationStatus.Draft && it.rewardTokens == 0
                     }.forEach { task ->
                         val id = task.evidenceId(device, grant.nonce, day)
                         val allowed = dao.businessRow(id) != null
-                        val action = if (capability == BusinessScope.Review)
-                            "已审核 · 同意 ${(task.difficulty ?: MissionDifficulty.Easy).tokens} 点" else "本人已按标准完成 · +${task.rewardTokens}"
+                        val action = "已审核 · 同意 ${(task.difficulty ?: MissionDifficulty.Easy).tokens} 点"
                         Text("${task.title} · v${task.bridgeRevision}")
                         task.bridgeDetails?.let { Text(it) }
                         task.bridgeAcceptance?.let { Text("标准 · $it") }
@@ -103,7 +98,53 @@ internal fun PermissionPanel(dao: BetalockerDao, access: BridgeAccess, section: 
         val receipt = dao.businessReceipt(op)
         receipt?.let {
             Text((it.reason ?: it.outcome.orEmpty()) + if (it.deliveredAt == null) " · 待回执" else " · 已回执")
-            if (it.requestDigest?.startsWith("batch:") == true) it.taskReportJson?.let { report -> Text(report) }
+            if (item.scope == BusinessScope.Complete.name) {
+                access.withPermittedTitles(it).completionReport()?.items()?.forEach { entry ->
+                    val name = entry.optString("title").ifBlank { entry.optString("task_ref").take(10) }
+                    val result = if (entry.optBoolean("completed", entry.optString("status") == "applied"))
+                        "已结算 +${entry.optInt("earned_points", it.earnedPoints ?: 0)} 点"
+                    else completionReason(entry.optString("reason"))
+                    Text("$name · $result" + if (entry.isNull("revision")) "" else " · v${entry.getInt("revision")}")
+                }
+            }
         }
     }
+}
+
+internal data class PermissionDraft(val mode: AccessMode, val term: GrantTerm)
+internal data class PermissionConfiguration(val row: BridgeAccessRow?, val available: Boolean, val label: String) {
+    fun draft(): PermissionDraft {
+        if (!available || row == null) return PermissionDraft(AccessMode.Ask, GrantTerm.Once)
+        val term = when {
+            row.singleUse -> GrantTerm.Once
+            row.expiry == Long.MAX_VALUE -> GrantTerm.Permanent
+            else -> GrantTerm.entries.firstOrNull { it.days * 86_400_000L == row.expiry - row.issued } ?: GrantTerm.Once
+        }
+        return PermissionDraft(AccessMode.valueOf(row.mode), term)
+    }
+}
+
+internal fun BridgeAccess.configuration(scope: BusinessScope, now: Long): PermissionConfiguration {
+    val row = grant(scope)
+    val paused = paused()
+    val valid = row?.permits(pair, scope, now, false, paused) == true
+    val label = when {
+        row == null || row.mode == AccessMode.Deny.name -> "禁止"
+        !valid -> if (row.singleUse && row.result.isNotEmpty()) "已用完" else "已失效"
+        else -> AccessMode.valueOf(row.mode).label + " · " + when {
+            row.singleUse -> "仅本次"
+            row.expiry == Long.MAX_VALUE -> "直到撤销"
+            else -> "至 ${localTime(row.expiry)}"
+        } + if (paused && row.mode == AccessMode.Auto.name) " · 已暂停" else ""
+    }
+    return PermissionConfiguration(row, valid, label)
+}
+
+internal fun completionReason(code: String) = when (code) {
+    "review_required" -> "未通过当前周期的原生审核"
+    "already_completed" -> "本周期已完成或已发奖"
+    "reward_invalid" -> "难度与核准奖励不符"
+    "stale_revision" -> "版本或本机状态已变化"
+    "cycle_changed" -> "业务日期已变化"
+    else -> "未执行 · 任务不可用"
 }
