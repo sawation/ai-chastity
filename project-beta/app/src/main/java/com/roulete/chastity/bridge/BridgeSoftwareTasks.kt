@@ -45,27 +45,12 @@ internal data class BridgeSoftwareTaskChange(
         if (versionRequired != (expectedRevision != null) || expectedRevision?.let { it !in 0 until Int.MAX_VALUE } == true) return false
         if (action.editsContent != (content != null)) return false
         val supplied = content ?: return true
-        return ordinaryTaskTitle(supplied.title) && safeDraftText(supplied.details, 0, 480) &&
-            !excludedActivity.containsMatchIn(supplied.details) &&
-            supplied.acceptance?.let { safeDraftText(it, 1, 320) && !excludedActivity.containsMatchIn(it) } != false &&
-            supplied.category in setOf("study", "exercise") &&
+        return ordinaryContentTitle(supplied.title, supplied.category) && ordinaryText(supplied.details, 0, 480) &&
+            supplied.acceptance?.let { ordinaryText(it, 1, 320) } != false &&
             supplied.schedule in setOf("once", "daily") &&
             supplied.dueAt?.let { it >= issuedAt && it <= issuedAt.plusSeconds(366L * 86_400L) } != false
     }
 }
-
-private fun ordinaryTaskTitle(title: String) = safeDraftText(title, 1, 80) &&
-    ordinaryActivity.containsMatchIn(title) && !excludedActivity.containsMatchIn(title)
-
-internal fun DailyTask.isOriginalSoftwareTask(): Boolean =
-    (ordinaryActivity.containsMatchIn(title) || bridgeCategory in setOf("study", "exercise")) && canClassifyOrdinaryTask()
-
-internal fun DailyTask.canClassifyOrdinaryTask(): Boolean =
-    !isBridgeDraft && missionSource in setOf(MissionSource.Custom, MissionSource.Template, MissionSource.Daily) &&
-        id !in setOf("daily_health_check", "daily_lock_secure", "daily_hygiene", "daily_reflection") &&
-        safeDraftText(title, 1, 80) && !excludedActivity.containsMatchIn(title) && rewardTokens in 0..20 && bridgeRevision >= 0 &&
-        bridgeSchedule in setOf(null, "daily", "once") && bridgeCategory in setOf(null, "study", "exercise") &&
-        listOfNotNull(bridgeDetails, bridgeAcceptance).all { safeDraftText(it, 0, 480) && !excludedActivity.containsMatchIn(it) }
 
 internal fun DailyTask.ordinaryTaskSchedule(): String = if (bridgeSchedule == "once") "once" else "daily"
 
@@ -184,10 +169,10 @@ internal class BridgeSoftwareTaskWriter(
 
     private fun isAllowed(task: DailyTask, action: BridgeOrdinaryTaskAction) = when (action) {
         BridgeOrdinaryTaskAction.Get, BridgeOrdinaryTaskAction.ListTasks -> true
-        BridgeOrdinaryTaskAction.Update -> !task.completed && !task.bridgeArchived
+        BridgeOrdinaryTaskAction.Update -> !task.nativeHygiene() && !task.completed && !task.bridgeArchived
         BridgeOrdinaryTaskAction.Review -> !task.completed && !task.bridgeArchived && task.validationStatus == MissionValidationStatus.Draft &&
             task.rewardTokens == 0 && task.rewardClaimedDay == null
-        BridgeOrdinaryTaskAction.Archive -> !task.bridgeArchived
+        BridgeOrdinaryTaskAction.Archive -> !task.nativeHygiene() && !task.bridgeArchived
         BridgeOrdinaryTaskAction.Create -> false
     }
 
@@ -223,7 +208,7 @@ internal class BridgeSoftwareTaskWriter(
                 if (validationStatus == MissionValidationStatus.Draft) difficulty?.let { put("proposed_difficulty", it.name) }
                 difficulty?.takeIf { it.tokens == rewardTokens }?.let { put("difficulty", it.name) }
                 put("schedule", ordinaryTaskSchedule())
-                bridgeCategory?.takeIf { it in setOf("study", "exercise") }?.let { put("category", it) }
+                categoryForBridge()?.let { put("category", it) }
             }
             if (details) {
                 bridgeAcceptance?.takeIf { safeDraftText(it, 1, 320) && !excludedActivity.containsMatchIn(it) }?.let { put("acceptance", it) }
@@ -240,6 +225,9 @@ internal class BridgeSoftwareTaskWriter(
         else -> BridgeDraftStatus.Unavailable
     }
 }
+
+// A display-only tag for correlating masked diagnostic entries with the native task page.
+internal fun DailyTask.diagnosticTag() = digestTaskFields("local-diagnostic", id).take(8)
 
 private fun digestTaskFields(vararg fields: String?): String {
     val canonical = buildString { fields.forEach { if (it == null) append("-1:") else append(it.length).append(':').append(it) } }

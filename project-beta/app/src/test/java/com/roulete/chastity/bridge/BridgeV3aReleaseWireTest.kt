@@ -175,6 +175,39 @@ class BridgeV3aReleaseWireTest {
                 assertTrue(confirm(batchClaim).settlements.isEmpty())
                 assertTrue(roomModel.pending(device).isEmpty())
 
+                // A v18 ordinary life action uses the same authenticated serializer and receipt queue.
+                val createLife = worker.queue("sandbox_create_ordinary_task", JSONObject()
+                    .put("title","整理书桌").put("category","life").put("schedule","once").put("difficulty","Easy"))
+                val incoming = checkNotNull(claim(writeTasks = setOf(BridgeOrdinaryTaskAction.Create)))
+                assertEquals("life",incoming.taskManagement?.content?.category)
+                val life = confirm(incoming).originalTask!!.task
+                assertEquals(0,life.rewardTokens)
+                claim(fetch = false)
+                assertEquals("applied",worker.status(createLife).getString("status"))
+                val lifeRef = life.bridgeTaskReference(device)
+                val reviewArgs = JSONObject().put("task_ref",lifeRef).put("expected_task_revision",0)
+                val reviewLife = worker.queue("sandbox_review_ordinary_task",reviewArgs)
+                val validated = confirm(checkNotNull(claim(writeTasks=setOf(BridgeOrdinaryTaskAction.Review)))).originalTask!!.task
+                assertEquals(5,validated.rewardTokens)
+                claim(fetch = false)
+                assertEquals("applied",worker.status(reviewLife).getString("status"))
+                val done = worker.queue("sandbox_complete_ordinary_task",JSONObject()
+                    .put("task_ref",lifeRef).put("expected_task_revision",validated.bridgeRevision))
+                val targeted = checkNotNull(claim(complete=true)).copy(selectedTask=life.id)
+                assertEquals(BridgeDraftStatus.Saved,confirm(targeted).status)
+                assertNull(confirm(targeted).settlement)
+                claim(fetch=false)
+                assertEquals(5,worker.status(done).getInt("earned_points"))
+                assertEquals(34,roomModel.state.betaTokens)
+                val getLife = worker.queue("sandbox_get_ordinary_task",JSONObject().put("task_ref",lifeRef))
+                val get = checkNotNull(claim(readTask=true))
+                val stamp = softwareTaskReadStamp(softwareTaskReadPreview(roomModel.state.tasks,get.taskManagement!!,device),device)
+                confirm(get.copy(approvedTaskRead=stamp))
+                claim(readTask=true,fetch=false)
+                val shared = worker.status(getLife).getJSONObject("task_report").getJSONArray("entries").getJSONObject(0)
+                assertEquals("life",shared.getString("category"))
+                assertTrue(shared.getBoolean("completed"))
+
                 val cancelled = worker.queue("sandbox_adjust_points", JSONObject().put("delta", 1)
                     .put("expected_balance_version", 3).put("reason", "可撤销的合成调整"))
                 assertEquals("cancelled", worker.cancel(cancelled).getString("status"))
@@ -190,6 +223,8 @@ class BridgeV3aReleaseWireTest {
         val origin = BridgeOrigin.parse(BridgeSandboxOrigin)
         val rows = FixtureRows(AppState(betaTokens = 17, tasks = listOf(
             DailyTask(id = "ordinary", title = "复习单词"),
+            DailyTask(id = "life", title = "整理书桌", missionSource = com.roulete.chastity.MissionSource.Template),
+            DailyTask(id = "local-only", title = "奖惩记录", bridgeCategory = "life"),
             DailyTask(id = "not-shared", title = "私聊", missionSource = com.roulete.chastity.MissionSource.Ai))))
         val records = mutableMapOf<String, BridgeAccessRow>()
         val db = files.newFile()
@@ -287,8 +322,13 @@ class BridgeV3aReleaseWireTest {
                         val answer = worker.status(tasks)
                         assertEquals("applied",answer.getString("status"))
                         val entries = answer.getJSONObject("task_report").getJSONArray("entries")
-                        assertEquals(1,entries.length())
-                        assertEquals("复习单词",entries.getJSONObject(0).getString("title"))
+                        assertEquals(2,entries.length())
+                        val categories = (0 until entries.length()).associate { i ->
+                            val entry = entries.getJSONObject(i)
+                            entry.getString("title") to entry.getString("category")
+                        }
+                        assertEquals(mapOf("复习单词" to "study","整理书桌" to "life"),categories)
+                        assertFalse(answer.toString().contains("奖惩记录"))
                         assertFalse(answer.toString().contains("私聊"))
                         assertTrue(access.pending().isEmpty())
                         assertEquals("业务回执已送达",engine.view().run.businessStatus)

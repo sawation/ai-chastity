@@ -6,6 +6,11 @@ import com.roulete.chastity.bridge.BridgeDisplay
 import com.roulete.chastity.bridge.publishBusiness
 import com.roulete.chastity.bridge.canClassifyOrdinaryTask
 import com.roulete.chastity.bridge.ordinaryActivity
+import com.roulete.chastity.bridge.ordinaryCategories
+import com.roulete.chastity.bridge.classifiedForBridge
+import com.roulete.chastity.bridge.categoryForBridge
+import com.roulete.chastity.bridge.taskExclusion
+import com.roulete.chastity.bridge.diagnosticTag
 import com.roulete.chastity.bridge.BridgeDraftRequest
 import com.roulete.chastity.bridge.BridgeDraftResult
 import com.roulete.chastity.bridge.BridgeDraftStatus
@@ -331,7 +336,7 @@ internal enum class MissionSource {
     Ai,
 }
 
-private val DAILY_AUTO_MISSIONS: List<DailyTask> = listOf(
+internal val DAILY_AUTO_MISSIONS: List<DailyTask> = listOf(
     DailyTask(
         id = "daily_health_check",
         title = "检查锁具和身体有没有不适",
@@ -1107,7 +1112,7 @@ private fun RouleteApp() {
                             onClassify = { selectedTask, category ->
                                 if (softwareOnly && !strictActive && selectedTask.canClassifyOrdinaryTask()) {
                                     state = state.copy(tasks = state.tasks.map {
-                                        if (it == selectedTask) it.copy(bridgeCategory = category) else it
+                                        if (it == selectedTask) it.classifiedForBridge(category) else it
                                     })
                                 }
                             },
@@ -2211,20 +2216,33 @@ private fun TasksScreen(
                                     }
                                 }
                                 if (task.bridgeCategory != null) {
-                                    val category = if (task.bridgeCategory == "study") "学习" else "运动"
+                                    val category = ordinaryCategories[task.bridgeCategory] ?: "未知分类"
                                     val schedule = if (task.bridgeSchedule == "once") "一次性" else "每日"
                                     Text("$category · $schedule", color = Muted, fontSize = 11.sp)
                                     task.bridgeDetails?.takeIf { it.isNotBlank() }?.let { Text(it, color = Muted, fontSize = 12.sp) }
                                     task.bridgeAcceptance?.takeIf { it.isNotBlank() }?.let { Text("完成标准：$it", color = Muted, fontSize = 12.sp) }
                                     task.bridgeDueAt?.let { Text("截止 $it", color = Muted, fontSize = 11.sp) }
                                 }
-                                if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME && !strictActive && task.canClassifyOrdinaryTask() &&
-                                    !ordinaryActivity.containsMatchIn(task.title) && !task.bridgeArchived) {
-                                    if (task.bridgeCategory == null) {
-                                        Text("未向 Bridge 分享。仅普通任务可标记，标记后按授权共享。", fontSize = 11.sp)
-                                        TextButton(onClick = { onClassify(task, "study") }) { Text("标为学习") }
-                                        TextButton(onClick = { onClassify(task, "exercise") }) { Text("标为运动") }
-                                    } else TextButton(onClick = { onClassify(task, null) }) { Text("取消 Bridge 分类") }
+                                if (BuildConfig.BRIDGE_SOFTWARE_RUNTIME && !task.isBridgeDraft) {
+                                    if (!strictActive && task.canClassifyOrdinaryTask() && !task.bridgeArchived) {
+                                        var choose by remember(task.id, task.bridgeCategory) { mutableStateOf(false) }
+                                        val label = ordinaryCategories[task.categoryForBridge()] ?: "待分类，暂不共享"
+                                        TextButton(onClick = { choose = !choose }) { Text("Bridge · $label · 更改分类") }
+                                        if (choose) {
+                                            Text("仅限普通任务，分类后按已有授权共享。", fontSize = 11.sp)
+                                            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                                ordinaryCategories.forEach { (value, name) ->
+                                                    TextButton(onClick = { choose = false; onClassify(task, value) }) { Text(name) }
+                                                }
+                                            }
+                                            if (task.bridgeCategory != null) TextButton(onClick = {
+                                                choose = false
+                                                onClassify(task, null)
+                                            }) { Text("恢复自动识别") }
+                                        }
+                                    } else {
+                                        task.taskExclusion()?.let { Text("Bridge 仅本机 · ${it.label} · ${task.diagnosticTag()}", color = Muted, fontSize = 11.sp) }
+                                    }
                                 }
                                 task.validationReason?.let {
                                     Text(it, color = Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)

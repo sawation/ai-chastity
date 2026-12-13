@@ -113,6 +113,7 @@ internal class BridgeApi(
             if (pointsAdjustment) put("software_points", 1)
             if (timerAdjustment) put("software_timer", 1)
             if (taskRead) put("software_task_read", 1)
+            if (taskWrites.any { it.editsContent }) put("software_life", 1)
             taskWrites.filterNot { it.readsText }.forEach { put("software_task_${it.wire}", 1) }
             if (walletRead) put("software_wallet_read", 1)
             if (timerRead) put("software_timer_read", 1)

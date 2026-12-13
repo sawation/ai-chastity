@@ -36,9 +36,19 @@ const taskActions = new Map([
 const taskRefValid = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const taskActivity = /备考|背词|做题|刷题|练习|自习|听写|听读|跟读|背诵|汉字|文法|N[1-5]|JLPT|健身|跑步机|俯卧撑|深蹲|平板支撑|跳绳|游泳|骑行|仰卧起坐|学习|复习|单词|词汇|课文|课程|阅读|读书|写作|作业|语法|听力|日语|英语|数学|运动|锻炼|慢跑|跑步|散步|拉伸|步行|瑜伽|cycling|reading|study|exercise|walking/iu;
 const taskExcluded = /实体|身体|硬件|穿戴|佩戴|取下|物理|蓝牙|证明|拍照|验收|限制|监督|胁迫|电击|钥匙|安全退出|私聊|隐私|私照|角色扮演|琉璃子|惩戒|口令|身份证|住址|手机号|邮箱|@|[0-9]{8,}/u;
+const routine = /^(?:今天|早上|中午|下午|晚上|每日|每天|睡前|按时|记得)?(?:整理(?:书桌|桌面|房间|床铺|衣柜)|打扫(?:房间|卫生|厨房)|做家务|扫地|拖地|洗碗|洗衣服|晾衣服|倒垃圾|浇花|买菜|做饭|吃(?:早|午|晚)饭|吃(?:早|午|晚)餐|喝水|刷牙|洗脸|洗澡|早睡|早起|铺床|遛狗|喂猫|洗澡并清洁干净|复盘)(?:[ ]?[0-9]{1,3}(?:次|分钟|杯))?$/u;
+const additionalPrivate = /鎖|鑰匙|懲罰|惩罚|惩处|奖惩|獎懲|惩戒|禁欲|束缚|拘束|身体控制|私密|隐私|保密|私处|性器|裸照|设备控制|远程控制|强制|调教|chastity|padlock|lockbox|restraint|punish|bondage|safeword|passcode|credential|bearer|apikey|authorization|cookie|secret/iu;
+function ordinaryText(value, min, max) {
+    if (!safeText(value, min, max)) return false;
+    const compact = value.normalize("NFKC").replace(/[\s._·-]/gu, "");
+    return !taskExcluded.test(compact) && !additionalPrivate.test(compact);
+}
+// The original draft category column only accepts study/exercise. Ordinary operations
+// have a separate discriminator. Tag life writes there, never reclassify a native row.
+const lifeActions = new Map([["create_life","create"], ["update_life","update"]]);
 const nativeRewards = new Map([["Easy", 5], ["Medium", 7], ["Hard", 10], ["Hardcore", 20]]);
 const nativeReward = (value) => [...nativeRewards.values()].includes(value);
-const taskTitle = (value) => safeText(value, 1, 80) && taskActivity.test(value) && !taskExcluded.test(value);
+const taskTitle = (value) => ordinaryText(value, 1, 80) && taskActivity.test(value);
 const iso = (value) => new Date(value).toISOString();
 const json = (body, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
 const invalid = () => ({ error: "invalid_fields" });
@@ -84,7 +94,8 @@ function wire(row) {
     if (row.state_read_kind !== null) return { ...operation, state_kind: row.state_read_kind,
         ...(row.before_operation_id === null ? {} : { before_operation_id: row.before_operation_id }) };
     if (row.task_management !== null) {
-        operation.task_action = row.task_management;
+        const life = lifeActions.has(row.task_management);
+        operation.task_action = lifeActions.get(row.task_management) ?? row.task_management;
         if (row.task_ref !== null) operation.task_ref = row.task_ref;
         if (row.expected_task_revision !== null) operation.expected_task_revision = row.expected_task_revision;
         if (row.completed_filter !== null) operation.completed_filter = row.completed_filter === 1;
@@ -92,8 +103,8 @@ function wire(row) {
         if (row.after_task_ref !== null) operation.after_task_ref = row.after_task_ref;
         if (row.task_difficulty !== null) operation.difficulty = row.task_difficulty;
         if (row.task_acceptance !== null) operation.acceptance = row.task_acceptance;
-        if (["create", "update"].includes(row.task_management)) Object.assign(operation, {
-            title: row.title, details: row.details, category: row.category, schedule: row.schedule,
+        if (["create", "update"].includes(operation.task_action)) Object.assign(operation, {
+            title: row.title, details: row.details, category: life ? "life" : row.category, schedule: row.schedule,
             due_at: row.due_at === null ? null : iso(row.due_at),
         });
         return operation;
@@ -195,12 +206,14 @@ async function enqueue(db, owner, args, command, canTargetDevice, at, completing
     if (Object.hasOwn(args, "before_operation_id") && !isUuid(args.before_operation_id)) return invalid();
     if (Object.hasOwn(args, "after_task_ref") && !taskRefValid(args.after_task_ref)) return invalid();
     if (Object.hasOwn(args, "difficulty") && !nativeRewards.has(args.difficulty)) return invalid();
-    if (Object.hasOwn(args, "acceptance") && (!safeText(args.acceptance, 1, 320) || taskExcluded.test(args.acceptance))) return invalid();
+    if (Object.hasOwn(args, "acceptance") && !ordinaryText(args.acceptance, 1, 320)) return invalid();
     if (Object.hasOwn(args, "completed_filter") && typeof args.completed_filter !== "boolean") return invalid();
     if (Object.hasOwn(args, "schedule_filter") && !["daily", "once"].includes(args.schedule_filter)) return invalid();
     if (taskRevision && (!Number.isInteger(args.expected_task_revision) || args.expected_task_revision < 0 ||
         args.expected_task_revision >= 2147483647)) return invalid();
-    if (taskContent && (!taskTitle(args.title) || taskExcluded.test(args.details ?? ""))) return invalid();
+    const life = taskContent && args.category === "life";
+    if (taskContent && (!(life ? ordinaryText(args.title, 1, 80) && routine.test(args.title) : taskTitle(args.title)) ||
+        !ordinaryText(args.details ?? "", 0, 480))) return invalid();
     if (adjustingPoints && (!pointDeltaValid(args.delta) || !versionValid(args.expected_balance_version) || !safeText(args.reason, 1, 120))) {
         return invalid();
     }
@@ -210,7 +223,7 @@ async function enqueue(db, owner, args, command, canTargetDevice, at, completing
         args.expected_revision < 0 || args.expected_revision >= 2147483647)) return invalid();
     if (!noContent && (!safeText(args.title, 1, 80) || !safeText(args.details ?? "", 0, 480) ||
         (Object.hasOwn(args, "details") && typeof args.details !== "string") ||
-        !["study", "exercise"].includes(args.category) || !["once", "daily"].includes(args.schedule))) return invalid();
+        (!life && !["study", "exercise"].includes(args.category)) || !["once", "daily"].includes(args.schedule))) return invalid();
     const ttl = Object.hasOwn(args, "ttl_seconds") ? args.ttl_seconds : 7200;
     const due = Object.hasOwn(args, "due_at") ? moment(args.due_at) : null;
     if (!Number.isInteger(ttl) || ttl < 1 || ttl > 86_400 ||
@@ -238,7 +251,8 @@ async function enqueue(db, owner, args, command, canTargetDevice, at, completing
     const taskAcceptance = args.acceptance ?? null;
     const beforeOperationId = args.before_operation_id ?? null;
     // Archive carries no text on the wire; category/schedule are inert SQL compatibility values.
-    const category = args.category ?? "study";
+    const category = life ? "study" : args.category ?? "study"; // inert legacy draft column for tagged writes
+    const storedAction = life ? management + "_life" : management;
     const schedule = args.schedule ?? "once";
     if (!row) {
         if (due !== null && due < at) return invalid();
@@ -258,7 +272,7 @@ async function enqueue(db, owner, args, command, canTargetDevice, at, completing
                 WHERE (SELECT count(*) FROM ${table}
                     WHERE owner_key=? AND status IN ('pending','processing') AND expires_at>?) < 64
                 ON CONFLICT(owner_key,idempotency_key) DO NOTHING`).bind(owner, operation, args.idempotency_key, args.device_id,
-                title, details, category, schedule, due, at, at + ttl * 1000, ttl, command, target, revision, completing ? 1 : 0, delta, balanceVersion, timeDelta, timerVersion, timerEnd, management, taskRef, taskRev, completedFilter, scheduleFilter, stateKind, afterTaskRef, taskDifficulty, taskAcceptance, beforeOperationId, batchTargets, owner, at),
+                title, details, category, schedule, due, at, at + ttl * 1000, ttl, command, target, revision, completing ? 1 : 0, delta, balanceVersion, timeDelta, timerVersion, timerEnd, storedAction, taskRef, taskRev, completedFilter, scheduleFilter, stateKind, afterTaskRef, taskDifficulty, taskAcceptance, beforeOperationId, batchTargets, owner, at),
             keyQuery.bind(owner, args.idempotency_key),
         ]);
         row = results[1].results[0];
@@ -269,7 +283,7 @@ async function enqueue(db, owner, args, command, canTargetDevice, at, completing
         row.command_type !== command || row.software_completion !== (completing ? 1 : 0) || row.target_operation_id !== target || row.expected_revision !== revision ||
         row.requested_points_delta !== delta || row.expected_balance_version !== balanceVersion ||
         row.timer_delta_seconds !== timeDelta || row.expected_timer_version !== timerVersion || row.expected_end_millis !== timerEnd ||
-        row.task_management !== management || row.task_ref !== taskRef || row.expected_task_revision !== taskRev ||
+        row.task_management !== storedAction || row.task_ref !== taskRef || row.expected_task_revision !== taskRev ||
         row.completed_filter !== completedFilter || row.schedule_filter !== scheduleFilter || row.state_read_kind !== stateKind ||
         row.after_task_ref !== afterTaskRef || row.task_difficulty !== taskDifficulty || row.task_acceptance !== taskAcceptance || row.before_operation_id !== beforeOperationId || row.batch_targets !== batchTargets) {
         return { error: "idempotency_conflict" };
@@ -322,7 +336,8 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
     const at = clock();
     if (url.pathname === path + "claim") {
         const taskWriteFields = ["software_task_create", "software_task_update", "software_task_review", "software_task_archive"];
-        if (!shape(body, [], ["held_operation_ids", "draft_actions", "software_only", "software_batch", "revision_protocol", "software_completion", "software_points", "software_timer", "software_task_read", "software_timer_read", "software_wallet_read", ...taskWriteFields]) ||
+        if (!shape(body, [], ["software_life", "held_operation_ids", "draft_actions", "software_only", "software_batch", "revision_protocol", "software_completion", "software_points", "software_timer", "software_task_read", "software_timer_read", "software_wallet_read", ...taskWriteFields]) ||
+            (Object.hasOwn(body, "software_life") && body.software_life !== 1) ||
             (Object.hasOwn(body, "held_operation_ids") && (!Array.isArray(body.held_operation_ids) ||
                 body.held_operation_ids.length > 64 || !body.held_operation_ids.every(isUuid) ||
                 new Set(body.held_operation_ids).size !== body.held_operation_ids.length)) ||
@@ -347,6 +362,8 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
         const supportsTimer = body.software_timer === 1 ? 1 : 0;
         const taskRead = body.software_task_read === 1 ? 1 : 0;
         const taskWrites = taskWriteFields.map((field) => Number(body[field] === 1));
+        taskWrites.splice(2, 0, Number(body.software_life === 1 && body.software_task_create === 1),
+            Number(body.software_life === 1 && body.software_task_update === 1));
         const timerRead = body.software_timer_read === 1 ? 1 : 0;
         const walletRead = body.software_wallet_read === 1 ? 1 : 0;
         // v17: the authenticated device can park an already persisted decision while
@@ -362,6 +379,7 @@ export async function handleSandboxTaskDraftDevice(request, { db, authorizeDevic
                     AND (requested_points_delta IS NULL OR ?=1) AND (timer_delta_seconds IS NULL OR ?=1)
                     AND (task_management IS NULL OR (task_management IN ('list','get') AND ?=1)
                          OR (task_management='create' AND ?=1) OR (task_management='update' AND ?=1)
+                         OR (task_management='create_life' AND ?=1) OR (task_management='update_life' AND ?=1)
                          OR (task_management='review' AND ?=1) OR (task_management='archive' AND ?=1))
                     AND (state_read_kind IS NULL OR (state_read_kind='timer' AND ?=1)
                          OR (state_read_kind IN ('points','point_transactions') AND ?=1))`;
@@ -499,7 +517,7 @@ function validatedCompletionReport(report, request, operationId, earned) {
 }
 
 function validatedTaskReport(report, request) {
-    const action = request?.task_management;
+    const action = lifeActions.get(request?.task_management) ?? request?.task_management;
     if (!action || !shape(report, ["entries", "truncated"], action === "list" ? ["next_cursor"] : []) || typeof report.truncated !== "boolean" ||
         !Array.isArray(report.entries) || report.entries.length > 12) return null;
     if (action !== "list" && (report.entries.length !== 1 || report.truncated)) return null;
@@ -515,15 +533,15 @@ function validatedTaskReport(report, request) {
             item.revision > 2147483647 || typeof item.archived !== "boolean" || typeof item.completed !== "boolean" ||
             !["Draft", "Validated", "Rejected", "Failed"].includes(item.review) ||
             !Number.isInteger(item.reward_points) || item.reward_points < 0 || item.reward_points > 20 ||
-            (includeText && !taskTitle(item.title) && !(["study","exercise"].includes(item.category) &&
-                safeText(item.title, 1, 80) && !taskExcluded.test(item.title))) || (request.task_ref !== null && item.task_ref !== request.task_ref)) return null;
-        if (Object.hasOwn(item, "category") && !["study", "exercise"].includes(item.category)) return null;
+            (includeText && !taskTitle(item.title) && !(["study","exercise","life"].includes(item.category) &&
+                ordinaryText(item.title, 1, 80))) || (request.task_ref !== null && item.task_ref !== request.task_ref)) return null;
+        if (Object.hasOwn(item, "category") && !["study", "exercise", "life"].includes(item.category)) return null;
         if (Object.hasOwn(item, "schedule") && !["daily", "once"].includes(item.schedule)) return null;
         if (Object.hasOwn(item, "source") && !["Template", "Custom", "Daily", "Bridge"].includes(item.source)) return null;
         if (Object.hasOwn(item, "proposed_difficulty") && (item.review !== "Draft" || !nativeRewards.has(item.proposed_difficulty))) return null;
         if (Object.hasOwn(item, "difficulty") && nativeRewards.get(item.difficulty) !== item.reward_points) return null;
-        if (Object.hasOwn(item, "acceptance") && (!safeText(item.acceptance, 1, 320) || taskExcluded.test(item.acceptance))) return null;
-        if (Object.hasOwn(item, "details") && (!safeText(item.details, 0, 480) || taskExcluded.test(item.details))) return null;
+        if (Object.hasOwn(item, "acceptance") && !ordinaryText(item.acceptance, 1, 320)) return null;
+        if (Object.hasOwn(item, "details") && !ordinaryText(item.details, 0, 480)) return null;
         if (Object.hasOwn(item, "due_at") && !Number.isFinite(moment(item.due_at))) return null;
         if (request.completed_filter !== null && item.completed !== (request.completed_filter === 1)) return null;
         if (request.schedule_filter !== null && item.schedule !== request.schedule_filter) return null;

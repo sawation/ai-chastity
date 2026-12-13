@@ -27,6 +27,9 @@ internal fun PermissionPanel(dao: BetalockerDao, access: BridgeAccess, section: 
     val calls = dao.recentBusinessCalls(pair)
     val paused = access.paused()
     if (section != BridgeSection.History) {
+        if (section == BridgeSection.Tasks) {
+            Text("普通任务包括学习、运动、生活。可在高级设置查看本机分类和排除原因。分类不会代替本人审核。")
+        }
         Text("仅本设备 · 配对 ${pair.takeLast(8)}。仅本次在一次决定（含整批或拒绝）后用完。重新配对须重新授权。")
         Text("自动授权在已启用的同步中生效，可能在后台共享所选数据或更改本机记录。每次确认将进入操作记录，需本人核对。")
         TextButton(onClick = { access.pause(!paused); refresh() }) { Text(if (paused) "恢复自动执行" else "暂停全部自动执行") }

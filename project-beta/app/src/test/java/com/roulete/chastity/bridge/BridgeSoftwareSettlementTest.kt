@@ -210,6 +210,29 @@ class BridgeSoftwareSettlementTest {
         assertEquals(27, rows.state.betaTokens)
     }
 
+    @Test fun lifeBatchHonorsReviewAndLocalOnlyExclusionsAcrossCycles() {
+        val once = task.copy(id="once",title="洗碗",bridgeCategory="life",bridgeSchedule="once")
+        val daily = task.copy(id="daily",title="整理房间",missionSource=com.roulete.chastity.MissionSource.Daily)
+        val hidden = daily.copy(id="private",bridgeCategory="life",bridgeAcceptance="私聊")
+        val draft = daily.copy(id="draft",validationStatus=MissionValidationStatus.Draft)
+        val rows = SettlementRows(original.copy(tasks=listOf(once,daily,hidden,draft)))
+        val base = request().copy(selectedTask=null)
+        val device = base.sandbox!!.device
+        fun command() = base.copy(operationId=UUID.randomUUID(),idempotencyKey=UUID.randomUUID(),
+            batch=rows.state.tasks.map { BridgeTaskCompletionTarget(it.bridgeTaskReference(device),it.bridgeRevision) })
+        val writer = BridgeBatch(rows,{ now },{ day })
+        val batch = command()
+        val result = writer.complete(batch,rows.state) { true }
+        assertEquals(2,result.settlements.size)
+        assertEquals(22,rows.state.betaTokens)
+        assertFalse(result.receipt!!.taskReportJson!!.contains("私聊"))
+        assertEquals(result.receipt,writer.complete(batch,rows.state) { true }.receipt)
+        rows.state = rows.state.copy(tasks=rows.state.tasks.map { it.copy(completed=false) })
+        assertTrue(writer.complete(command(),rows.state) { true }.settlements.isEmpty())
+        assertEquals(1,BridgeBatch(rows,{ now.plusSeconds(61) },{ day }).complete(command(),rows.state) { true }.settlements.size)
+        assertEquals(27,rows.state.betaTokens)
+    }
+
     private class SettlementRows(var state: AppState) : BridgeSoftwareSettlementRows {
         val receipts = mutableListOf<BridgeDraftReceipt>()
         var failReceipt = false

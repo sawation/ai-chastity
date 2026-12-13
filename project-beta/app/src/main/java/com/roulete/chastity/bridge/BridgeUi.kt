@@ -37,7 +37,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.roulete.chastity.BuildConfig
 import com.roulete.chastity.BetalockerDatabase
-import com.roulete.chastity.toDailyTask
 import com.roulete.chastity.readLabBytes
 import java.io.File
 import java.time.Duration
@@ -694,29 +693,40 @@ private fun bridgeOfflineCheck() = AndroidBridgeSql(null).use { sql ->
 
 @Composable
 private fun TaskExclusionSummary(context: android.content.Context) {
-    var summary by remember { mutableStateOf<String?>(null) }
+    var rows by remember { mutableStateOf<List<TaskDiagnostic>?>(null) }
+    var issue by remember { mutableStateOf<String?>(null) }
+    var page by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
-    TextButton(onClick = {
-        scope.launch {
-            summary = withContext(Dispatchers.IO) {
-                if (BridgeSoftwareRuntime.status(context) != BridgeSoftwareStatus.Available) "当前软件配置不可用"
-                else runCatching {
-                    val tasks = BetalockerDatabase.get(context).dao().getMissions().map { it.toDailyTask() }
-                    tasks.groupingBy { taskExclusionLabel(it) }.eachCount().entries.joinToString(" · ") { "${it.key} ${it.value}" }
-                        .ifEmpty { "没有本机任务" }
-                }.getOrDefault("无法读取任务统计")
+    Row {
+        TextButton(onClick = {
+            scope.launch {
+                issue = null
+                page = 0
+                rows = withContext(Dispatchers.IO) {
+                    runCatching {
+                        check(BridgeSoftwareRuntime.status(context) == BridgeSoftwareStatus.Available)
+                        BetalockerDatabase.get(context).dao().getMissions().map { it.localTaskDiagnostic() }
+                    }.getOrNull()
+                }
+                if (rows == null) issue = "无法读取本机任务，请检查软件配置。"
             }
+        }) { Text(if (rows == null) "查看本机任务筛选原因" else "刷新本机任务诊断") }
+        if (rows != null) TextButton(onClick = { rows = null }) { Text("收起") }
+    }
+    issue?.let { Text(it) }
+    rows?.let { all ->
+        val excluded = all.mapNotNull { it.reason }
+        Text("本机记录 ${all.size} · 分类可共享 ${all.size - excluded.size} · 排除 ${excluded.size}")
+        if (excluded.isNotEmpty()) Text(excluded.groupingBy { it }.eachCount().entries
+            .joinToString(" · ") { "${it.key.label} ${it.value}" })
+        Text("只在本机查看，含已完成和归档记录。分类通过后还需任务读取授权。请求可按完成状态、周期或指定任务筛选，每页最多 12 项。truncated=false 只表示该查询没有下一页。")
+        val first = page * 8
+        all.drop(first).take(8).forEachIndexed { index, diagnostic ->
+            Text("${first + index + 1}. ${diagnostic.row}")
         }
-    }) { Text("查看本机任务筛选原因") }
-    summary?.let { Text("$it。仅本机统计。未分类的普通任务可在任务页标记为学习或运动。列表查询仍需读取授权，每页最多 12 项。") }
-}
-
-internal fun taskExclusionLabel(task: com.roulete.chastity.DailyTask) = when {
-    task.isBridgeDraft -> "旧草稿"
-    task.missionSource == com.roulete.chastity.MissionSource.Ai -> "角色任务"
-    !task.canClassifyOrdinaryTask() -> "系统、敏感或不兼容"
-    !task.isOriginalSoftwareTask() -> "待本人分类"
-    task.bridgeArchived -> "可查已归档"
-    task.completed -> "可查已完成"
-    else -> "可查未完成"
+        if (all.size > 8) Row {
+            TextButton(enabled = page > 0, onClick = { page-- }) { Text("上一页") }
+            TextButton(enabled = first + 8 < all.size, onClick = { page++ }) { Text("下一页") }
+        }
+    }
 }

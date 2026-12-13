@@ -75,8 +75,8 @@ export const sandboxTaskDraftTools = [
         ["archive_ordinary_task", true, true, false],
     ].map(([name, target, revision, content]) => ({
         name: "sandbox_" + name,
-        description: "Request the named ordinary-task action on the software-only phone. The local authorization policy governs each operation. A proposed difficulty never awards credit on creation. reward_points requires matching difficulty. Read requests can return a limited task summary.",
-        inputSchema: schema({ ...queueFields, ...(content ? { ...draftFields, acceptance: { type: "string", minLength: 1, maxLength: 320 } } : {}),
+        description: "Request the named ordinary-task action on the software-only phone. The local authorization policy governs each operation. A proposed difficulty never awards credit on creation. reward_points requires matching difficulty. Read requests can return a limited task summary. Use life for ordinary household routines. Legacy drafts have a separate two-category schema.",
+        inputSchema: schema({ ...queueFields, ...(content ? { ...draftFields, category: { enum: ["study", "exercise", "life"] }, acceptance: { type: "string", minLength: 1, maxLength: 320 } } : {}),
             ...(name === "list_ordinary_tasks" ? { completed_filter: { type: "boolean" }, schedule_filter: { enum: ["once", "daily"] }, after_task_ref: { type: "string", pattern: "^[0-9a-f]{64}$" } } : {}),
             ...(content || name === "review_ordinary_task" ? { difficulty: { enum: ["Easy", "Medium", "Hard", "Hardcore"] }, reward_points: { enum: [5, 7, 10, 20] } } : {}),
             ...(target ? { task_ref: { type: "string", pattern: "^[0-9a-f]{64}$" } } : {}),

@@ -497,3 +497,68 @@ test("v17 parks a durable confirmation, recovers a lost claim and preserves v16 
         recorded_at:new Date(fixed+10).toISOString(),status:"rejected",reason:"declined_on_device"})).status,200);
     f.sqlite.close();
 });
+
+test("life writes are versioned independently of legacy draft categories and claims", async () => {
+    const f = fixture();
+    const env = { db:f.db, clock:()=>fixed, owner:"fixture-owner", canTargetDevice:async()=>true };
+    const args = {namespace,device_id:device,idempotency_key:key,title:"整理书桌",category:"life",schedule:"once"};
+    const create = input => callSandboxTaskDraftTool("sandbox_create_ordinary_task",input,env);
+    assert.equal((await f.tool("create",args)).error,"invalid_fields");
+    for (const fields of [{title:"不明确"}, {details:"私 密"}, {acceptance:"私聊"}, {title:"惩罚"}, {details:"钥匙"}]) {
+        assert.equal((await create({...args,...fields})).error, "invalid_fields");
+    }
+    const first = await create(args);
+    assert.equal(first.status,"pending");
+    assert.equal((await create(args)).operation_id,first.operation_id);
+    const claim = async fields => (await (await f.mobile("claim",fields)).json()).operation;
+    assert.equal(await claim({software_task_create:1}),null);
+    assert.equal(await claim({software_life:1}),null);
+    assert.equal(await claim({software_life:1,software_task_update:1}),null);
+    const op = await claim({software_task_create:1,software_life:1});
+    assert.equal(op.category,"life");
+    assert.equal(op.task_action,"create");
+    const task_ref = "a".repeat(64);
+    const item = {task_ref,revision:0,completed:false,archived:false,review:"Draft",reward_points:0};
+    const receipt = {operation_id:first.operation_id,idempotency_key:key,recorded_at:new Date(fixed).toISOString(),
+        status:"applied",task_report:{entries:[item],truncated:false}};
+    assert.equal((await f.mobile("receipt",receipt)).status,200);
+    const update = await callSandboxTaskDraftTool("sandbox_update_ordinary_task",
+        {...args,task_ref,expected_task_revision:0,title:"洗碗",idempotency_key:wrongDevice},env);
+    assert.equal(update.status,"pending");
+    assert.equal(await claim({software_task_update:1}),null);
+    const changed = await claim({software_life:1,software_task_update:1});
+    assert.equal(changed.category,"life");
+    assert.equal(changed.task_action,"update");
+    assert.equal((await f.mobile("receipt",{...receipt,operation_id:update.operation_id,idempotency_key:wrongDevice,
+        task_report:{entries:[{...item,revision:1}],truncated:false}})).status,200);
+    f.sqlite.close();
+});
+
+test("ordinary life receipt supports corrected titles but rejects private data even when classified", async () => {
+    const f = fixture();
+    const options = {db:f.db,clock:()=>fixed,owner:"fixture-owner",canTargetDevice:async()=>true};
+    const queued = await callSandboxTaskDraftTool("sandbox_list_ordinary_tasks",
+        {namespace,device_id:device,idempotency_key:key},options);
+    assert.equal((await f.mobile("claim",{software_task_read:1})).status,200);
+    const item = {task_ref:"b".repeat(64),revision:3,completed:true,archived:false,review:"Validated",
+        reward_points:7,difficulty:"Medium",title:"收拾东西",category:"life",source:"Template",schedule:"daily"};
+    const report = fields => f.mobile("receipt",{operation_id:queued.operation_id,idempotency_key:key,status:"applied",
+        recorded_at:new Date(fixed).toISOString(),task_report:{entries:[{...item,...fields}],truncated:false}});
+    for (const title of ["隐 私","日语锁具","身体控制","生活奖惩","惩 罚","lockbox","私人手机号"]) {
+        assert.equal((await report({title})).status,400);
+    }
+    assert.equal((await report({category:"other"})).status,400);
+    assert.equal((await report({})).status,200);
+    const result = await f.tool("get",{namespace,operation_id:queued.operation_id});
+    assert.equal(result.task_report.entries[0].category,"life");
+    f.sqlite.close();
+});
+
+test("MCP advertises life only for current ordinary create and update", () => {
+    const { tools } = createSandboxTaskDraftAdapter({});
+    const category = name => tools.find(tool => tool.name === "sandbox_" + name).inputSchema.properties.category.enum;
+    for (const action of ["create","update"]) {
+        assert.deepEqual(category(action+"_ordinary_task"),["study","exercise","life"]);
+        assert.deepEqual(category(action+"_task_draft"),["study","exercise"]);
+    }
+});

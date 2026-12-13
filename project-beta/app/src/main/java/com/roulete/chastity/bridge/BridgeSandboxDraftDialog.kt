@@ -347,7 +347,7 @@ internal fun BridgeSandboxDraftDialog(
                             val state = if (it.bridgeArchived) "已归档" else if (it.completed) "已完成" else "未完成"
                             Text("${it.title} · $review · $state · ${it.rewardTokens} 点 · 版本 ${it.bridgeRevision}")
                             if (management.action.readsText) {
-                                Text(if (it.ordinaryTaskSchedule() == "daily") "每日" else "一次性")
+                                Text("${ordinaryCategories[it.categoryForBridge()]} · " + if (it.ordinaryTaskSchedule() == "daily") "每日" else "一次性")
                             }
                             if (management.action == BridgeOrdinaryTaskAction.Get || management.action == BridgeOrdinaryTaskAction.Review) {
                                 it.bridgeDetails?.takeIf { detail -> safeDraftText(detail, 0, 480) && !excludedActivity.containsMatchIn(detail) }
@@ -362,7 +362,7 @@ internal fun BridgeSandboxDraftDialog(
                             management.difficulty?.let { Text("建议档位 $it · 审核前不发放 ${it.tokens} 点") }
                             if (content.details.isNotEmpty()) Text(content.details)
                             content.acceptance?.let { Text("完成标准：$it") }
-                            val category = if (content.category == "study") "学习" else "运动"
+                            val category = ordinaryCategories[content.category] ?: "未知分类"
                             val schedule = if (content.schedule == "daily") "每日" else "一次性"
                             Text("$category · $schedule")
                             content.dueAt?.let { Text("截止 ${it}") }

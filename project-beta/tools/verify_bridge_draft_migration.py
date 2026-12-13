@@ -333,3 +333,36 @@ with TemporaryDirectory() as directory:
         assert db.execute(access_sql("businessRow"), {"id": "inbox:two"}).fetchone()
     db.close()
 print("Room 20 reopen, pairing isolation, revoke and inbox deletion SQL passed.")
+
+# Build 17 -> 18 keeps Room 20. No automatic relabeling, rewrites or permission reset.
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "build17.sqlite"
+    with sqlite3.connect(path) as db:
+        for stmt in current_sql:
+            db.execute(stmt)
+        db.execute("PRAGMA user_version=20")
+        for identity, source_name, title, category, schedule, done in [
+            ("daily_hygiene", "Daily", "洗澡并清洁干净", None, None, 0),
+            ("template-life", "Template", "晚上复盘", None, None, 1),
+            ("one-time", "Custom", "整理书桌", "exercise", "once", 0),
+            ("hidden", "Ai", "复习单词", None, "daily", 0),
+        ]:
+            seed(db, "missions", dict(id=identity, title=title, missionSource=source_name, rewardTokens=7,
+                completed=done, validationStatus="Validated", difficulty="Medium", bridgeCategory=category,
+                rewardClaimedDay="2026-01-01" if done else None, validationReason=None, bridgeDetails=None,
+                bridgeSchedule=schedule, bridgeDueAt=None, bridgeAcceptance=None, bridgeRevision=6, bridgeArchived=0))
+        db.execute("INSERT INTO bridge_access VALUES('grant:local:TasksRead','local','TasksRead','Auto',1,9223372036854775807,0,'fixture','')")
+        db.execute("INSERT INTO bridge_access VALUES('inbox:fixture','local','TasksRead','Ask',1,9000,0,'n','{}')")
+        saved = db.execute("SELECT * FROM missions ORDER BY id").fetchall()
+        grants = db.execute("SELECT * FROM bridge_access ORDER BY id").fetchall()
+    db.close()
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 20
+        assert db.execute("SELECT * FROM missions ORDER BY id").fetchall() == saved
+        assert db.execute("SELECT * FROM bridge_access ORDER BY id").fetchall() == grants
+        assert {row[0] for row in db.execute(tasks_sql)} == {"daily_hygiene", "template-life", "one-time"}
+        assert db.execute("UPDATE missions SET bridgeCategory='life' WHERE id='one-time'").rowcount == 1
+        assert db.execute("SELECT title,completed,validationStatus,difficulty,rewardTokens,bridgeSchedule FROM missions WHERE id='one-time'").fetchone() == (
+            "整理书桌", 0, "Validated", "Medium", 7, "once")
+    db.close()
+print("Build 17 Room 20 synthetic daily, template, once, grant and pending records reopen without destructive migration.")
